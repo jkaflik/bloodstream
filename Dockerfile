@@ -51,6 +51,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 USER 65532:65532
 
+# Keep glibc per-thread malloc arenas bounded so freed batch memory returns
+# cleanly to the OS under concurrent worker load.
+ENV MALLOC_ARENA_MAX=2
+
 COPY --from=build /out/bloodstream /usr/local/bin/bloodstream
 
 EXPOSE 9090

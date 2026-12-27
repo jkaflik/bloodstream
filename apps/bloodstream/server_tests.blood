@@ -97,9 +97,9 @@ test "POST /api/v1/write decodes PRW 2.0, returns spec headers, and enqueues bat
     match move got {
         .Ok(queued) => {
             assert queued.len() == 1u64
-            assert queued.metric_names[0u64] == "node_cpu_seconds_total"
-            assert queued.service_names[0u64] == "node-exporter"
-            assert queued.instances[0u64] == "192.0.2.1:9100"
+            assert queued.metric_name(0u64) == "node_cpu_seconds_total"
+            assert queued.service_name(0u64) == "node-exporter"
+            assert queued.instance(0u64) == "192.0.2.1:9100"
             assert queued.values[0u64] == 123.5
         },
         .Err(_) => assert false,
@@ -237,8 +237,8 @@ test "end-to-end PRW 2.0 handler -> batcher -> ClickHouse worker via http.Client
         let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(8u64)
         let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
         let handler_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
-        let flush_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(8u64)
-        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedBatch> = std.sync.Channel.new<EncodedBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedBatch> = flush_ch.sink()
 
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
         let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -246,7 +246,7 @@ test "end-to-end PRW 2.0 handler -> batcher -> ClickHouse worker via http.Client
 
         scope {
             let batcher_task = fork {
-                bs_pipeline.run_batcher(pipe_cfg, ingest_ch, flush_sink, batcher_pm)
+                run_encoded_batcher(pipe_cfg, SinkKind.ClickHouse, ch_cfg, ingest_ch, flush_sink, batcher_pm)
             }
             let worker_task = fork {
                 let w_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -294,7 +294,7 @@ test "end-to-end PRW 2.0 handler -> batcher -> ClickHouse worker via http.Client
         ingest_sink.release()
         flush_sink.release()
         std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
-        std.sync.Channel.release<bs_core.SampleBatch>(move flush_ch)
+        std.sync.Channel.release<EncodedBatch>(move flush_ch)
         pm.close()
     }
 }

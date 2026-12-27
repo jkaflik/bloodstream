@@ -152,20 +152,20 @@ test "decodes multiple series with metadata, created timestamp, and label splitt
     let b = res.batch
 
     assert b.rows == 3u64
-    assert b.metric_names[0u64] == "http_requests_total"
-    assert b.metric_names[1u64] == "http_requests_total"
-    assert b.metric_names[2u64] == "cpu_seconds"
-    assert b.service_names[0u64] == "api"
-    assert b.service_names[1u64] == "api"
-    assert b.service_names[2u64] == "api"
-    assert b.instances[0u64] == "api:8080"
-    assert b.instances[1u64] == "api:8080"
-    assert b.instances[2u64] == "node-1:9100"
-    assert b.descriptions[0u64] == "Total HTTP requests"
-    assert b.descriptions[2u64] == ""
-    assert b.units[0u64] == "s"
-    assert b.units[1u64] == "s"
-    assert b.units[2u64] == "s"
+    assert b.metric_name(0u64) == "http_requests_total"
+    assert b.metric_name(1u64) == "http_requests_total"
+    assert b.metric_name(2u64) == "cpu_seconds"
+    assert b.service_name(0u64) == "api"
+    assert b.service_name(1u64) == "api"
+    assert b.service_name(2u64) == "api"
+    assert b.instance(0u64) == "api:8080"
+    assert b.instance(1u64) == "api:8080"
+    assert b.instance(2u64) == "node-1:9100"
+    assert b.description(0u64) == "Total HTTP requests"
+    assert b.description(2u64) == ""
+    assert b.unit(0u64) == "s"
+    assert b.unit(1u64) == "s"
+    assert b.unit(2u64) == "s"
 
     assert b.start_time_ns[0u64] == 1_699_999_999_000_000_000i64
     assert b.start_time_ns[1u64] == 1_699_999_999_000_000_000i64
@@ -180,35 +180,35 @@ test "decodes multiple series with metadata, created timestamp, and label splitt
     assert b.flags[1u64] == 0u32
     assert b.flags[2u64] == 0u32
 
-    assert b.attr_offsets[0u64] == 2u64
-    assert b.attr_offsets[1u64] == 4u64
-    assert b.attr_offsets[2u64] == 5u64
-    assert b.attr_keys[0u64] == "env"
-    assert b.attr_keys[1u64] == "method"
-    assert b.attr_keys[2u64] == "env"
-    assert b.attr_keys[3u64] == "method"
-    assert b.attr_keys[4u64] == "mode"
-    assert b.attr_values[0u64] == "prod"
-    assert b.attr_values[1u64] == "GET"
-    assert b.attr_values[2u64] == "prod"
-    assert b.attr_values[3u64] == "GET"
-    assert b.attr_values[4u64] == "idle"
+    assert b.attr_offsets[0u64] == 2u32
+    assert b.attr_offsets[1u64] == 4u32
+    assert b.attr_offsets[2u64] == 5u32
+    assert b.attr_key(0u64) == "env"
+    assert b.attr_key(1u64) == "method"
+    assert b.attr_key(2u64) == "env"
+    assert b.attr_key(3u64) == "method"
+    assert b.attr_key(4u64) == "mode"
+    assert b.attr_value(0u64) == "prod"
+    assert b.attr_value(1u64) == "GET"
+    assert b.attr_value(2u64) == "prod"
+    assert b.attr_value(3u64) == "GET"
+    assert b.attr_value(4u64) == "idle"
 
-    assert b.res_attr_offsets[0u64] == 2u64
-    assert b.res_attr_offsets[1u64] == 4u64
-    assert b.res_attr_offsets[2u64] == 6u64
-    assert b.res_attr_keys[0u64] == "service.name"
-    assert b.res_attr_keys[1u64] == "service.instance.id"
-    assert b.res_attr_keys[2u64] == "service.name"
-    assert b.res_attr_keys[3u64] == "service.instance.id"
-    assert b.res_attr_keys[4u64] == "service.name"
-    assert b.res_attr_keys[5u64] == "service.instance.id"
-    assert b.res_attr_values[0u64] == "api"
-    assert b.res_attr_values[1u64] == "api:8080"
-    assert b.res_attr_values[2u64] == "api"
-    assert b.res_attr_values[3u64] == "api:8080"
-    assert b.res_attr_values[4u64] == "api"
-    assert b.res_attr_values[5u64] == "node-1:9100"
+    assert b.res_attr_offsets[0u64] == 2u32
+    assert b.res_attr_offsets[1u64] == 4u32
+    assert b.res_attr_offsets[2u64] == 6u32
+    assert b.res_attr_key(0u64) == "service.name"
+    assert b.res_attr_key(1u64) == "service.instance.id"
+    assert b.res_attr_key(2u64) == "service.name"
+    assert b.res_attr_key(3u64) == "service.instance.id"
+    assert b.res_attr_key(4u64) == "service.name"
+    assert b.res_attr_key(5u64) == "service.instance.id"
+    assert b.res_attr_value(0u64) == "api"
+    assert b.res_attr_value(1u64) == "api:8080"
+    assert b.res_attr_value(2u64) == "api"
+    assert b.res_attr_value(3u64) == "api:8080"
+    assert b.res_attr_value(4u64) == "api"
+    assert b.res_attr_value(5u64) == "node-1:9100"
     assert b.histograms_count == 0u64
     assert b.exemplars_count == 0u64
 
@@ -279,9 +279,9 @@ test "accepts unpacked and packed labels_refs" {
     let unpacked = decode_protobuf_v2(unpacked_wire, DecodeOptions.default())?
     assert packed.batch == unpacked.batch
     assert packed.stats == unpacked.stats
-    assert unpacked.batch.metric_names[0u64] == "unpacked_metric"
-    assert unpacked.batch.attr_keys[0u64] == "env"
-    assert unpacked.batch.attr_values[0u64] == "dev"
+    assert unpacked.batch.metric_name(0u64) == "unpacked_metric"
+    assert unpacked.batch.attr_key(0u64) == "env"
+    assert unpacked.batch.attr_value(0u64) == "dev"
 }
 
 test "empty request and empty snappy payload decode to empty batch" {
@@ -314,7 +314,7 @@ test "snappy roundtrip decodes valid request" {
     let compressed = snappy.compress(wire)?
     let res = decode_snappy_v2(compressed, DecodeOptions.default())?
     assert res.batch.rows == 1u64
-    assert res.batch.metric_names[0u64] == "snappy_metric"
+    assert res.batch.metric_name(0u64) == "snappy_metric"
     assert res.batch.values[0u64] == 3.0
     assert res.stats.samples == 1u64
 }
@@ -453,9 +453,9 @@ test "decodes timeseries that precede symbols in wire order" {
     let res = decode_protobuf_v2(wire, DecodeOptions.default())?
     let b = res.batch
     assert b.rows == 1u64
-    assert b.metric_names[0u64] == "late_symbols_metric"
-    assert b.descriptions[0u64] == "Late help"
-    assert b.units[0u64] == "ms"
+    assert b.metric_name(0u64) == "late_symbols_metric"
+    assert b.description(0u64) == "Late help"
+    assert b.unit(0u64) == "ms"
     assert b.start_time_ns[0u64] == 123_000_000_000i64
     assert b.time_ns[0u64] == 1_000_000_000i64
     assert b.values[0u64] == 7.5
@@ -498,9 +498,9 @@ test "skips unknown fields at request, timeseries, sample, and metadata levels" 
     let res = decode_protobuf_v2(wire, DecodeOptions.default())?
     let b = res.batch
     assert b.rows == 1u64
-    assert b.metric_names[0u64] == "unknown_fields_metric"
-    assert b.descriptions[0u64] == "help_value"
-    assert b.units[0u64] == "unit_value"
+    assert b.metric_name(0u64) == "unknown_fields_metric"
+    assert b.description(0u64) == "help_value"
+    assert b.unit(0u64) == "unit_value"
     assert b.values[0u64] == 9.5
     assert b.start_time_ns[0u64] == 10_000_000_000i64
     assert b.time_ns[0u64] == 42_000_000_000i64
@@ -521,15 +521,15 @@ test "series without __name__, metadata, or positive created timestamp default c
     let res = decode_protobuf_v2(wire, DecodeOptions.default())?
     let b = res.batch
     assert b.rows == 1u64
-    assert b.metric_names[0u64] == ""
-    assert b.service_names[0u64] == "api"
-    assert b.instances[0u64] == ""
-    assert b.descriptions[0u64] == ""
-    assert b.units[0u64] == ""
+    assert b.metric_name(0u64) == ""
+    assert b.service_name(0u64) == "api"
+    assert b.instance(0u64) == ""
+    assert b.description(0u64) == ""
+    assert b.unit(0u64) == ""
     assert b.start_time_ns[0u64] == 0i64
     assert b.time_ns[0u64] == -2_000_000i64
-    assert b.attr_keys[0u64] == "env"
-    assert b.attr_values[0u64] == "stage"
-    assert b.res_attr_keys[0u64] == "service.name"
-    assert b.res_attr_values[0u64] == "api"
+    assert b.attr_key(0u64) == "env"
+    assert b.attr_value(0u64) == "stage"
+    assert b.res_attr_key(0u64) == "service.name"
+    assert b.res_attr_value(0u64) == "api"
 }

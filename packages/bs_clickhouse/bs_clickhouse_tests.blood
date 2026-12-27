@@ -573,6 +573,64 @@ test "encode_native_block emits a decodable 12-column block header and LC prefix
     assert std.bytes.load_u64_le(raw, type_start + tlen) == 1u64
 }
 
+test "encode_native_batch matches encode_native_block byte-for-byte across standard, empty-map, >256 LC, and zero-row batches" {
+    // 1. Standard multi-row batch with resource + metric attributes.
+    let b1: bs_core.SampleBatch = make_batch()
+    let direct1: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_batch(b1, "bloodstream", "0.1.0", mut direct1)
+    let via_block1: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(sample_batch_to_block(b1, "bloodstream", "0.1.0"), mut via_block1)
+    assert direct1.view_of() == via_block1.view_of()
+
+    // 2. Non-empty batch where both Maps have zero entries.
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    b2.push_sample("up", "svc", "", "", "", 0i64, 1_000i64, 1.0, 0u32, [], [], [], [])
+    b2.push_sample("down", "svc", "", "", "", 0i64, 2_000i64, 0.0, 0u32, [], [], [], [])
+    let direct2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_batch(b2, "s", "v", mut direct2)
+    let via_block2: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(sample_batch_to_block(b2, "s", "v"), mut via_block2)
+    assert direct2.view_of() == via_block2.view_of()
+
+    // 3. >256 unique LC keys (UInt16 LC index width).
+    let b3: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let i: u64 = 0u64
+    while i < 270u64 {
+        b3.push_sample("m", "svc_${i}", "", "", "", 0i64, i.to_i64(), i.to_f64(), 0u32, ["k_${i}"], ["v_${i}"], [], [])
+        i += 1u64
+    }
+    let direct3: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_batch(b3, "s", "v", mut direct3)
+    let via_block3: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(sample_batch_to_block(b3, "s", "v"), mut via_block3)
+    assert direct3.view_of() == via_block3.view_of()
+
+    // 4. Zero-row batch.
+    let b4: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let direct4: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_batch(b4, "s", "v", mut direct4)
+    let via_block4: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(sample_batch_to_block(b4, "s", "v"), mut via_block4)
+    assert direct4.view_of() == via_block4.view_of()
+}
+
+test "compress_payload shrinks Zstd and Lz4 backing capacity to compressed size" {
+    // Highly compressible 128 KiB input should not retain a 128 KiB allocation after compression.
+    let raw: Vec<u8> = Vec.with_capacity_u8(131_072u64)
+    let i: u64 = 0u64
+    while i < 131_072u64 {
+        raw.push_byte(65u8)
+        i += 1u64
+    }
+    let z: Vec<u8> = compress_payload(raw.view_of(), Compression.Zstd)?
+    assert z.len() < 4_096u64
+    assert z.cap() <= z.len() + 4_096u64
+
+    let l: Vec<u8> = compress_payload(raw.view_of(), Compression.Lz4)?
+    assert l.len() < 4_096u64
+    assert l.cap() <= l.len() + 4_096u64
+}
+
 // ---------------------------------------------------------------------------
 // encode_row_binary.
 // ---------------------------------------------------------------------------

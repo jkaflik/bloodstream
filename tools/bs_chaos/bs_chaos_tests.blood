@@ -4,11 +4,11 @@ namespace bs_chaos
 priv fn assert_csr(batch: bs_core.SampleBatch) {
     let rows: u64 = batch.rows
     assert batch.len() == rows
-    assert batch.metric_names.len() == rows
-    assert batch.service_names.len() == rows
-    assert batch.instances.len() == rows
-    assert batch.descriptions.len() == rows
-    assert batch.units.len() == rows
+    assert batch.metric_name_ids.len() == rows
+    assert batch.service_name_ids.len() == rows
+    assert batch.instance_ids.len() == rows
+    assert batch.description_ids.len() == rows
+    assert batch.unit_ids.len() == rows
     assert batch.start_time_ns.len() == rows
     assert batch.time_ns.len() == rows
     assert batch.values.len() == rows
@@ -18,25 +18,25 @@ priv fn assert_csr(batch: bs_core.SampleBatch) {
     let prev: u64 = 0u64
     let i: u64 = 0u64
     while i < batch.attr_offsets.len() {
-        let cur: u64 = batch.attr_offsets[i]
+        let cur: u64 = batch.attr_offsets[i].to_u64()
         assert cur >= prev
         prev = cur
         i += 1u64
     }
-    assert prev == batch.attr_keys.len()
-    assert batch.attr_keys.len() == batch.attr_values.len()
+    assert prev == batch.attr_key_ids.len()
+    assert batch.attr_key_ids.len() == batch.attr_val_ids.len()
 
     assert batch.res_attr_offsets.len() == rows
     let rprev: u64 = 0u64
     let r: u64 = 0u64
     while r < batch.res_attr_offsets.len() {
-        let rcur: u64 = batch.res_attr_offsets[r]
+        let rcur: u64 = batch.res_attr_offsets[r].to_u64()
         assert rcur >= rprev
         rprev = rcur
         r += 1u64
     }
-    assert rprev == batch.res_attr_keys.len()
-    assert batch.res_attr_keys.len() == batch.res_attr_values.len()
+    assert rprev == batch.res_attr_key_ids.len()
+    assert batch.res_attr_key_ids.len() == batch.res_attr_val_ids.len()
 }
 
 test "test_prw_fuzz_random_garbage: PRW 2.0 fuzz storm rejects random garbage without panicking" {

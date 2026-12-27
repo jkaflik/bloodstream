@@ -279,35 +279,264 @@ impl http.Handler for BloodstreamHandler {
     }
 }
 
-/// Worker loop draining batched `SampleBatch` values from `flush_ch` to the active sink.
+/// Pre-encoded, pre-compressed batch passed from the batcher to HTTP flush workers.
+///
+/// Encoding and compressing on the single batcher thread lets the pipeline reuse
+/// one `SampleBatch` and one wire buffer instead of N concurrent multi-MB buffers,
+/// so `flush_ch` and all in-flight HTTP workers only retain tiny compressed payloads.
+pub struct EncodedBatch {
+    pub samples: u64
+    pub approx_bytes: u64
+    pub encode_ns: u64
+    pub payload: Vec<u8>
+}
+
+priv fn emit_encoded_pending(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.BatchAccumulator,
+    mut scratch: std.bytes.Bytes,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let sample_count: u64 = acc.pending.len()
+    if sample_count == 0u64 {
+        acc.clear_pending()
+        return
+    }
+    let approx: u64 = acc.pending.approx_bytes()
+    let t_enc0: u64 = std.sys.Clock.now()
+    let maybe_item: Option<EncodedBatch> = match sink_kind {
+        SinkKind.Noop => Option<EncodedBatch>.Some(EncodedBatch {
+            samples: sample_count
+            approx_bytes: approx
+            encode_ns: 0u64
+            payload: []
+        }),
+        SinkKind.ClickHouse => {
+            let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
+                bs_clickhouse.encode_and_compress_with_buf(ch_cfg, acc.pending, mut scratch)?
+            }
+            let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
+            match move encoded {
+                .Ok(payload) => Option<EncodedBatch>.Some(EncodedBatch {
+                    samples: sample_count
+                    approx_bytes: approx
+                    encode_ns: enc_ns
+                    payload: move payload
+                }),
+                .Err(bs_core.SinkError { msg, .. }) => {
+                    let enc_sec: f64 = enc_ns.to_f64() / 1_000_000_000.0
+                    pm.record_flush_err(sink_name, sample_count, enc_sec)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream: sink=$sink_name encode failed (samples=$sample_count): $msg",
+                    )
+                    Option<EncodedBatch>.None
+                },
+            }
+        },
+    }
+    acc.clear_pending()
+    // Cap reusable scratch buffer after an unusually large burst.
+    if scratch.cap() > 8_388_608u64 {
+        let _ = std.mem.replace(mut scratch, std.bytes.Bytes.new())
+    }
+    match move maybe_item {
+        .Some(item) => {
+            match flush_sink.send(move item) {
+                .Ok(_) => (),
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => pm.record_dropped(item.samples),
+                },
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Handles one received batch: flushes pending first if combining would exceed the
+/// row or expanded-wire byte budget, then appends `incoming` and reports whether
+/// the updated pending buffer is ready to encode and emit (after the caller drops `incoming`).
+priv fn append_received_batch(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.BatchAccumulator,
+    mut scratch: std.bytes.Bytes,
+    incoming: bs_core.SampleBatch,
+    received_at: u64,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    mut emitted_since_trim: u64,
+) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if acc.would_exceed(incoming) {
+        emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        emitted_since_trim += 1u64
+        if emitted_since_trim >= 16u64 {
+            let _ = std.mem.trim_heap()
+            emitted_since_trim = 0u64
+        }
+    }
+    acc.push_inplace(incoming, received_at)
+}
+
+/// Drains `ingest_ch`, accumulates samples in place, encodes+compresses with one
+/// reusable scratch buffer, and sends compact `EncodedBatch` payloads to `flush_sink`.
+pub fn run_encoded_batcher(
+    cfg: bs_pipeline.PipelineConfig,
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    ingest_ch: std.sync.Channel<bs_core.SampleBatch>,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = std.tasks.Tasks.width()
+    let acc: bs_pipeline.BatchAccumulator = bs_pipeline.BatchAccumulator.new(
+        cfg.batch_max_rows,
+        cfg.batch_max_bytes,
+        cfg.batch_flush_ms,
+    )
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let running: bool = true
+    let emitted_since_trim: u64 = 0u64
+    pm.set_queue_size(ingest_ch.len().to_i64())
+    while running {
+        let now: u64 = std.sys.Clock.now()
+        if acc.is_due(now) {
+            emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+            emitted_since_trim += 1u64
+            if emitted_since_trim >= 16u64 {
+                let _ = std.mem.trim_heap()
+                emitted_since_trim = 0u64
+            }
+        }
+        if acc.is_empty() {
+            if emitted_since_trim > 0u64 && ingest_ch.len() == 0u64 {
+                let _ = std.mem.trim_heap()
+                emitted_since_trim = 0u64
+            }
+            let ready: bool = {
+                match (try ingest_ch.recv()) {
+                    .Ok(batch) => {
+                        let received_at: u64 = std.sys.Clock.now()
+                        append_received_batch(
+                            sink_kind,
+                            cfg.sink_name,
+                            ch_cfg,
+                            mut acc,
+                            mut scratch,
+                            batch,
+                            received_at,
+                            flush_sink,
+                            pm,
+                            mut emitted_since_trim,
+                        )
+                    },
+                    .Err(_) => {
+                        running = false
+                        false
+                    },
+                }
+            }
+            if ready {
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                emitted_since_trim += 1u64
+                if emitted_since_trim >= 16u64 {
+                    let _ = std.mem.trim_heap()
+                    emitted_since_trim = 0u64
+                }
+            }
+            pm.set_queue_size(ingest_ch.len().to_i64())
+        } else {
+            let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
+            if wait_ms == 0u64 {
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                emitted_since_trim += 1u64
+                if emitted_since_trim >= 16u64 {
+                    let _ = std.mem.trim_heap()
+                    emitted_since_trim = 0u64
+                }
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            } else {
+                let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+                let ready: bool = {
+                    match ingest_ch.recv_timeout(wait_ns) {
+                        .Ok(batch) => {
+                            let received_at: u64 = std.sys.Clock.now()
+                            append_received_batch(
+                                sink_kind,
+                                cfg.sink_name,
+                                ch_cfg,
+                                mut acc,
+                                mut scratch,
+                                batch,
+                                received_at,
+                                flush_sink,
+                                pm,
+                                mut emitted_since_trim,
+                            )
+                        },
+                        .Err(std.sync.RecvTimeoutError.Timeout) => false,
+                        .Err(std.sync.RecvTimeoutError.Closed) => {
+                            running = false
+                            false
+                        },
+                    }
+                }
+                if ready {
+                    emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    emitted_since_trim += 1u64
+                    if emitted_since_trim >= 16u64 {
+                        let _ = std.mem.trim_heap()
+                        emitted_since_trim = 0u64
+                    }
+                }
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            }
+        }
+    }
+    if !acc.is_empty() {
+        emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+    }
+    pm.set_queue_size(0i64)
+    flush_sink.close()
+}
+
+/// Worker loop draining compact pre-compressed `EncodedBatch` payloads to the active sink.
 pub fn run_flush_worker(
     sink_kind: SinkKind,
     sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    flush_ch: std.sync.Channel<bs_core.SampleBatch>,
+    flush_ch: std.sync.Channel<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     while true {
-        let next_batch: Result<bs_core.SampleBatch, std.sync.ChannelClosed> = try {
+        let next_batch: Result<EncodedBatch, std.sync.ChannelClosed> = try {
             flush_ch.recv()?
         }
         match move next_batch {
             .Err(_) => return,
-            .Ok(batch) => {
-                let sample_count: u64 = batch.len()
-                if sample_count == 0u64 {
+            .Ok(EncodedBatch { samples, approx_bytes, encode_ns, payload }) => {
+                if samples == 0u64 {
                     continue
                 }
                 pm.inc_in_flight()
                 let t0: u64 = std.sys.Clock.now()
                 let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
-                    SinkKind.Noop => Result.Ok { value: bs_pipeline.noop_flush(batch) },
+                    SinkKind.Noop => Result.Ok {
+                        value: bs_core.WriteStats {
+                            samples: samples
+                            bytes_sent: approx_bytes
+                        },
+                    },
                     SinkKind.ClickHouse => try {
-                        bs_clickhouse.send_batch(ch_cfg, batch)?
+                        bs_clickhouse.send_compressed(ch_cfg, samples, move payload)?
                     },
                 }
-                let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)
-                let elapsed_sec: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+                let send_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)
+                let total_ns: u64 = std.u64.saturating_add(encode_ns, send_ns)
+                let elapsed_sec: f64 = total_ns.to_f64() / 1_000_000_000.0
                 pm.dec_in_flight()
 
                 match move outcome {
@@ -315,7 +544,7 @@ pub fn run_flush_worker(
                         pm.record_flush_ok(sink_name, stats.samples, stats.bytes_sent, elapsed_sec)
                     },
                     .Err(bs_core.SinkError { kind, status_code, msg }) => {
-                        pm.record_flush_err(sink_name, sample_count, elapsed_sec)
+                        pm.record_flush_err(sink_name, samples, elapsed_sec)
                         let kind_str: str = match kind {
                             .Retryable => "retryable",
                             .Permanent => "permanent",
@@ -323,7 +552,7 @@ pub fn run_flush_worker(
                             .Closed => "closed",
                         }
                         std.sys.Stdio.eprintln(
-                            "bloodstream: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$sample_count): $msg",
+                            "bloodstream: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$samples): $msg",
                         )
                     },
                 }
@@ -399,8 +628,8 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
         let handler_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
 
-        let flush_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
-        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedBatch> = std.sync.Channel.new<EncodedBatch>(pipe_cfg.queue_size)
+        let flush_sink: std.sync.Sink<EncodedBatch> = flush_ch.sink()
 
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(pipe_cfg.queue_size)
         let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -415,7 +644,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
 
         scope {
             let batcher_task = fork {
-                bs_pipeline.run_batcher(batcher_cfg, ingest_ch, flush_sink, batcher_pm)
+                run_encoded_batcher(batcher_cfg, sink_kind, ch_cfg, ingest_ch, flush_sink, batcher_pm)
             }
 
             let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(pipe_cfg.workers)
@@ -472,7 +701,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         ingest_sink.release()
         flush_sink.release()
         std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
-        std.sync.Channel.release<bs_core.SampleBatch>(move flush_ch)
+        std.sync.Channel.release<EncodedBatch>(move flush_ch)
         pm.close()
     }
 

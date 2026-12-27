@@ -71,11 +71,17 @@ priv fn datetime64_ns_type() -> bh_types.DataType {
     bh_types.DataType.DateTime64 { scale: 9u8, tz: "" }
 }
 
-priv fn build_string_column(values: [str], rows: u64) -> bh_types.ColumnData {
-    let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(rows, rows * 24u64)
+const NO_LC_REMAP: u32 = 0xffff_ffffu32
+
+priv fn build_string_column_from_ids(
+    pool: bs_core.StringPool,
+    ids: [u32],
+    rows: u64,
+) -> bh_types.ColumnData {
+    let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(rows, rows * 16u64)
     let i: u64 = 0u64
     while i < rows {
-        sc.push_str(values[i])
+        sc.push_bytes(pool.get_bytes(ids[i]))
         i += 1u64
     }
     bh_types.ColumnData.String(sc)
@@ -91,32 +97,44 @@ priv fn build_repeated_string_column(value: str, rows: u64) -> bh_types.ColumnDa
     bh_types.ColumnData.String(sc)
 }
 
-/// Builds a `LowCardinality(String)` column with a dictionary deduplicated in
-/// first-seen order.
-priv fn build_low_cardinality_strings(values: [str], rows: u64) -> bh_types.ColumnData {
-    let seen: std.Map<str, u32> = std.Map.with_capacity<str, u32>(std.num.min<u64>(rows, 4096u64))
-    let dict_entries: Vec<str> = Vec.with_capacity(std.num.min<u64>(rows, 4096u64))
+/// Builds a `LowCardinality(String)` column in O(1) per row using the pool's
+/// deduplicated string IDs (zero hash maps, zero string clones).
+priv fn build_low_cardinality_from_ids(
+    pool: bs_core.StringPool,
+    ids: [u32],
+    rows: u64,
+) -> bh_types.ColumnData {
+    let pool_len: u64 = pool.len()
+    let remap: Vec<u32> = Vec.with_capacity(pool_len)
+    let p: u64 = 0u64
+    while p < pool_len {
+        remap.push(NO_LC_REMAP)
+        p += 1u64
+    }
+    let dict_ids: Vec<u32> = Vec.with_capacity(std.num.min<u64>(rows, 256u64))
     let indices: Vec<u32> = Vec.with_capacity(rows)
     let i: u64 = 0u64
     while i < rows {
-        let v: str = values[i]
-        match seen.index_of_str_opt(v) {
-            .Some(idx) => indices.push(idx.to_u32()),
-            .None => {
-                let idx: u32 = dict_entries.len().to_u32()
-                seen.insert(v.clone(), idx)
-                dict_entries.push(v.clone())
-                indices.push(idx)
-            },
+        let pid: u32 = ids[i]
+        let mapped: u32 = remap[pid.to_u64()]
+        if mapped == NO_LC_REMAP {
+            let idx: u32 = dict_ids.len().to_u32()
+            remap[pid.to_u64()] = idx
+            dict_ids.push(pid)
+            indices.push(idx)
+        } else {
+            indices.push(mapped)
         }
         i += 1u64
     }
     let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(
-        dict_entries.len(),
-        dict_entries.len() * 24u64,
+        dict_ids.len(),
+        dict_ids.len() * 16u64,
     )
-    for entry in dict_entries {
-        sc.push_str(entry)
+    let d: u64 = 0u64
+    while d < dict_ids.len() {
+        sc.push_bytes(pool.get_bytes(dict_ids[d]))
+        d += 1u64
     }
     bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
         dict: std.Box.new(bh_types.ColumnData.String(sc))
@@ -126,53 +144,24 @@ priv fn build_low_cardinality_strings(values: [str], rows: u64) -> bh_types.Colu
 }
 
 /// Builds a `Map(LowCardinality(String), String)` column directly from the
-/// batch's cumulative CSR offsets without per-row `Map` allocations.
+/// batch's cumulative CSR offsets and interned string IDs.
 priv fn build_map_column(
+    pool: bs_core.StringPool,
     rows: u64,
-    offsets: [u64],
-    keys: [str],
-    values: [str],
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
 ) -> bh_types.ColumnData {
     let map_offsets: Vec<u64> = Vec.with_capacity(rows + 1u64)
     map_offsets.push(0u64)
     let r: u64 = 0u64
     while r < rows {
-        map_offsets.push(offsets[r])
+        map_offsets.push(offsets[r].to_u64())
         r += 1u64
     }
-    let total: u64 = if rows > 0u64 { offsets[rows - 1u64] } else { 0u64 }
-    let seen: std.Map<str, u32> = std.Map.with_capacity<str, u32>(std.num.min<u64>(total, 4096u64))
-    let dict_entries: Vec<str> = Vec.with_capacity(std.num.min<u64>(total, 4096u64))
-    let key_indices: Vec<u32> = Vec.with_capacity(total)
-    let val_sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(total, total * 16u64)
-    let e: u64 = 0u64
-    while e < total {
-        let k: str = keys[e]
-        match seen.index_of_str_opt(k) {
-            .Some(idx) => key_indices.push(idx.to_u32()),
-            .None => {
-                let idx: u32 = dict_entries.len().to_u32()
-                seen.insert(k.clone(), idx)
-                dict_entries.push(k.clone())
-                key_indices.push(idx)
-            },
-        }
-        val_sc.push_str(values[e])
-        e += 1u64
-    }
-    let key_sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(
-        dict_entries.len(),
-        dict_entries.len() * 24u64,
-    )
-    for entry in dict_entries {
-        key_sc.push_str(entry)
-    }
-    let key_cd: bh_types.ColumnData = bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
-        dict: std.Box.new(bh_types.ColumnData.String(key_sc))
-        indices: key_indices
-        is_nullable: false
-    })
-    let value_cd: bh_types.ColumnData = bh_types.ColumnData.String(val_sc)
+    let total: u64 = if rows > 0u64 { offsets[rows - 1u64].to_u64() } else { 0u64 }
+    let key_cd: bh_types.ColumnData = build_low_cardinality_from_ids(pool, key_ids, total)
+    let value_cd: bh_types.ColumnData = build_string_column_from_ids(pool, val_ids, total)
     bh_types.ColumnData.Map(bh_types.MapColumn {
         offsets: map_offsets
         keys: std.Box.new(key_cd)
@@ -194,10 +183,11 @@ pub fn sample_batch_to_block(
         name: "ResourceAttributes"
         dtype: map_lc_string_type()
         data: build_map_column(
+            batch.strings,
             rows,
             batch.res_attr_offsets.view_of(),
-            batch.res_attr_keys.view_of(),
-            batch.res_attr_values.view_of(),
+            batch.res_attr_key_ids.view_of(),
+            batch.res_attr_val_ids.view_of(),
         )
     })
     columns.push(bh_types.Column {
@@ -213,31 +203,32 @@ pub fn sample_batch_to_block(
     columns.push(bh_types.Column {
         name: "ServiceName"
         dtype: lc_string_type()
-        data: build_low_cardinality_strings(batch.service_names.view_of(), rows)
+        data: build_low_cardinality_from_ids(batch.strings, batch.service_name_ids.view_of(), rows)
     })
     columns.push(bh_types.Column {
         name: "MetricName"
         dtype: bh_types.DataType.String
-        data: build_string_column(batch.metric_names.view_of(), rows)
+        data: build_string_column_from_ids(batch.strings, batch.metric_name_ids.view_of(), rows)
     })
     columns.push(bh_types.Column {
         name: "MetricDescription"
         dtype: bh_types.DataType.String
-        data: build_string_column(batch.descriptions.view_of(), rows)
+        data: build_string_column_from_ids(batch.strings, batch.description_ids.view_of(), rows)
     })
     columns.push(bh_types.Column {
         name: "MetricUnit"
         dtype: bh_types.DataType.String
-        data: build_string_column(batch.units.view_of(), rows)
+        data: build_string_column_from_ids(batch.strings, batch.unit_ids.view_of(), rows)
     })
     columns.push(bh_types.Column {
         name: "Attributes"
         dtype: map_lc_string_type()
         data: build_map_column(
+            batch.strings,
             rows,
             batch.attr_offsets.view_of(),
-            batch.attr_keys.view_of(),
-            batch.attr_values.view_of(),
+            batch.attr_key_ids.view_of(),
+            batch.attr_val_ids.view_of(),
         )
     })
     columns.push(bh_types.Column {
@@ -651,6 +642,255 @@ pub fn encode_native_block(block: bh_types.Block, mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn write_native_bytes(raw: [u8], mut out: std.bytes.Bytes) {
+    bh_types.write_varuint(raw.len(), mut out)
+    out.push_bytes(raw)
+}
+
+priv fn write_lc_from_ids(
+    pool: bs_core.StringPool,
+    ids: [u32],
+    count: u64,
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut col_indices: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    if count == 0u64 {
+        return
+    }
+    dict_ids.clear()
+    col_indices.clear()
+    let i: u64 = 0u64
+    while i < count {
+        let pid: u32 = ids[i]
+        let mapped: u32 = remap[pid.to_u64()]
+        if mapped == NO_LC_REMAP {
+            let next_idx: u32 = dict_ids.len().to_u32()
+            remap[pid.to_u64()] = next_idx
+            dict_ids.push(pid)
+            col_indices.push(next_idx)
+        } else {
+            col_indices.push(mapped)
+        }
+        i += 1u64
+    }
+
+    let dict_len: u64 = dict_ids.len()
+    let idx_type: u64 = bh_types.dict_index_width(dict_len).to_u64()
+    // 0x0600 = HasAdditionalKeysBit (0x0200) | NeedUpdateDictionary (0x0400).
+    let flags: u64 = idx_type | 0x0600u64
+    out.push_u64_le(flags)
+    out.push_u64_le(dict_len)
+    let d: u64 = 0u64
+    while d < dict_len {
+        let pid: u32 = dict_ids[d]
+        write_native_bytes(pool.get_bytes(pid), mut out)
+        // Reset only touched slots so `remap` can be reused across columns in O(|dict|).
+        remap[pid.to_u64()] = NO_LC_REMAP
+        d += 1u64
+    }
+    out.push_u64_le(count)
+    if idx_type == 0u64 {
+        let k: u64 = 0u64
+        while k < count {
+            out.push_byte(col_indices[k].to_u8())
+            k += 1u64
+        }
+    } else if idx_type == 1u64 {
+        let k: u64 = 0u64
+        while k < count {
+            out.push_u16_le(col_indices[k].to_u16())
+            k += 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < count {
+            out.push_u32_le(col_indices[k])
+            k += 1u64
+        }
+    }
+}
+
+priv fn write_native_map_column(
+    name: str,
+    pool: bs_core.StringPool,
+    rows: u64,
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut col_indices: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Map(LowCardinality(String), String)", mut out)
+    if rows == 0u64 {
+        return
+    }
+    // Phase-1 state prefix for Map key LowCardinality(String).
+    out.push_u64_le(1u64)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u64_le(offsets[r].to_u64())
+        r += 1u64
+    }
+    let total: u64 = offsets[rows - 1u64].to_u64()
+    write_lc_from_ids(pool, key_ids, total, mut remap, mut dict_ids, mut col_indices, mut out)
+    let e: u64 = 0u64
+    while e < total {
+        write_native_bytes(pool.get_bytes(val_ids[e]), mut out)
+        e += 1u64
+    }
+}
+
+priv fn write_native_string_col_from_ids(
+    name: str,
+    pool: bs_core.StringPool,
+    ids: [u32],
+    rows: u64,
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("String", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        write_native_bytes(pool.get_bytes(ids[r]), mut out)
+        r += 1u64
+    }
+}
+
+priv fn write_native_repeated_string_col(
+    name: str,
+    value: str,
+    rows: u64,
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("String", mut out)
+    let raw: [u8] = value
+    let r: u64 = 0u64
+    while r < rows {
+        write_native_bytes(raw, mut out)
+        r += 1u64
+    }
+}
+
+/// Encodes `batch` directly in ClickHouse `Native` (`client_revision = 0`)
+/// format for the 12-column `otel_metrics_gauge` schema without allocating an
+/// intermediate `bh_types.Block` or hash maps.
+pub fn encode_native_batch(
+    batch: bs_core.SampleBatch,
+    scope_name: str,
+    scope_version: str,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.rows
+    bh_types.write_varuint(12u64, mut out)
+    bh_types.write_varuint(rows, mut out)
+
+    let pool_len: u64 = batch.strings.len()
+    let remap: Vec<u32> = Vec.with_capacity(pool_len)
+    if rows > 0u64 {
+        let p: u64 = 0u64
+        while p < pool_len {
+            remap.push(NO_LC_REMAP)
+            p += 1u64
+        }
+    }
+    let dict_ids: Vec<u32> = Vec.with_capacity(64u64)
+    let max_lc: u64 = std.num.max<u64>(
+        rows,
+        std.num.max<u64>(batch.attr_key_ids.len(), batch.res_attr_key_ids.len()),
+    )
+    let col_indices: Vec<u32> = if rows > 0u64 { Vec.with_capacity(max_lc) } else { [] }
+
+    // 1. ResourceAttributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "ResourceAttributes",
+        batch.strings,
+        rows,
+        batch.res_attr_offsets.view_of(),
+        batch.res_attr_key_ids.view_of(),
+        batch.res_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut col_indices,
+        mut out,
+    )
+    // 2. ScopeName: String
+    write_native_repeated_string_col("ScopeName", scope_name, rows, mut out)
+    // 3. ScopeVersion: String
+    write_native_repeated_string_col("ScopeVersion", scope_version, rows, mut out)
+    // 4. ServiceName: LowCardinality(String)
+    write_native_string("ServiceName", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.service_name_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 5. MetricName: String
+    write_native_string_col_from_ids("MetricName", batch.strings, batch.metric_name_ids.view_of(), rows, mut out)
+    // 6. MetricDescription: String
+    write_native_string_col_from_ids("MetricDescription", batch.strings, batch.description_ids.view_of(), rows, mut out)
+    // 7. MetricUnit: String
+    write_native_string_col_from_ids("MetricUnit", batch.strings, batch.unit_ids.view_of(), rows, mut out)
+    // 8. Attributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "Attributes",
+        batch.strings,
+        rows,
+        batch.attr_offsets.view_of(),
+        batch.attr_key_ids.view_of(),
+        batch.attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut col_indices,
+        mut out,
+    )
+    // 9. StartTimeUnix: DateTime64(9)
+    write_native_string("StartTimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        bh_types.write_i64_le(batch.start_time_ns[r], mut out)
+        r += 1u64
+    }
+    // 10. TimeUnix: DateTime64(9)
+    write_native_string("TimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    r = 0u64
+    while r < rows {
+        bh_types.write_i64_le(batch.time_ns[r], mut out)
+        r += 1u64
+    }
+    // 11. Value: Float64
+    write_native_string("Value", mut out)
+    write_native_string("Float64", mut out)
+    r = 0u64
+    while r < rows {
+        out.push_u64_le(std.f64.to_bits(batch.values[r]))
+        r += 1u64
+    }
+    // 12. Flags: UInt32
+    write_native_string("Flags", mut out)
+    write_native_string("UInt32", mut out)
+    r = 0u64
+    while r < rows {
+        out.push_u32_le(batch.flags[r])
+        r += 1u64
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ClickHouse `RowBinary` encoder.
 // ---------------------------------------------------------------------------
@@ -674,29 +914,29 @@ pub fn encode_row_binary(
     let res_prev: u64 = 0u64
     let attr_prev: u64 = 0u64
     while r < rows {
-        let res_end: u64 = batch.res_attr_offsets[r]
+        let res_end: u64 = batch.res_attr_offsets[r].to_u64()
         bh_types.write_varuint(res_end - res_prev, mut out)
         let j: u64 = res_prev
         while j < res_end {
-            write_row_string(batch.res_attr_keys[j], mut out)
-            write_row_string(batch.res_attr_values[j], mut out)
+            write_native_bytes(batch.strings.get_bytes(batch.res_attr_key_ids[j]), mut out)
+            write_native_bytes(batch.strings.get_bytes(batch.res_attr_val_ids[j]), mut out)
             j += 1u64
         }
         res_prev = res_end
 
         write_row_string(scope_name, mut out)
         write_row_string(scope_version, mut out)
-        write_row_string(batch.service_names[r], mut out)
-        write_row_string(batch.metric_names[r], mut out)
-        write_row_string(batch.descriptions[r], mut out)
-        write_row_string(batch.units[r], mut out)
+        write_native_bytes(batch.strings.get_bytes(batch.service_name_ids[r]), mut out)
+        write_native_bytes(batch.strings.get_bytes(batch.metric_name_ids[r]), mut out)
+        write_native_bytes(batch.strings.get_bytes(batch.description_ids[r]), mut out)
+        write_native_bytes(batch.strings.get_bytes(batch.unit_ids[r]), mut out)
 
-        let attr_end: u64 = batch.attr_offsets[r]
+        let attr_end: u64 = batch.attr_offsets[r].to_u64()
         bh_types.write_varuint(attr_end - attr_prev, mut out)
         let k: u64 = attr_prev
         while k < attr_end {
-            write_row_string(batch.attr_keys[k], mut out)
-            write_row_string(batch.attr_values[k], mut out)
+            write_native_bytes(batch.strings.get_bytes(batch.attr_key_ids[k]), mut out)
+            write_native_bytes(batch.strings.get_bytes(batch.attr_val_ids[k]), mut out)
             k += 1u64
         }
         attr_prev = attr_end
@@ -715,6 +955,18 @@ pub fn encode_row_binary(
 
 const LZ4_BLOCK_CHUNK_BYTES: u64 = 1_048_576u64
 
+/// Copies oversized compression outputs into an exact-sized `Vec<u8>` so queued
+/// payloads do not retain uncompressed-sized backing allocations (e.g. `zstd.compress`
+/// pre-allocates `raw.len() + (raw.len() >> 7) + 64`).
+priv fn shrink_bytes_exact(move v: Vec<u8>) -> Vec<u8> {
+    if v.cap() <= std.u64.saturating_add(v.len(), 4096u64) {
+        return v
+    }
+    let exact: Vec<u8> = Vec.with_capacity_u8(v.len())
+    exact.push_bytes(v.view_of())
+    exact
+}
+
 /// Compresses `raw` according to `compression`.
 ///
 /// `Zstd` emits a standard zstd frame (sent with `Content-Encoding: zstd`).
@@ -730,7 +982,7 @@ pub fn compress_payload(
             out.push_bytes(raw)
             out
         },
-        Compression.Zstd => std.compress.zstd.compress(raw),
+        Compression.Zstd => shrink_bytes_exact(std.compress.zstd.compress(raw)),
         Compression.Lz4 => {
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
             let scratch: lz4.CompressScratch = lz4.CompressScratch.new()
@@ -753,7 +1005,7 @@ pub fn compress_payload(
                 }
                 pos = end
             }
-            std.bytes.Bytes.into_vec(move out)
+            shrink_bytes_exact(std.bytes.Bytes.into_vec(move out))
         },
     }
 }
@@ -1006,13 +1258,43 @@ priv fn retry_schedule(cfg: ClickHouseConfig) -> schedule.Schedule {
     }
 }
 
-/// Encodes, compresses, and sends `batch` to ClickHouse over HTTP, retrying
-/// transport failures and retryable HTTP statuses with jittered exponential backoff.
-pub fn send_batch(
+/// Encodes and compresses `batch` using caller-owned reusable `scratch`,
+/// returning only the compact compressed payload bytes.
+pub fn encode_and_compress_with_buf(
     cfg: ClickHouseConfig,
     batch: bs_core.SampleBatch,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+    scratch.clear()
+    let want: u64 = std.u64.saturating_add(std.u64.saturating_mul(batch.rows, 128u64), 256u64)
+    if scratch.cap() < want {
+        scratch.grow(want)
+    }
+    match cfg.format {
+        WireFormat.Native => {
+            encode_native_batch(batch, cfg.scope_name, cfg.scope_version, mut scratch)
+        },
+        WireFormat.RowBinary => {
+            encode_row_binary(batch, cfg.scope_name, cfg.scope_version, mut scratch)
+        },
+    }
+    compress_payload(scratch.view_of(), cfg.compression)?
+}
+
+/// Sends a pre-encoded, pre-compressed ClickHouse insert payload with
+/// jittered exponential-backoff retries.
+pub fn send_compressed(
+    cfg: ClickHouseConfig,
+    samples: u64,
+    move payload: Vec<u8>,
 ) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
-    if batch.is_empty() {
+    if samples == 0u64 {
         return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
     }
     if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
@@ -1021,37 +1303,16 @@ pub fn send_batch(
             "invalid ClickHouse database or table SQL identifier",
         )
     }
-
-    let raw: Vec<u8> = match cfg.format {
-        WireFormat.Native => {
-            let block: bh_types.Block = sample_batch_to_block(
-                batch,
-                cfg.scope_name,
-                cfg.scope_version,
-            )
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch.rows * 128u64 + 256u64)
-            encode_native_block(block, mut out)
-            std.bytes.Bytes.into_vec(move out)
-        },
-        WireFormat.RowBinary => {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch.rows * 128u64 + 64u64)
-            encode_row_binary(batch, cfg.scope_name, cfg.scope_version, mut out)
-            std.bytes.Bytes.into_vec(move out)
-        },
-    }
-
-    let payload: Vec<u8> = compress_payload(raw.view_of(), cfg.compression)?
     let payload_len: u64 = payload.len()
     let url: str = build_insert_url(cfg)
     let req: http.ClientRequest = build_request(cfg, url, move payload)?
-
     let sched: schedule.Schedule = retry_schedule(cfg)
-    let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(batch.rows, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
+    let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(samples, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
     let outcome: Result<bool, bs_core.SinkError> = schedule.retry_with(
         sched,
         jitter_seed,
         |_attempt: u64| -> Result<bool, bs_core.SinkError> {
-            attempt_send(req.clone())
+            attempt_send(req)
         },
         |err: bs_core.SinkError| -> bool {
             err.kind == bs_core.SinkErrorKind.Retryable
@@ -1061,7 +1322,45 @@ pub fn send_batch(
         },
     )
     match outcome {
-        .Ok(_) => bs_core.WriteStats { samples: batch.len(), bytes_sent: payload_len },
+        .Ok(_) => bs_core.WriteStats { samples: samples, bytes_sent: payload_len },
         .Err(err) => fail err,
     }
+}
+
+priv fn encode_owned_payload(
+    cfg: ClickHouseConfig,
+    move batch: bs_core.SampleBatch,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_and_compress_with_buf(cfg, batch, mut scratch)?
+}
+
+/// Encodes, compresses, and sends `batch` to ClickHouse over HTTP, retrying
+/// transport failures and retryable HTTP statuses with jittered exponential backoff.
+pub fn send_batch(
+    cfg: ClickHouseConfig,
+    batch: bs_core.SampleBatch,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    if batch.is_empty() {
+        return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
+    }
+    let samples: u64 = batch.len()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let payload: Vec<u8> = encode_and_compress_with_buf(cfg, batch, mut scratch)?
+    send_compressed(cfg, samples, move payload)?
+}
+
+/// Owned variant of `send_batch` that frees `batch` and the uncompressed wire
+/// buffer before beginning the HTTP request so in-flight workers retain only
+/// the compressed payload during ClickHouse RTT.
+pub fn send_batch_owned(
+    cfg: ClickHouseConfig,
+    move batch: bs_core.SampleBatch,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    if batch.is_empty() {
+        return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
+    }
+    let samples: u64 = batch.len()
+    let payload: Vec<u8> = encode_owned_payload(cfg, move batch)?
+    send_compressed(cfg, samples, move payload)?
 }

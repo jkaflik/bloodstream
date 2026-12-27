@@ -52,22 +52,27 @@ test "BatchAccumulator flushes at row threshold and resets" {
     match ready {
         .Some(batch) => {
             assert batch.len() == 3u64
-            assert batch.approx_bytes() == 924u64
+            assert batch.approx_bytes() == 301u64
         },
         .None => assert false,
     }
     assert (acc.drain() is .None)
 }
 
-test "BatchAccumulator flushes at approx_bytes threshold" {
-    let acc: BatchAccumulator = BatchAccumulator.new(1_000u64, 700u64, 1_000u64)
-    // Two rows are 616 approx bytes, below the 700 byte limit.
-    assert (acc.push(sample_batch(2u64, "cpu"), 0u64) is .None)
+test "BatchAccumulator flushes at expanded_bytes threshold and detects would_exceed" {
+    let acc: BatchAccumulator = BatchAccumulator.new(1_000u64, 400u64, 1_000u64)
+    // Two rows are 333 expanded bytes (229 compact + 104 expanded strings), below the 400 byte limit.
+    let two: bs_core.SampleBatch = sample_batch(2u64, "cpu")
+    assert two.expanded_bytes() == 333u64
+    assert (acc.push(two, 0u64) is .None)
+    // Appending another 2-row batch would exceed 400 expanded bytes.
+    assert acc.would_exceed(sample_batch(2u64, "cpu"))
     let ready: Option<bs_core.SampleBatch> = acc.push(sample_batch(1u64, "cpu"), 1u64)
     match ready {
         .Some(batch) => {
             assert batch.len() == 3u64
-            assert batch.approx_bytes() == 924u64
+            assert batch.approx_bytes() == 301u64
+            assert batch.expanded_bytes() == 457u64
         },
         .None => assert false,
     }
@@ -107,7 +112,7 @@ test "noop_flush reports batch counts and approximate bytes" {
     let batch: bs_core.SampleBatch = sample_batch(3u64, "cpu")
     let stats: bs_core.WriteStats = noop_flush(batch)
     assert stats.samples == 3u64
-    assert stats.bytes_sent == 924u64
+    assert stats.bytes_sent == 301u64
     assert stats.bytes_sent == batch.approx_bytes()
 }
 
