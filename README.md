@@ -25,10 +25,13 @@ Prometheus (Remote Write 2.0, Snappy + Protobuf)
   │  POST /api/v1/write
   ▼
 [Ingest HTTP/1.1 Server]   (pkg/http + pkg/snappy + pkg/proto)
-  │  direct decode → compact columnar SampleBatch (CSR attribute arrays)
+  │  direct decode → interned StringPool + columnar SampleBatch (u32 IDs + CSR offsets)
   ▼
-[Pipeline & Fan-out]       (batcher → bounded MPMC Channel → N worker tasks)
-  ├──► [clickhouse]        bh_types.Block → Native/RowBinary → zstd/bh_codec → HTTPS :8443
+[Batcher & Pre-Encoder]    (single reused buffer → direct Native/RowBinary → exact-sized zstd/lz4)
+  │  bounded MPMC Channel of compact compressed payloads
+  ▼
+[Worker Pool & Fan-out]    (N parallel HTTP/HTTPS workers with jittered retries)
+  ├──► [clickhouse]        direct Native / RowBinary → zstd / bh_codec LZ4 → HTTPS :8443
   ├──► [noop]              benchmarking / dry-run sink
   └──► [future sinks]      pluggable Sink trait (Parquet/S3, PRW forwarder, OTLP, …)
 ```
@@ -42,15 +45,60 @@ Prometheus (Remote Write 2.0, Snappy + Protobuf)
   - Symbol-table interning (`symbols` + `labels_refs`), sample timestamps, metadata (`help`, `unit`), created timestamps, and Prometheus stale-NaN (`0x7ff0000000000002`) handling.
   - Spec-compliant response headers: `X-Prometheus-Remote-Write-Samples-Written`, `X-Prometheus-Remote-Write-Histograms-Written`, `X-Prometheus-Remote-Write-Exemplars-Written` (histograms and exemplars are currently reported as `0` written while float samples are persisted).
 - **Pluggable multi-destination pipeline (`bs_core` + `bs_pipeline`)**
-  - Compact columnar `SampleBatch` with CSR-encoded attributes (zero per-sample `Map` allocations).
-  - Configurable row/byte/time batching, bounded MPMC queue with explicit backpressure (`429`/`503`), parallel flush workers, exponential backoff retries with jitter (`pkg/schedule`), and graceful `SIGTERM`/`SIGINT` drain.
+  - Compact columnar `SampleBatch` backed by a flat interned `StringPool` (`u32` IDs + CSR-encoded attributes, zero per-sample string or `Map` allocations).
+  - Single-buffer in-place batch accumulation and pre-compression with expanded-wire amplification guards, bounded MPMC queues with explicit backpressure (`429`/`503`), parallel flush workers, exponential backoff retries with jitter (`pkg/schedule`), periodic/idle heap trimming (`std.mem.trim_heap`), and graceful `SIGTERM`/`SIGINT` drain.
 - **ClickHouse destination (`bs_clickhouse`)**
-  - Uses [BloodHouse](https://github.com/sdairs/bloodhouse) `bh_types` + `bh_codec` to emit ClickHouse **`Native`** (columnar) or **`RowBinary`** payloads directly into OpenTelemetry-compatible `otel_metrics_gauge` tables.
-  - Compresses HTTP request bodies with `zstd` (`Content-Encoding: zstd`) or ClickHouse native block framing (`bh_codec` LZ4 + CityHash128) over pooled keep-alive HTTP/HTTPS connections (`pkg/http` + `pkg/http/tls`).
+  - Direct ClickHouse **`Native`** (`encode_native_batch`, O(1) `LowCardinality` dictionary remapping) and **`RowBinary`** encoders, plus [BloodHouse](https://github.com/sdairs/bloodhouse) `bh_types` + `bh_codec` interop and byte-for-byte wire equivalence tests.
+  - Compresses HTTP request bodies with exact-sized `zstd` (`Content-Encoding: zstd`) or ClickHouse native block framing (`bh_codec` LZ4 + CityHash128) over pooled keep-alive HTTP/HTTPS connections (`pkg/http` + `pkg/http/tls`).
   - Configurable `async_insert` and `wait_for_async_insert`.
 - **Observability**
   - Native Prometheus `/metrics` endpoint (`pkg/metrics`) exposing received/written/failed samples, queue depth, in-flight flushes, batch sizes, and ClickHouse flush latency histograms.
   - `/healthz` and `/readyz` probes.
+
+---
+
+## AI-Agent Engineering Case Study: Profiling & Optimizing Memory
+
+Bloodstream was designed, implemented, tested, deployed as a shadow writer, profiled, and optimized by AI coding agents — even in a brand-new, pre-alpha language with minimal training-data footprint.
+
+The numbers below are **not** intended as a language shootout or a claim that Blood is inherently faster than Go or OpenTelemetry Collector. OpenTelemetry Collector is a mature, general-purpose observability pipeline supporting dozens of protocols, processors, and schemas, whereas Bloodstream is a single-purpose Prometheus Remote Write 2.0 writer. Rather, this is a concrete case study in **how an AI agent approaches real systems engineering**: shipping a working v1, hitting an actual production OOM, measuring heap internals instead of guessing, redesigning data layouts, catching subtle allocator traps through independent cross-model code review, and verifying the result under live traffic.
+
+### 1. The v1 failure: immediate parity, followed by OOM
+
+When the initial implementation (`143b93e`) was deployed to a Kubernetes cluster as a shadow `remoteWrite` target alongside an existing 2-replica OpenTelemetry Collector receiving ~14.6k samples/sec (~6,090 unique metrics), it immediately achieved row parity in ClickHouse Cloud — and then **OOMKilled at its `256 MiB` memory limit** within ~60 seconds.
+
+### 2. Local reproduction & heap profiling
+
+Instead of guessing or bumping container limits, the agent built a local reproduction using [`bs_chaos`](tools/bs_chaos) against a mock ClickHouse endpoint with a realistic `250 ms` RTT, then inspected live heap buckets (`heap -s`, `vmmap`):
+
+- **Expanded string columns:** `SampleBatch` held 9 `Vec<str>` columns — exploding PRW 2.0's compact deduplicated symbol table into hundreds of thousands of heap strings and 24-byte headers per 10,000-row batch, only for the ClickHouse encoder to immediately re-deduplicate them with hash maps.
+- **Multi-copy worker fan-out:** All 8 flush workers concurrently cloned `SampleBatch` into an intermediate `bh_types.Block`, serialized a multi-MB `Native` buffer, and retained both the batch and the uncompressed buffer across the entire ClickHouse HTTP RTT.
+- **Uncompressed queue & allocator retention:** Up to 64 uncompressed 10k-row batches could queue in `flush_ch`, and multi-threaded `malloc`/`free` churn fragmented allocator arenas without releasing pages back to the OS.
+
+### 3. Data-layout & pipeline redesign (`651bfdc`)
+
+- **Interned `StringPool` (`bs_core` + `bs_prw`):** Replaced 9 `Vec<str>` columns with one contiguous UTF-8 byte buffer (`Vec<u8>`) addressed by `u32` IDs. PRW 2.0 symbols are interned once in Pass 1 and the lookup map is immediately dropped; Pass 2 decodes timeseries and samples using pure `u32` IDs and reused scratch vectors with zero per-sample string allocations.
+- **Direct `Native` encoder (`bs_clickhouse`):** Added `encode_native_batch` to serialize ClickHouse `Native` wire format directly from `SampleBatch`, deduplicating `LowCardinality(String)` columns via O(1) flat `u32` remap tables (zero hash maps, zero intermediate `bh_types.Block`), verified byte-for-byte against `encode_native_block`.
+- **Single-buffer pre-compressed batcher (`bs_pipeline` + `apps/bloodstream`):** Moved encoding and compression onto the single batcher thread using one reused `SampleBatch` and one reused wire scratch buffer, so `flush_ch` and all 8 HTTP workers only hold compact compressed payloads (~100 KB), paired with periodic/idle `std.mem.trim_heap()` and `MALLOC_ARENA_MAX=2` in [`Dockerfile`](Dockerfile).
+
+### 4. Catch from independent cross-model review
+
+Before redeploying, an independent cross-model code review inspected Blood's standard library and caught a subtle allocation trap: `std.compress.zstd.compress` pre-allocates its output `Vec<u8>` to `raw.len() + (raw.len() >> 7) + 64` and returns it without shrinking, meaning every ~100 KB queued payload still retained a multi-megabyte backing allocation under backpressure. The review also flagged cross-request expanded-wire amplification in the accumulator and Pass 1 symbol-table memory bounds.
+
+Copying compressed outputs into exact-sized vectors (`shrink_bytes_exact`), flushing on `expanded_bytes()` before appending, and bounding retained vector/map capacities dropped local 5-wave `250 ms` RTT peak footprint from **207 MiB down to a flat 32 MiB plateau** (86/86 tests passing).
+
+### 5. Live shadow-write observation
+
+After redeploying `651bfdc` to the same live ~14.6k samples/sec Kubernetes shadow stream (keeping the `256 MiB` limit):
+
+| Metric (~14.6k samples/sec real PRW 2.0 stream) | Initial Bloodstream v1 (`143b93e`) | Optimized Bloodstream (`651bfdc`, 1 pod) | Existing OTel Collector (2 pods, general-purpose) |
+|---|---:|---:|---:|
+| **Memory (RSS)** | OOMKilled at `256 MiB` | **18 – 20 MiB** | `578 – 794 MiB` total (`~200–495 MiB`/pod) |
+| **CPU** | `~69m` before OOM | **22m – 23m** | `137m – 196m` total |
+| **ClickHouse row parity (105 s PRW window)** | Partial (restarts) | **1,440,876 rows** (6,092 metrics) | **1,440,854 rows** (6,091 metrics) |
+| **Steady-state errors / drops / 429s** | OOM crash loop | **0 / 0 / 0** (~10.9 B/sample on wire) | — |
+
+The key takeaway is methodological: **good systems engineering still comes down to data layout, ownership lifetimes, allocator behavior, profiling real workloads, and adversarial review — and an AI agent can execute that entire loop end-to-end.**
 
 ---
 
@@ -63,6 +111,7 @@ Prometheus (Remote Write 2.0, Snappy + Protobuf)
 | `packages/bs_pipeline` | Batcher, bounded channel queue, worker pool, retry loop, and Prometheus metrics. |
 | `packages/bs_clickhouse` | ClickHouse HTTP destination built on `sdairs/bloodhouse` (`bh_types`, `bh_codec`). |
 | `apps/bloodstream` | Executable server, TOML + environment configuration, HTTP routing, and graceful shutdown. |
+| `tools/bs_chaos` | Deterministic PRW 2.0 fuzz, backpressure, and live load/chaos driver. |
 
 ---
 
