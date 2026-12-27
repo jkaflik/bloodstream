@@ -1,0 +1,1088 @@
+/// Chaos tester & PRW 2.0 load/fault driver for Bloodstream.
+namespace bs_chaos
+
+/// Official Prometheus Remote Write 2.0 content type.
+pub const PRW_CONTENT_TYPE: str = "application/x-protobuf; proto=io.prometheus.write.v2.Request"
+/// Content encoding used by PRW 2.0 requests.
+pub const SNAPPY_ENCODING: str = "snappy"
+/// Default HTTP endpoint for a local Bloodstream instance.
+pub const DEFAULT_URL: str = "http://127.0.0.1:9090/api/v1/write"
+/// Default deterministic PRNG seed.
+pub const DEFAULT_SEED: u64 = 0x5eed_cafe_1337u64
+
+/// Deterministic SplitMix64 PRNG.
+@derive(Copy, Eq, Show)
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: seed }
+}
+
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    r.state = std.u64.wrapping_add(r.state, 0x9e3779b97f4a7c15u64)
+    let z0: u64 = r.state
+    let z1: u64 = std.u64.wrapping_mul(z0 ^ (z0 >> 30u64), 0xbf58476d1ce4e5b9u64)
+    let z2: u64 = std.u64.wrapping_mul(z1 ^ (z1 >> 27u64), 0x94d049bb133111ebu64)
+    z2 ^ (z2 >> 31u64)
+}
+
+pub fn Rng.next_bound(mut r: Rng, bound: u64) -> u64 {
+    if bound <= 1u64 {
+        return 0u64
+    }
+    r.next_u64() % bound
+}
+
+pub fn Rng.next_bool(mut r: Rng, pct: u64) -> bool {
+    if pct == 0u64 {
+        return false
+    }
+    if pct >= 100u64 {
+        return true
+    }
+    r.next_bound(100u64) < pct
+}
+
+pub fn Rng.next_f64(mut r: Rng) -> f64 {
+    let top: u64 = r.next_u64() >> 11u64
+    top.to_f64() / 9007199254740992.0
+}
+
+/// Space of hostile and benign PRW 2.0 requests emitted by the generator.
+@derive(Copy, Eq, Show)
+pub enum FaultKind {
+    ValidBatch,
+    CorruptSnappy,
+    BadProtobuf,
+    HostileSymbolRefs,
+    EmptyRequest,
+    WrongContentType,
+    OversizedBody,
+}
+
+pub fn FaultKind.is_fault(k: FaultKind) -> bool {
+    !(k is FaultKind.ValidBatch)
+}
+
+/// One generated HTTP request body plus the metadata needed by the chaos driver.
+@derive(Eq, Show)
+pub struct GeneratedRequest {
+    pub kind: FaultKind,
+    pub content_type: str,
+    pub content_encoding: str,
+    pub body: Vec<u8>,
+    pub expected_samples: u64,
+}
+
+/// Runtime configuration for `run_chaos_against_client`.
+@derive(Eq, Show)
+pub struct ChaosConfig {
+    pub url: str,
+    pub workers: u64,
+    pub requests: u64,
+    pub fault_pct: u64,
+    pub seed: u64,
+    pub series: u64,
+    pub samples: u64,
+    pub timeout_ms: u64,
+}
+
+pub fn ChaosConfig.default() -> ChaosConfig {
+    ChaosConfig {
+        url: "http://127.0.0.1:9090/api/v1/write",
+        workers: 4u64,
+        requests: 200u64,
+        fault_pct: 25u64,
+        seed: 0x5eed_cafe_1337u64,
+        series: 10u64,
+        samples: 5u64,
+        timeout_ms: 5000u64,
+    }
+}
+
+/// Aggregated report for one chaos driver run.
+@derive(Eq, Show)
+pub struct ChaosReport {
+    pub requests_sent: u64,
+    pub status_204: u64,
+    pub status_400: u64,
+    pub status_413: u64,
+    pub status_415: u64,
+    pub status_429: u64,
+    pub status_503: u64,
+    /// 5xx responses other than 503 (unexpected server failures).
+    pub status_5xx: u64,
+    pub status_other: u64,
+    pub transport_errors: u64,
+    pub valid_sent: u64,
+    pub faults_sent: u64,
+    pub samples_sent: u64,
+    pub samples_accepted_header: u64,
+    pub bytes_sent: u64,
+    pub elapsed_ms: u64,
+}
+
+pub fn ChaosReport.empty() -> ChaosReport {
+    ChaosReport {
+        requests_sent: 0u64,
+        status_204: 0u64,
+        status_400: 0u64,
+        status_413: 0u64,
+        status_415: 0u64,
+        status_429: 0u64,
+        status_503: 0u64,
+        status_5xx: 0u64,
+        status_other: 0u64,
+        transport_errors: 0u64,
+        valid_sent: 0u64,
+        faults_sent: 0u64,
+        samples_sent: 0u64,
+        samples_accepted_header: 0u64,
+        bytes_sent: 0u64,
+        elapsed_ms: 0u64,
+    }
+}
+
+pub fn ChaosReport.record_status(mut r: ChaosReport, status: u16) {
+    if status == 204u16 {
+        r.status_204 += 1u64
+    } else if status == 400u16 {
+        r.status_400 += 1u64
+    } else if status == 413u16 {
+        r.status_413 += 1u64
+    } else if status == 415u16 {
+        r.status_415 += 1u64
+    } else if status == 429u16 {
+        r.status_429 += 1u64
+    } else if status == 503u16 {
+        r.status_503 += 1u64
+    } else if status >= 500u16 && status < 600u16 {
+        r.status_5xx += 1u64
+    } else {
+        r.status_other += 1u64
+    }
+}
+
+pub fn ChaosReport.merge(mut r: ChaosReport, other: ChaosReport) {
+    r.requests_sent += other.requests_sent
+    r.status_204 += other.status_204
+    r.status_400 += other.status_400
+    r.status_413 += other.status_413
+    r.status_415 += other.status_415
+    r.status_429 += other.status_429
+    r.status_503 += other.status_503
+    r.status_5xx += other.status_5xx
+    r.status_other += other.status_other
+    r.transport_errors += other.transport_errors
+    r.valid_sent += other.valid_sent
+    r.faults_sent += other.faults_sent
+    r.samples_sent += other.samples_sent
+    r.samples_accepted_header += other.samples_accepted_header
+    r.bytes_sent += other.bytes_sent
+    r.elapsed_ms += other.elapsed_ms
+}
+
+/// True when the run saw no unexpected 5xx (other than 503 backpressure) and no transport errors.
+pub fn ChaosReport.ok(r: ChaosReport) -> bool {
+    r.status_5xx == 0u64 && r.transport_errors == 0u64
+}
+
+priv fn intern(mut symbols: Vec<str>, s: str) -> u32 {
+    let i: u64 = 0u64
+    while i < symbols.len() {
+        if symbols[i] == s {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    symbols.push(s.clone())
+    (symbols.len() - 1u64).to_u32()
+}
+
+priv fn append_varint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 128u64 {
+        out.push_byte(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    out.push_byte(v.to_u8())
+}
+
+priv fn snappy_encode(data: [u8]) -> Vec<u8> {
+    match try snappy.compress(data) {
+        .Ok(bytes) => bytes,
+        .Err(_) => Vec.new(),
+    }
+}
+
+/// Builds an uncompressed `io.prometheus.write.v2.Request` protobuf message.
+///
+/// Official field numbers: Request.symbols = 4, Request.timeseries = 5,
+/// TimeSeries.labels_refs = 1, TimeSeries.samples = 2, TimeSeries.histograms = 3,
+/// TimeSeries.exemplars = 4, TimeSeries.metadata = 5, Sample.value = 1,
+/// Sample.timestamp = 2, Sample.start_timestamp = 3, Metadata.type = 1,
+/// Metadata.help_ref = 3, Metadata.unit_ref = 4.
+priv fn build_prw_wire_v2(
+    mut rng: Rng,
+    series_count: u64,
+    samples_per_series: u64,
+) -> (Vec<u8>, u64) {
+    let symbols: Vec<str> = []
+    symbols.push("")
+    let k_name: u32 = intern(mut symbols, "__name__")
+    let k_job: u32 = intern(mut symbols, "job")
+    let k_instance: u32 = intern(mut symbols, "instance")
+
+    let metric_bases: [str] = [
+        "http_requests_total",
+        "node_cpu_seconds_total",
+        "process_resident_memory_bytes",
+        "grpc_server_handled_total",
+        "queue_depth",
+        "write_latency_seconds",
+    ]
+    let jobs: [str] = ["api", "gateway", "worker", "indexer", "frontend", "scheduler"]
+    let instances: [str] = ["api-0:8080", "worker-1:9100", "gateway-2:9100", "node-3:9100"]
+    let label_keys: [str] = ["env", "zone", "method", "status", "region", "team"]
+    let label_values: [str] = [
+        "prod",
+        "staging",
+        "dev",
+        "us-east",
+        "eu-west",
+        "GET",
+        "POST",
+        "200",
+        "429",
+        "503",
+        "alpha",
+        "beta",
+    ]
+    let units: [str] = ["", "s", "bytes", "ratio", "{request}"]
+
+    let series_bytes: Vec<Vec<u8>> = Vec.with_capacity(series_count)
+    let total_samples: u64 = 0u64
+    let base_time_ms: i64 = 1_700_000_000_000i64
+
+    let s: u64 = 0u64
+    while s < series_count {
+        let tw = proto.Writer.new()
+
+        let metric: str = metric_bases[rng.next_bound(metric_bases.len())].clone()
+        if rng.next_bool(35u64) {
+            let shard: u64 = rng.next_bound(8u64)
+            metric = "${metric}_shard${shard}"
+        }
+
+        let labels: Vec<u32> = []
+        labels.push(k_name)
+        labels.push(intern(mut symbols, metric))
+        labels.push(k_job)
+        labels.push(intern(mut symbols, jobs[rng.next_bound(jobs.len())].clone()))
+        if rng.next_bool(90u64) {
+            labels.push(k_instance)
+            labels.push(intern(mut symbols, instances[rng.next_bound(instances.len())].clone()))
+        }
+
+        let attr_count: u64 = 1u64 + rng.next_bound(3u64)
+        let key_start: u64 = rng.next_bound(label_keys.len())
+        let a: u64 = 0u64
+        while a < attr_count {
+            let key: str = label_keys[(key_start + a) % label_keys.len()].clone()
+            let val: str = label_values[rng.next_bound(label_values.len())].clone()
+            labels.push(intern(mut symbols, key))
+            labels.push(intern(mut symbols, val))
+            a += 1u64
+        }
+        tw.packed_uint32(1u32, labels.view_of())
+
+        if rng.next_bool(55u64) {
+            let mw = proto.Writer.new()
+            let metric_type: i32 = (1u64 + rng.next_bound(4u64)).to_i32()
+            mw.enum_i32(1u32, metric_type)
+            if rng.next_bool(80u64) {
+                let help_text: str = "Generated help for ${metric}"
+                let help_ref: u32 = intern(mut symbols, help_text)
+                mw.uint32(3u32, help_ref)
+            }
+            if rng.next_bool(50u64) {
+                let unit_text: str = units[rng.next_bound(units.len())].clone()
+                let unit_ref: u32 = intern(mut symbols, unit_text)
+                mw.uint32(4u32, unit_ref)
+            }
+            tw.message(5u32, mw.finish())
+        }
+
+        let series_base_ms: i64 = base_time_ms + (s * 1000u64).to_i64()
+        let has_start: bool = rng.next_bool(30u64)
+        let start_ms: i64 = series_base_ms - 60_000i64
+
+        let j: u64 = 0u64
+        while j < samples_per_series {
+            let sw = proto.Writer.new()
+            if rng.next_bool(4u64) {
+                sw.double(1u32, std.f64.from_bits(bs_core.STALE_NAN_BITS))
+            } else {
+                let raw: f64 = rng.next_bound(1_000_000u64).to_f64() / 1000.0
+                let value: f64 = if rng.next_bool(15u64) { 0.0 - raw } else { raw }
+                sw.double(1u32, value)
+            }
+            let ts_ms: i64 = series_base_ms
+                + (j * 1000u64).to_i64()
+                + rng.next_bound(17u64).to_i64()
+            sw.int64(2u32, ts_ms)
+            if has_start {
+                sw.int64(3u32, start_ms)
+            }
+            tw.message(2u32, sw.finish())
+            total_samples += 1u64
+            j += 1u64
+        }
+
+        if rng.next_bool(10u64) {
+            tw.message(3u32, [0x08u8, 0x01u8])
+        }
+        if rng.next_bool(8u64) {
+            tw.message(4u32, [0x08u8, 0x01u8])
+        }
+
+        series_bytes.push(tw.finish())
+        s += 1u64
+    }
+
+    let rw = proto.Writer.new()
+    for sym in symbols {
+        rw.present_string(4u32, sym)
+    }
+    for ts in series_bytes {
+        rw.message(5u32, ts)
+    }
+    (rw.finish(), total_samples)
+}
+
+/// Generates a valid Snappy-compressed PRW 2.0 request and its exact sample count.
+pub fn generate_valid_prw_v2(
+    mut rng: Rng,
+    series_count: u64,
+    samples_per_series: u64,
+) -> (Vec<u8>, u64) {
+    let (wire, count): (Vec<u8>, u64) =
+        build_prw_wire_v2(mut rng, series_count, samples_per_series)
+    let compressed: Vec<u8> = snappy_encode(wire.view_of())
+    (compressed, count)
+}
+
+/// Applies one random chaos mutation to `src`: bit flip, byte replace, truncation,
+/// slice deletion, byte insertion, or length-prefix corruption.
+pub fn mutate_bytes(mut rng: Rng, src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len() + 1u64)
+    out.push_bytes(src)
+    let op: u64 = rng.next_bound(6u64)
+
+    if op == 0u64 {
+        if out.len() == 0u64 {
+            out.push_byte((rng.next_u64() & 255u64).to_u8())
+        } else {
+            let idx: u64 = rng.next_bound(out.len())
+            let bit: u64 = rng.next_u64() % 8u64
+            let mask: u8 = (1u64 << bit).to_u8()
+            let old: u8 = out[idx]
+            std.bytes.set_byte(mut out, idx, old ^ mask)
+        }
+        return out
+    }
+
+    if op == 1u64 {
+        if out.len() == 0u64 {
+            out.push_byte((rng.next_u64() & 255u64).to_u8())
+        } else {
+            let idx: u64 = rng.next_bound(out.len())
+            let b: u8 = (rng.next_u64() & 255u64).to_u8()
+            std.bytes.set_byte(mut out, idx, b)
+        }
+        return out
+    }
+
+    if op == 2u64 {
+        let new_len: u64 = rng.next_bound(out.len() + 1u64)
+        out.truncate(new_len)
+        return out
+    }
+
+    if op == 3u64 {
+        if out.len() == 0u64 {
+            out.push_byte((rng.next_u64() & 255u64).to_u8())
+            return out
+        }
+        let start: u64 = rng.next_bound(out.len())
+        let del_len: u64 = 1u64 + rng.next_bound(out.len() - start)
+        let next: Vec<u8> = Vec.with_capacity_u8(out.len() - del_len)
+        let i: u64 = 0u64
+        while i < out.len() {
+            if i < start || i >= start + del_len {
+                next.push_byte(out[i])
+            }
+            i += 1u64
+        }
+        return next
+    }
+
+    if op == 4u64 {
+        let pos: u64 = rng.next_bound(out.len() + 1u64)
+        let b: u8 = (rng.next_u64() & 255u64).to_u8()
+        let next: Vec<u8> = Vec.with_capacity_u8(out.len() + 1u64)
+        let i: u64 = 0u64
+        while i < pos {
+            next.push_byte(out[i])
+            i += 1u64
+        }
+        next.push_byte(b)
+        while i < out.len() {
+            next.push_byte(out[i])
+            i += 1u64
+        }
+        return next
+    }
+
+    // Length-prefix corruption: mutate a byte in the leading length/header region.
+    if out.len() == 0u64 {
+        out.push_byte(255u8)
+    } else {
+        let span: u64 = std.num.min<u64>(out.len(), 8u64)
+        let idx: u64 = rng.next_bound(span)
+        let old: u8 = out[idx]
+        std.bytes.set_byte(mut out, idx, (old ^ 128u8) | 1u8)
+    }
+    out
+}
+
+priv fn build_hostile_symbol_wire(mut rng: Rng) -> Vec<u8> {
+    let symbols: Vec<str> = []
+    symbols.push("")
+    symbols.push("__name__")
+    symbols.push("hostile_metric")
+    symbols.push("job")
+    symbols.push("chaos")
+
+    let labels: Vec<u32> = []
+    if rng.next_bool(50u64) {
+        labels.push(1u32)
+        if rng.next_bool(50u64) {
+            labels.push(2u32)
+            labels.push(3u32)
+        }
+    } else {
+        labels.push(1u32)
+        labels.push(2u32)
+        labels.push(3u32)
+        labels.push(9999u32)
+    }
+
+    let tw = proto.Writer.new()
+    tw.packed_uint32(1u32, labels.view_of())
+
+    let rw = proto.Writer.new()
+    for sym in symbols {
+        rw.present_string(4u32, sym)
+    }
+    rw.message(5u32, tw.finish())
+    rw.finish()
+}
+
+priv fn valid_content_type() -> str {
+    PRW_CONTENT_TYPE.clone()
+}
+
+priv fn valid_encoding() -> str {
+    SNAPPY_ENCODING.clone()
+}
+
+/// Generates either a valid PRW 2.0 batch or one of the hostile fault variants.
+pub fn generate_chaos_request(
+    mut rng: Rng,
+    fault_rate_pct: u64,
+    max_series: u64,
+    max_samples_per_series: u64,
+) -> GeneratedRequest {
+    let max_s: u64 = if max_series == 0u64 { 1u64 } else { max_series }
+    let max_p: u64 = if max_samples_per_series == 0u64 { 1u64 } else { max_samples_per_series }
+
+    if !rng.next_bool(fault_rate_pct) {
+        let series_count: u64 = 1u64 + rng.next_bound(max_s)
+        let samples: u64 = 1u64 + rng.next_bound(max_p)
+        let (body, count): (Vec<u8>, u64) =
+            generate_valid_prw_v2(mut rng, series_count, samples)
+        return GeneratedRequest {
+            kind: FaultKind.ValidBatch,
+            content_type: valid_content_type(),
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: count,
+        }
+    }
+
+    let fault: u64 = rng.next_bound(6u64)
+    if fault == 0u64 {
+        let small_s: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_s, 3u64))
+        let small_p: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_p, 4u64))
+        let (valid, _sample_count): (Vec<u8>, u64) =
+            generate_valid_prw_v2(mut rng, small_s, small_p)
+        let mode: u64 = rng.next_bound(3u64)
+        let body: Vec<u8> = if mode == 2u64 {
+            let garbage_len: u64 = rng.next_bound(64u64)
+            let garbage: Vec<u8> = Vec.with_capacity_u8(garbage_len)
+            let i: u64 = 0u64
+            while i < garbage_len {
+                garbage.push_byte((rng.next_u64() & 255u64).to_u8())
+                i += 1u64
+            }
+            garbage
+        } else if mode == 1u64 {
+            let cut: u64 = rng.next_bound(valid.len() + 1u64)
+            let trimmed: Vec<u8> = Vec.with_capacity_u8(cut)
+            trimmed.push_bytes(valid.view_of()[0u64..cut])
+            trimmed
+        } else {
+            let rounds: u64 = 1u64 + rng.next_bound(3u64)
+            let cur: Vec<u8> = valid.clone()
+            let r: u64 = 0u64
+            while r < rounds {
+                let next: Vec<u8> = mutate_bytes(mut rng, cur.view_of())
+                cur = next
+                r += 1u64
+            }
+            cur
+        }
+        return GeneratedRequest {
+            kind: FaultKind.CorruptSnappy,
+            content_type: valid_content_type(),
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: 0u64,
+        }
+    }
+
+    if fault == 1u64 {
+        let small_s: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_s, 3u64))
+        let small_p: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_p, 4u64))
+        let (wire, _sample_count): (Vec<u8>, u64) =
+            build_prw_wire_v2(mut rng, small_s, small_p)
+        let mode: u64 = rng.next_bound(3u64)
+        let mutated: Vec<u8> = if mode == 2u64 {
+            let garbage_len: u64 = 1u64 + rng.next_bound(64u64)
+            let garbage: Vec<u8> = Vec.with_capacity_u8(garbage_len)
+            let i: u64 = 0u64
+            while i < garbage_len {
+                garbage.push_byte((rng.next_u64() & 255u64).to_u8())
+                i += 1u64
+            }
+            garbage
+        } else {
+            let rounds: u64 = 1u64 + rng.next_bound(3u64)
+            let cur: Vec<u8> = wire.clone()
+            let r: u64 = 0u64
+            while r < rounds {
+                let next: Vec<u8> = mutate_bytes(mut rng, cur.view_of())
+                cur = next
+                r += 1u64
+            }
+            cur
+        }
+        let body: Vec<u8> = snappy_encode(mutated.view_of())
+        return GeneratedRequest {
+            kind: FaultKind.BadProtobuf,
+            content_type: valid_content_type(),
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: 0u64,
+        }
+    }
+
+    if fault == 2u64 {
+        let wire: Vec<u8> = build_hostile_symbol_wire(mut rng)
+        let body: Vec<u8> = snappy_encode(wire.view_of())
+        return GeneratedRequest {
+            kind: FaultKind.HostileSymbolRefs,
+            content_type: valid_content_type(),
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: 0u64,
+        }
+    }
+
+    if fault == 3u64 {
+        let empty: [u8] = []
+        let body: Vec<u8> = snappy_encode(empty)
+        return GeneratedRequest {
+            kind: FaultKind.EmptyRequest,
+            content_type: valid_content_type(),
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: 0u64,
+        }
+    }
+
+    if fault == 4u64 {
+        let small_s: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_s, 3u64))
+        let small_p: u64 = 1u64 + rng.next_bound(std.num.min<u64>(max_p, 4u64))
+        let (body, count): (Vec<u8>, u64) =
+            generate_valid_prw_v2(mut rng, small_s, small_p)
+        let ct: str = if rng.next_bool(50u64) {
+            "application/json"
+        } else {
+            "application/x-protobuf; proto=prometheus.WriteRequest"
+        }
+        return GeneratedRequest {
+            kind: FaultKind.WrongContentType,
+            content_type: ct,
+            content_encoding: valid_encoding(),
+            body,
+            expected_samples: count,
+        }
+    }
+
+    let body: Vec<u8> = Vec.with_capacity_u8(8u64)
+    append_varint(mut body, 100_000_000u64)
+    GeneratedRequest {
+        kind: FaultKind.OversizedBody,
+        content_type: valid_content_type(),
+        content_encoding: valid_encoding(),
+        body,
+        expected_samples: 0u64,
+    }
+}
+
+priv fn request_rng(seed: u64, index: u64) -> Rng {
+    let mixed: u64 = seed
+        ^ std.u64.wrapping_mul(index, 0x9e3779b97f4a7c15u64)
+        ^ 0xd1b54a32d192ed03u64
+    Rng.new(mixed)
+}
+
+priv fn generate_indexed_request(cfg: ChaosConfig, index: u64) -> GeneratedRequest {
+    let rng: Rng = request_rng(cfg.seed, index)
+    generate_chaos_request(mut rng, cfg.fault_pct, cfg.series, cfg.samples)
+}
+
+priv fn make_client_request(
+    url: str,
+    move generated: GeneratedRequest,
+    timeout_ms: u64,
+) -> Option<http.ClientRequest> {
+    let GeneratedRequest {
+        kind: _,
+        content_type,
+        content_encoding,
+        body,
+        expected_samples: _,
+    } = move generated
+
+    let outcome: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let req0: http.ClientRequest = http.ClientRequest.new(http.Method.Post, url)
+        let req1: http.ClientRequest = req0.with_header("Content-Type", content_type)?
+        let req2: http.ClientRequest = req1.with_header("Content-Encoding", content_encoding)?
+        let req3: http.ClientRequest =
+            req2.with_header("X-Prometheus-Remote-Write-Version", "2.0.0")?
+        let timeout: http.ClientTimeout = http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }
+        let req4: http.ClientRequest = req3.with_timeout(timeout)
+        let req5: http.ClientRequest = req4.with_bytes_body(move body)
+        Result<http.ClientRequest, http.InvalidHeader>.Ok(req5)
+    } catch {
+        err => Result<http.ClientRequest, http.InvalidHeader>.Err(err),
+    }
+    match outcome {
+        .Ok(req) => Option.Some(req),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn chaos_worker(
+    cfg: ChaosConfig,
+    next_index: std.sync.Atomic<u64>,
+    aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>>,
+) needs { http.Client } {
+    let local: ChaosReport = ChaosReport.empty()
+    loop {
+        let idx: u64 = next_index.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx >= cfg.requests {
+            break
+        }
+        local.requests_sent += 1u64
+        let generated: GeneratedRequest = generate_indexed_request(cfg, idx)
+        let kind: FaultKind = generated.kind
+        let expected_samples: u64 = generated.expected_samples
+        let body_len: u64 = generated.body.len()
+        if kind.is_fault() {
+            local.faults_sent += 1u64
+        } else {
+            local.valid_sent += 1u64
+        }
+        local.samples_sent += expected_samples
+        local.bytes_sent += body_len
+
+        let request_opt: Option<http.ClientRequest> =
+            make_client_request(cfg.url, move generated, cfg.timeout_ms)
+        match request_opt {
+            .None => {
+                local.transport_errors += 1u64
+            },
+            .Some(req) => {
+                let resp_res: Result<http.ClientResponse, http.ClientError> =
+                    try http.Client.execute(req)
+                match resp_res {
+                    .Ok(resp) => {
+                        let status: u16 = resp.status
+                        local.record_status(status)
+                        let header_opt: Option<str> =
+                            resp.header("X-Prometheus-Remote-Write-Samples-Written")
+                        if header_opt is .Some(raw) {
+                            let parsed: u64 = std.num.parse_u64(raw) ?? 0u64
+                            local.samples_accepted_header += parsed
+                        }
+                    },
+                    .Err(_) => {
+                        local.transport_errors += 1u64
+                    },
+                }
+            },
+        }
+    }
+    std.sync.Shared.with_mutex<ChaosReport, ()>(
+        aggregate,
+        |mut total: ChaosReport| {
+            total.merge(local)
+        },
+    )
+}
+
+/// Runs `cfg.requests` generated chaos requests across `cfg.workers` concurrent tasks.
+pub fn run_chaos_against_client(cfg: ChaosConfig) -> ChaosReport
+needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let worker_count: u64 = if cfg.workers == 0u64 { 1u64 } else { cfg.workers }
+    let next_index: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>> =
+        std.sync.Shared.new_mutex<ChaosReport>(ChaosReport.empty())
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.with_capacity(worker_count)
+        let w: u64 = 0u64
+        while w < worker_count {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                chaos_worker(cfg, next_index, aggregate)
+            }
+            tasks.push(move task)
+            w += 1u64
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move tasks,
+            |move task: std.tasks.Task<(), std.tasks.NoError>| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+            },
+        )
+    }
+
+    let report: ChaosReport = match std.sync.Shared.try_unwrap_mutex<ChaosReport>(
+        move aggregate,
+    ) {
+        .Ok(value) => value,
+        .Err(shared) => {
+            let value: ChaosReport = std.sync.Shared.with_mutex<ChaosReport, ChaosReport>(
+                shared,
+                |mut r: ChaosReport| -> ChaosReport { r },
+            )
+            std.sync.Shared.release_mutex<ChaosReport>(move shared)
+            value
+        },
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    report.elapsed_ms = std.u64.saturating_sub(end_ns, start_ns) / 1_000_000u64
+    report
+}
+
+priv struct ParsedCli {
+    priv config: ChaosConfig,
+    priv help: bool,
+    priv error: Option<str>,
+}
+
+priv fn parse_u64_text(s: str) -> Option<u64> {
+    let out: Option<u64> = try {
+        Option.Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+    out
+}
+
+priv fn env_parse_u64(name: str) -> Option<u64> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => parse_u64_text(raw),
+        .None => Option.None,
+    }
+}
+
+priv fn config_from_env() -> ChaosConfig needs { std.sys.Env } {
+    let cfg: ChaosConfig = ChaosConfig.default()
+    match std.sys.Env.var("CHAOS_URL") {
+        .Some(v) => { cfg.url = v },
+        .None => (),
+    }
+    if env_parse_u64("CHAOS_WORKERS") is .Some(v) {
+        cfg.workers = v
+    }
+    if env_parse_u64("CHAOS_REQUESTS") is .Some(v) {
+        cfg.requests = v
+    }
+    if env_parse_u64("CHAOS_FAULT_PCT") is .Some(v) {
+        cfg.fault_pct = std.num.min<u64>(v, 100u64)
+    }
+    if env_parse_u64("CHAOS_SEED") is .Some(v) {
+        cfg.seed = v
+    }
+    if env_parse_u64("CHAOS_TIMEOUT_MS") is .Some(v) {
+        cfg.timeout_ms = v
+    }
+    if env_parse_u64("CHAOS_SERIES") is .Some(v) {
+        cfg.series = v
+    }
+    if env_parse_u64("CHAOS_SAMPLES") is .Some(v) {
+        cfg.samples = v
+    }
+    cfg
+}
+
+priv fn cli_error(msg: str) -> ParsedCli {
+    ParsedCli {
+        config: ChaosConfig.default(),
+        help: false,
+        error: Option.Some(msg.clone()),
+    }
+}
+
+priv fn parse_chaos_args(args: [str], base: ChaosConfig) -> ParsedCli {
+    let cfg: ChaosConfig = base.clone()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "--help" || arg == "-h" {
+            return ParsedCli {
+                config: cfg,
+                help: true,
+                error: Option.None,
+            }
+        }
+        if arg == "--url" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--url requires a value")
+            }
+            cfg.url = args[i].clone()
+            i += 1u64
+            continue
+        }
+        if arg == "--workers" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--workers requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.workers = v },
+                .None => { return cli_error("--workers expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--requests" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--requests requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.requests = v },
+                .None => { return cli_error("--requests expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--fault-pct" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--fault-pct requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => {
+                    if v > 100u64 {
+                        return cli_error("--fault-pct must be between 0 and 100")
+                    }
+                    cfg.fault_pct = v
+                },
+                .None => { return cli_error("--fault-pct expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--seed" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--seed requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.seed = v },
+                .None => { return cli_error("--seed expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--series" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--series requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.series = v },
+                .None => { return cli_error("--series expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--samples" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--samples requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.samples = v },
+                .None => { return cli_error("--samples expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--timeout-ms" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--timeout-ms requires a value")
+            }
+            match parse_u64_text(args[i]) {
+                .Some(v) => { cfg.timeout_ms = v },
+                .None => { return cli_error("--timeout-ms expects an unsigned integer") },
+            }
+            i += 1u64
+            continue
+        }
+        return cli_error("unknown option: ${arg}")
+    }
+    ParsedCli {
+        config: cfg,
+        help: false,
+        error: Option.None,
+    }
+}
+
+priv fn read_cli() -> ParsedCli needs { std.sys.Env } {
+    let base: ChaosConfig = config_from_env()
+    let args: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                args.push(a)
+                i += 1u64
+            },
+            .None => break,
+        }
+    }
+    parse_chaos_args(args, base)
+}
+
+pub fn usage_text() -> str {
+    let lines: Vec<str> = []
+    lines.push("Usage: bs_chaos [options]")
+    lines.push("")
+    lines.push("Live Prometheus Remote Write 2.0 chaos and load driver for Bloodstream.")
+    lines.push("")
+    lines.push("Options:")
+    lines.push("  --url <url>            Target endpoint (default: http://127.0.0.1:9090/api/v1/write)")
+    lines.push("  --workers <n>          Concurrent worker tasks (default: 4)")
+    lines.push("  --requests <n>         Total requests sent (default: 200)")
+    lines.push("  --fault-pct <0..100>   Percentage of hostile/malformed requests (default: 25)")
+    lines.push("  --seed <u64>           Deterministic PRNG seed (default: 0x5eedcafe1337)")
+    lines.push("  --series <n>           Max series per valid request (default: 10)")
+    lines.push("  --samples <n>          Max samples per series (default: 5)")
+    lines.push("  --timeout-ms <n>       Per-request timeout in milliseconds (default: 5000)")
+    lines.push("  --help                 Print this help to stdout and exit 0")
+    lines.push("")
+    lines.push("Environment defaults: CHAOS_URL, CHAOS_WORKERS, CHAOS_REQUESTS, CHAOS_FAULT_PCT,")
+    lines.push("CHAOS_SEED, CHAOS_TIMEOUT_MS, CHAOS_SERIES, CHAOS_SAMPLES.")
+    std.text.join(lines, "\n")
+}
+
+priv fn stdout_line(s: str) needs { std.sys.Stdio } {
+    let line: Vec<u8> = std.bytes.of_str(s)
+    line.push_byte(10u8)
+    let outcome: Result<(), std.sys.IoError> =
+        try std.sys.Stdio.write_out(line.view_of())
+    match outcome {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn print_report(report: ChaosReport) needs { std.sys.Stdio } {
+    stdout_line("bs_chaos report")
+    stdout_line("  requests_sent: ${report.requests_sent}")
+    stdout_line("  status: 204=${report.status_204} 400=${report.status_400} 413=${report.status_413} 415=${report.status_415} 429=${report.status_429} 503=${report.status_503} other_5xx=${report.status_5xx} other=${report.status_other}")
+    stdout_line("  transport_errors: ${report.transport_errors}")
+    stdout_line("  valid_sent: ${report.valid_sent}")
+    stdout_line("  faults_sent: ${report.faults_sent}")
+    stdout_line("  samples_sent: ${report.samples_sent}")
+    stdout_line("  samples_accepted_header: ${report.samples_accepted_header}")
+    stdout_line("  bytes_sent: ${report.bytes_sent}")
+    stdout_line("  elapsed_ms: ${report.elapsed_ms}")
+}
+
+pub fn main() -> u8 {
+    provide { std.tasks.PoolTasks, std.sys.Host, http.DnsLookup } {
+        let parsed: ParsedCli = read_cli()
+        if parsed.help {
+            stdout_line(usage_text())
+            return 0u8
+        }
+        if parsed.error is .Some(msg) {
+            std.sys.Stdio.eprintln("bs_chaos: $msg")
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        let cfg: ChaosConfig = parsed.config
+        let pool_cap: u64 = std.num.max<u64>(
+            std.u64.saturating_mul(cfg.workers, 2u64),
+            16u64,
+        )
+        let reactor_cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+            .with_allow_http(true)
+            .with_allow_private_ips(true)
+            .with_max_conns_per_host(pool_cap)
+            .with_max_idle_per_host(pool_cap)
+            .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
+
+        let report: ChaosReport = provide { http.Client.Reactor(reactor_cfg) } {
+            run_chaos_against_client(cfg)
+        }
+        print_report(report)
+        if report.ok() {
+            0u8
+        } else {
+            1u8
+        }
+    }
+}

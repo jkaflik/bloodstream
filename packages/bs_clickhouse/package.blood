@@ -1,0 +1,29 @@
+/// `bs_clickhouse`: ClickHouse HTTP destination powered by `sdairs/bloodhouse` (`bh_types`, `bh_formats`, `bh_codec`).
+Package {
+    name: "bs_clickhouse"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core" }
+        Dep {
+            name: "bh_types"
+            source: .Git {
+                url: "https://github.com/sdairs/bloodhouse.git"
+                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                path: "packages/bh_types"
+            }
+        }
+        Dep {
+            name: "bh_codec"
+            source: .Git {
+                url: "https://github.com/sdairs/bloodhouse.git"
+                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                path: "packages/bh_codec"
+            }
+        }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "lz4", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

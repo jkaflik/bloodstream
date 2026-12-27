@@ -1,0 +1,1067 @@
+/// ClickHouse HTTP destination powered by BloodHouse (`bh_types` + `bh_codec`).
+///
+/// Supports the columnar `Native` and row-oriented `RowBinary` wire formats,
+/// optional `zstd` / ClickHouse block `lz4` / no compression, and bounded
+/// exponential-backoff retries via `schedule` over `http.Client`.
+namespace bs_clickhouse
+
+/// ClickHouse wire format used for the request body.
+@derive(Copy, Eq, Show)
+pub enum WireFormat {
+    Native
+    RowBinary
+}
+
+/// Compression applied to the encoded request body.
+@derive(Copy, Eq, Show)
+pub enum Compression {
+    Zstd
+    Lz4
+    None
+}
+
+/// Connection, encoding, and retry configuration for the ClickHouse destination.
+/// Intentionally omits `Show` so credentials cannot be leaked by debug formatting.
+@derive(Eq)
+pub struct ClickHouseConfig {
+    pub url: str = "http://localhost:8123"
+    pub database: str = "default"
+    pub table: str = "otel_metrics_gauge"
+    pub username: str = "default"
+    pub password: str = ""
+    pub scope_name: str = "bloodstream"
+    pub scope_version: str = "0.1.0"
+    pub format: WireFormat = WireFormat.Native
+    pub compression: Compression = Compression.Zstd
+    pub async_insert: bool = true
+    pub wait_for_async_insert: bool = true
+    pub timeout_ms: u64 = 15_000u64
+    pub allow_private_ips: bool = false
+    pub retry_max_attempts: u64 = 5u64
+    pub retry_initial_ms: u64 = 1_000u64
+    pub retry_max_ms: u64 = 15_000u64
+}
+
+/// Returns the default ClickHouse destination configuration.
+pub fn ClickHouseConfig.default() -> ClickHouseConfig {
+    ClickHouseConfig {}
+}
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+// ---------------------------------------------------------------------------
+// BloodHouse columnar conversion (`SampleBatch` -> `bh_types.Block`).
+// ---------------------------------------------------------------------------
+
+priv fn map_lc_string_type() -> bh_types.DataType {
+    bh_types.DataType.Map {
+        key: std.Box.new(bh_types.DataType.LowCardinality(std.Box.new(bh_types.DataType.String)))
+        value: std.Box.new(bh_types.DataType.String)
+    }
+}
+
+priv fn lc_string_type() -> bh_types.DataType {
+    bh_types.DataType.LowCardinality(std.Box.new(bh_types.DataType.String))
+}
+
+priv fn datetime64_ns_type() -> bh_types.DataType {
+    bh_types.DataType.DateTime64 { scale: 9u8, tz: "" }
+}
+
+priv fn build_string_column(values: [str], rows: u64) -> bh_types.ColumnData {
+    let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(rows, rows * 24u64)
+    let i: u64 = 0u64
+    while i < rows {
+        sc.push_str(values[i])
+        i += 1u64
+    }
+    bh_types.ColumnData.String(sc)
+}
+
+priv fn build_repeated_string_column(value: str, rows: u64) -> bh_types.ColumnData {
+    let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(rows, rows * value.len())
+    let i: u64 = 0u64
+    while i < rows {
+        sc.push_str(value)
+        i += 1u64
+    }
+    bh_types.ColumnData.String(sc)
+}
+
+/// Builds a `LowCardinality(String)` column with a dictionary deduplicated in
+/// first-seen order.
+priv fn build_low_cardinality_strings(values: [str], rows: u64) -> bh_types.ColumnData {
+    let seen: std.Map<str, u32> = std.Map.with_capacity<str, u32>(std.num.min<u64>(rows, 4096u64))
+    let dict_entries: Vec<str> = Vec.with_capacity(std.num.min<u64>(rows, 4096u64))
+    let indices: Vec<u32> = Vec.with_capacity(rows)
+    let i: u64 = 0u64
+    while i < rows {
+        let v: str = values[i]
+        match seen.index_of_str_opt(v) {
+            .Some(idx) => indices.push(idx.to_u32()),
+            .None => {
+                let idx: u32 = dict_entries.len().to_u32()
+                seen.insert(v.clone(), idx)
+                dict_entries.push(v.clone())
+                indices.push(idx)
+            },
+        }
+        i += 1u64
+    }
+    let sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(
+        dict_entries.len(),
+        dict_entries.len() * 24u64,
+    )
+    for entry in dict_entries {
+        sc.push_str(entry)
+    }
+    bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String(sc))
+        indices
+        is_nullable: false
+    })
+}
+
+/// Builds a `Map(LowCardinality(String), String)` column directly from the
+/// batch's cumulative CSR offsets without per-row `Map` allocations.
+priv fn build_map_column(
+    rows: u64,
+    offsets: [u64],
+    keys: [str],
+    values: [str],
+) -> bh_types.ColumnData {
+    let map_offsets: Vec<u64> = Vec.with_capacity(rows + 1u64)
+    map_offsets.push(0u64)
+    let r: u64 = 0u64
+    while r < rows {
+        map_offsets.push(offsets[r])
+        r += 1u64
+    }
+    let total: u64 = if rows > 0u64 { offsets[rows - 1u64] } else { 0u64 }
+    let seen: std.Map<str, u32> = std.Map.with_capacity<str, u32>(std.num.min<u64>(total, 4096u64))
+    let dict_entries: Vec<str> = Vec.with_capacity(std.num.min<u64>(total, 4096u64))
+    let key_indices: Vec<u32> = Vec.with_capacity(total)
+    let val_sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(total, total * 16u64)
+    let e: u64 = 0u64
+    while e < total {
+        let k: str = keys[e]
+        match seen.index_of_str_opt(k) {
+            .Some(idx) => key_indices.push(idx.to_u32()),
+            .None => {
+                let idx: u32 = dict_entries.len().to_u32()
+                seen.insert(k.clone(), idx)
+                dict_entries.push(k.clone())
+                key_indices.push(idx)
+            },
+        }
+        val_sc.push_str(values[e])
+        e += 1u64
+    }
+    let key_sc: bh_types.StringColumn = bh_types.StringColumn.with_capacity(
+        dict_entries.len(),
+        dict_entries.len() * 24u64,
+    )
+    for entry in dict_entries {
+        key_sc.push_str(entry)
+    }
+    let key_cd: bh_types.ColumnData = bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String(key_sc))
+        indices: key_indices
+        is_nullable: false
+    })
+    let value_cd: bh_types.ColumnData = bh_types.ColumnData.String(val_sc)
+    bh_types.ColumnData.Map(bh_types.MapColumn {
+        offsets: map_offsets
+        keys: std.Box.new(key_cd)
+        values: std.Box.new(value_cd)
+    })
+}
+
+/// Converts a decoded Prometheus sample batch into a 12-column BloodHouse
+/// block matching ClickHouse's `otel_metrics_gauge` schema.
+pub fn sample_batch_to_block(
+    batch: bs_core.SampleBatch,
+    scope_name: str,
+    scope_version: str,
+) -> bh_types.Block {
+    let rows: u64 = batch.rows
+    let columns: Vec<bh_types.Column> = Vec.with_capacity(12u64)
+
+    columns.push(bh_types.Column {
+        name: "ResourceAttributes"
+        dtype: map_lc_string_type()
+        data: build_map_column(
+            rows,
+            batch.res_attr_offsets.view_of(),
+            batch.res_attr_keys.view_of(),
+            batch.res_attr_values.view_of(),
+        )
+    })
+    columns.push(bh_types.Column {
+        name: "ScopeName"
+        dtype: bh_types.DataType.String
+        data: build_repeated_string_column(scope_name, rows)
+    })
+    columns.push(bh_types.Column {
+        name: "ScopeVersion"
+        dtype: bh_types.DataType.String
+        data: build_repeated_string_column(scope_version, rows)
+    })
+    columns.push(bh_types.Column {
+        name: "ServiceName"
+        dtype: lc_string_type()
+        data: build_low_cardinality_strings(batch.service_names.view_of(), rows)
+    })
+    columns.push(bh_types.Column {
+        name: "MetricName"
+        dtype: bh_types.DataType.String
+        data: build_string_column(batch.metric_names.view_of(), rows)
+    })
+    columns.push(bh_types.Column {
+        name: "MetricDescription"
+        dtype: bh_types.DataType.String
+        data: build_string_column(batch.descriptions.view_of(), rows)
+    })
+    columns.push(bh_types.Column {
+        name: "MetricUnit"
+        dtype: bh_types.DataType.String
+        data: build_string_column(batch.units.view_of(), rows)
+    })
+    columns.push(bh_types.Column {
+        name: "Attributes"
+        dtype: map_lc_string_type()
+        data: build_map_column(
+            rows,
+            batch.attr_offsets.view_of(),
+            batch.attr_keys.view_of(),
+            batch.attr_values.view_of(),
+        )
+    })
+    columns.push(bh_types.Column {
+        name: "StartTimeUnix"
+        dtype: datetime64_ns_type()
+        data: bh_types.ColumnData.DateTime64 {
+            values: batch.start_time_ns.clone()
+            scale: 9u8
+            tz: ""
+        }
+    })
+    columns.push(bh_types.Column {
+        name: "TimeUnix"
+        dtype: datetime64_ns_type()
+        data: bh_types.ColumnData.DateTime64 {
+            values: batch.time_ns.clone()
+            scale: 9u8
+            tz: ""
+        }
+    })
+    columns.push(bh_types.Column {
+        name: "Value"
+        dtype: bh_types.DataType.Float64
+        data: bh_types.ColumnData.Float64(batch.values.clone())
+    })
+    columns.push(bh_types.Column {
+        name: "Flags"
+        dtype: bh_types.DataType.UInt32
+        data: bh_types.ColumnData.UInt32(batch.flags.clone())
+    })
+
+    bh_types.Block { columns, rows }
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse `Native` (`client_revision = 0`) encoder.
+// ---------------------------------------------------------------------------
+
+priv fn write_native_string(s: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = s
+    bh_types.write_varuint(raw.len(), mut out)
+    out.push_bytes(raw)
+}
+
+/// Phase 1: emits `serializeBinaryBulkStatePrefix` substream prefixes in
+/// ClickHouse substream traversal order (only called when block `rows > 0`).
+priv fn write_native_state_prefixes(dt: bh_types.DataType, mut out: std.bytes.Bytes) {
+    match dt {
+        .LowCardinality(_) => {
+            // Keys serialization version prefix (1 = shared dictionaries with
+            // additional keys). Nested LowCardinality is forbidden by ClickHouse.
+            out.push_u64_le(1u64)
+        },
+        .Nullable(inner) => {
+            let inner_dt: bh_types.DataType = inner.get()
+            write_native_state_prefixes(inner_dt, mut out)
+        },
+        .Array(inner) => {
+            let inner_dt: bh_types.DataType = inner.get()
+            write_native_state_prefixes(inner_dt, mut out)
+        },
+        .Tuple(fields) => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                write_native_state_prefixes(fields[i].dtype.clone(), mut out)
+                i += 1u64
+            }
+        },
+        .Map { key, value } => {
+            let key_dt: bh_types.DataType = key.get()
+            let val_dt: bh_types.DataType = value.get()
+            write_native_state_prefixes(key_dt, mut out)
+            write_native_state_prefixes(val_dt, mut out)
+        },
+        _ => {},
+    }
+}
+
+/// Phase 2: emits the columnar bulk payload matching ClickHouse's
+/// `ISerialization::serializeBinaryBulkWithMultipleStreams`.
+priv fn write_native_column_data(
+    data: bh_types.ColumnData,
+    dt: bh_types.DataType,
+    mut out: std.bytes.Bytes,
+) {
+    match data {
+        .UInt8(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_byte(vs[i])
+                i += 1u64
+            }
+        },
+        .UInt16(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u16_le(vs[i])
+                i += 1u64
+            }
+        },
+        .UInt32(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i])
+                i += 1u64
+            }
+        },
+        .UInt64(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(vs[i])
+                i += 1u64
+            }
+        },
+        .Int8(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_byte(vs[i].to_u8())
+                i += 1u64
+            }
+        },
+        .Int16(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u16_le(vs[i].to_u16())
+                i += 1u64
+            }
+        },
+        .Int32(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i].to_u32())
+                i += 1u64
+            }
+        },
+        .Int64(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(vs[i].to_u64())
+                i += 1u64
+            }
+        },
+        .Float32(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(std.f32.to_bits(vs[i]))
+                i += 1u64
+            }
+        },
+        .Float64(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(std.f64.to_bits(vs[i]))
+                i += 1u64
+            }
+        },
+        .String(sc) => {
+            let n: u64 = sc.len()
+            let raw: [u8] = sc.bytes.view_of()
+            let i: u64 = 0u64
+            while i < n {
+                let start: u64 = sc.offsets[i]
+                let end: u64 = sc.offsets[i + 1u64]
+                bh_types.write_varuint(end - start, mut out)
+                out.push_bytes(raw[start..end])
+                i += 1u64
+            }
+        },
+        .Date(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u16_le(vs[i])
+                i += 1u64
+            }
+        },
+        .DateTime(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i])
+                i += 1u64
+            }
+        },
+        .Nullable { inner, nulls } => {
+            let inner_dt: bh_types.DataType = match dt {
+                .Nullable(t) => t.get(),
+                _ => bh_types.DataType.String,
+            }
+            let ni: u64 = 0u64
+            while ni < nulls.len() {
+                out.push_byte(if nulls[ni] != 0u8 { 1u8 } else { 0u8 })
+                ni += 1u64
+            }
+            write_native_column_data(inner.view(), inner_dt, mut out)
+        },
+        .Bool(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_byte(if vs[i] != 0u8 { 1u8 } else { 0u8 })
+                i += 1u64
+            }
+        },
+        .Date32(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i].to_u32())
+                i += 1u64
+            }
+        },
+        .DateTime64 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(vs[i].to_u64())
+                i += 1u64
+            }
+        },
+        .Decimal32 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i].to_u32())
+                i += 1u64
+            }
+        },
+        .Decimal64 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(vs[i].to_u64())
+                i += 1u64
+            }
+        },
+        .Decimal128 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                bh_types.write_i128_le(vs[i], mut out)
+                i += 1u64
+            }
+        },
+        .Int128(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                bh_types.write_i128_le(vs[i], mut out)
+                i += 1u64
+            }
+        },
+        .UInt128(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                bh_types.write_u128_le(vs[i], mut out)
+                i += 1u64
+            }
+        },
+        .UUID(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                bh_types.write_u128_le(vs[i], mut out)
+                i += 1u64
+            }
+        },
+        .IPv4(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u32_le(vs[i])
+                i += 1u64
+            }
+        },
+        .IPv6(vs) => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                bh_types.write_u128_be(vs[i], mut out)
+                i += 1u64
+            }
+        },
+        .Enum8 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_byte(vs[i].to_u8())
+                i += 1u64
+            }
+        },
+        .Enum16 { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u16_le(vs[i].to_u16())
+                i += 1u64
+            }
+        },
+        .FixedString(c) => {
+            out.push_bytes(c.bytes.view_of())
+        },
+        .Array(col) => {
+            let inner_dt: bh_types.DataType = match dt {
+                .Array(t) => t.get(),
+                _ => bh_types.DataType.String,
+            }
+            let i: u64 = 1u64
+            while i < col.offsets.len() {
+                out.push_u64_le(col.offsets[i])
+                i += 1u64
+            }
+            write_native_column_data(col.elements.view(), inner_dt, mut out)
+        },
+        .Tuple(col) => {
+            let field_dts: Vec<bh_types.TupleFieldType> = match dt {
+                .Tuple(fs) => fs,
+                _ => [],
+            }
+            if col.fields.len() == field_dts.len() {
+                let i: u64 = 0u64
+                while i < col.fields.len() {
+                    write_native_column_data(
+                        col.fields[i],
+                        field_dts[i].dtype.clone(),
+                        mut out,
+                    )
+                    i += 1u64
+                }
+            }
+        },
+        .Map(col) => {
+            let (key_dt, val_dt): (bh_types.DataType, bh_types.DataType) = match dt {
+                .Map { key, value } => (key.get(), value.get()),
+                _ => (bh_types.DataType.String, bh_types.DataType.String),
+            }
+            let i: u64 = 1u64
+            while i < col.offsets.len() {
+                out.push_u64_le(col.offsets[i])
+                i += 1u64
+            }
+            write_native_column_data(col.keys.view(), key_dt, mut out)
+            write_native_column_data(col.values.view(), val_dt, mut out)
+        },
+        .LowCardinality(lc) => {
+            let num_keys: u64 = lc.indices.len()
+            // ClickHouse emits zero body bytes for an empty LowCardinality
+            // column (for example `Map(LowCardinality(String), String)` with
+            // zero total entries), while still writing the phase-1 prefix.
+            if num_keys == 0u64 {
+                return
+            }
+            let lc_inner: bh_types.DataType = match dt {
+                .LowCardinality(t) => t.get(),
+                _ => bh_types.DataType.String,
+            }
+            let dict_dt: bh_types.DataType = match lc_inner {
+                .Nullable(t) => t.get(),
+                other => other,
+            }
+            let dv = std.Box.view(lc.dict)
+            let dict_len: u64 = dv.len()
+            let idx_type: u64 = bh_types.dict_index_width(dict_len).to_u64()
+            // 0x0600 = HasAdditionalKeysBit (0x0200) | NeedUpdateDictionary (0x0400).
+            let flags: u64 = idx_type | 0x0600u64
+            out.push_u64_le(flags)
+            out.push_u64_le(dict_len)
+            write_native_column_data(dv, dict_dt, mut out)
+            out.push_u64_le(num_keys)
+            if idx_type == 0u64 {
+                let i: u64 = 0u64
+                while i < num_keys {
+                    out.push_byte(lc.indices[i].to_u8())
+                    i += 1u64
+                }
+            } else if idx_type == 1u64 {
+                let i: u64 = 0u64
+                while i < num_keys {
+                    out.push_u16_le(lc.indices[i].to_u16())
+                    i += 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < num_keys {
+                    out.push_u32_le(lc.indices[i])
+                    i += 1u64
+                }
+            }
+        },
+        .Nothing(n) => {
+            let i: u64 = 0u64
+            while i < n {
+                out.push_byte(0u8)
+                i += 1u64
+            }
+        },
+        .Interval { values: vs, .. } => {
+            let i: u64 = 0u64
+            while i < vs.len() {
+                out.push_u64_le(vs[i].to_u64())
+                i += 1u64
+            }
+        },
+    }
+}
+
+/// Encodes one BloodHouse block in ClickHouse `Native` (`client_revision = 0`)
+/// wire format.
+pub fn encode_native_block(block: bh_types.Block, mut out: std.bytes.Bytes) {
+    let num_cols: u64 = block.columns.len()
+    let num_rows: u64 = block.rows
+    bh_types.write_varuint(num_cols, mut out)
+    bh_types.write_varuint(num_rows, mut out)
+    let j: u64 = 0u64
+    while j < num_cols {
+        let col = block.columns[j]
+        write_native_string(col.name, mut out)
+        let tname: str = bh_types.type_name_compact(col.dtype)
+        write_native_string(tname, mut out)
+        if num_rows > 0u64 {
+            write_native_state_prefixes(col.dtype, mut out)
+            write_native_column_data(col.data, col.dtype, mut out)
+        }
+        j += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ClickHouse `RowBinary` encoder.
+// ---------------------------------------------------------------------------
+
+priv fn write_row_string(s: str, mut out: std.bytes.Bytes) {
+    let raw: [u8] = s
+    bh_types.write_varuint(raw.len(), mut out)
+    out.push_bytes(raw)
+}
+
+/// Encodes a sample batch in ClickHouse `RowBinary` for the same 12 columns as
+/// `sample_batch_to_block`.
+pub fn encode_row_binary(
+    batch: bs_core.SampleBatch,
+    scope_name: str,
+    scope_version: str,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.rows
+    let r: u64 = 0u64
+    let res_prev: u64 = 0u64
+    let attr_prev: u64 = 0u64
+    while r < rows {
+        let res_end: u64 = batch.res_attr_offsets[r]
+        bh_types.write_varuint(res_end - res_prev, mut out)
+        let j: u64 = res_prev
+        while j < res_end {
+            write_row_string(batch.res_attr_keys[j], mut out)
+            write_row_string(batch.res_attr_values[j], mut out)
+            j += 1u64
+        }
+        res_prev = res_end
+
+        write_row_string(scope_name, mut out)
+        write_row_string(scope_version, mut out)
+        write_row_string(batch.service_names[r], mut out)
+        write_row_string(batch.metric_names[r], mut out)
+        write_row_string(batch.descriptions[r], mut out)
+        write_row_string(batch.units[r], mut out)
+
+        let attr_end: u64 = batch.attr_offsets[r]
+        bh_types.write_varuint(attr_end - attr_prev, mut out)
+        let k: u64 = attr_prev
+        while k < attr_end {
+            write_row_string(batch.attr_keys[k], mut out)
+            write_row_string(batch.attr_values[k], mut out)
+            k += 1u64
+        }
+        attr_prev = attr_end
+
+        bh_types.write_i64_le(batch.start_time_ns[r], mut out)
+        bh_types.write_i64_le(batch.time_ns[r], mut out)
+        out.push_u64_le(std.f64.to_bits(batch.values[r]))
+        out.push_u32_le(batch.flags[r])
+        r += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Payload compression.
+// ---------------------------------------------------------------------------
+
+const LZ4_BLOCK_CHUNK_BYTES: u64 = 1_048_576u64
+
+/// Compresses `raw` according to `compression`.
+///
+/// `Zstd` emits a standard zstd frame (sent with `Content-Encoding: zstd`).
+/// `Lz4` emits ClickHouse 25-byte-framed compressed blocks in chunks of at most
+/// 1 MiB (sent with `?decompress=1` and no HTTP `Content-Encoding`).
+pub fn compress_payload(
+    raw: [u8],
+    compression: Compression,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    match compression {
+        Compression.None => {
+            let out: Vec<u8> = Vec.with_capacity_u8(raw.len())
+            out.push_bytes(raw)
+            out
+        },
+        Compression.Zstd => std.compress.zstd.compress(raw),
+        Compression.Lz4 => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() + 64u64)
+            let scratch: lz4.CompressScratch = lz4.CompressScratch.new()
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let end: u64 = std.num.min<u64>(pos + LZ4_BLOCK_CHUNK_BYTES, raw.len())
+                let chunk: [u8] = raw[pos..end]
+                try {
+                    bh_codec.compress_block_with_scratch(
+                        chunk,
+                        bh_codec.Codec.Lz4,
+                        mut scratch,
+                        mut out,
+                    )?
+                } catch {
+                    bh_codec.Error { msg } => fail bs_core.SinkError.permanent(
+                        0u16,
+                        "lz4 compression failed: $msg",
+                    ),
+                }
+                pos = end
+            }
+            std.bytes.Bytes.into_vec(move out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL builder.
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `ident` is a safe unquoted ClickHouse SQL identifier
+/// (`[A-Za-z_][A-Za-z0-9_]*`, 1..=128 bytes).
+pub fn is_valid_sql_ident(ident: str) -> bool {
+    let n: u64 = ident.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    let first: u8 = ident.byte(0u64)
+    let first_ok: bool = (first >= 'a' && first <= 'z')
+        || (first >= 'A' && first <= 'Z')
+        || first == '_'
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let b: u8 = ident.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn wire_format_name(format: WireFormat) -> str {
+    match format {
+        WireFormat.Native => "Native",
+        WireFormat.RowBinary => "RowBinary",
+    }
+}
+
+/// Builds the ClickHouse HTTP `INSERT` URL with the URL-encoded SQL query and
+/// insert/compression options.
+pub fn build_insert_url(cfg: ClickHouseConfig) -> str {
+    let sql: str = "INSERT INTO "
+    sql.push(cfg.database)
+    sql.push(".")
+    sql.push(cfg.table)
+    sql.push(" (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags) FORMAT ")
+    sql.push(wire_format_name(cfg.format))
+
+    let encoded_query: str = ""
+    std.url.encode_component(mut encoded_query, sql)
+
+    let base: str = cfg.url.clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0..base.len() - 1u64].clone()
+    }
+
+    let url: str = ""
+    url.push(base)
+    url.push("/?query=")
+    url.push(encoded_query)
+    if cfg.async_insert {
+        url.push("&async_insert=1")
+    }
+    url.push("&wait_for_async_insert=")
+    if cfg.wait_for_async_insert {
+        url.push("1")
+    } else {
+        url.push("0")
+    }
+    if cfg.compression == Compression.Lz4 {
+        url.push("&decompress=1")
+    }
+    url
+}
+
+// ---------------------------------------------------------------------------
+// HTTP sender with schedule-driven retries.
+// ---------------------------------------------------------------------------
+
+priv fn is_retryable_status(status: u16) -> bool {
+    if status == 408u16 || status == 425u16 || status == 429u16 {
+        return true
+    }
+    status >= 500u16 && status <= 599u16
+}
+
+priv fn body_preview(bytes: [u8]) -> str {
+    let n: u64 = std.num.min<u64>(bytes.len(), 200u64)
+    let slice: [u8] = bytes[0..n]
+    let raw: str = std.text.from_utf8_lossy(slice)
+    let clean: Vec<u8> = Vec.with_capacity_u8(raw.len())
+    let raw_bytes: [u8] = raw
+    for b in raw_bytes {
+        if b == 10u8 || b == 13u8 || b == 9u8 {
+            clean.push(32u8)
+        } else if b >= 32u8 && b != 127u8 {
+            clean.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(clean.view_of())
+}
+
+priv fn request_error_is_retryable(kind: http.RequestError) -> bool {
+    match kind {
+        http.RequestError.InvalidUrl { .. }
+        | http.RequestError.InvalidHeader { .. }
+        | http.RequestError.Insecure
+        | http.RequestError.PrivateAddress { .. }
+        | http.RequestError.Downgrade { .. }
+        | http.RequestError.BadRedirect { .. }
+        | http.RequestError.TooManyRedirects { .. }
+        | http.RequestError.Tls { .. }
+        | http.RequestError.Cancelled => false,
+        _ => true,
+    }
+}
+
+priv fn classify_request_error_msg(kind: http.RequestError) -> str {
+    match kind {
+        http.RequestError.InvalidUrl { .. } => "invalid ClickHouse URL",
+        http.RequestError.InvalidHeader { .. } => "invalid HTTP header",
+        http.RequestError.Insecure => "cleartext HTTP disallowed by client policy",
+        http.RequestError.PrivateAddress { .. } => "private address disallowed by client policy",
+        http.RequestError.Downgrade { .. } => "HTTPS to HTTP redirect rejected",
+        http.RequestError.BadRedirect { .. } => "invalid HTTP redirect",
+        http.RequestError.TooManyRedirects { .. } => "too many redirects",
+        http.RequestError.Connect { .. } => "TCP connection failed",
+        http.RequestError.Dns { .. } => "DNS lookup failed",
+        http.RequestError.Tls { .. } => "TLS handshake failed",
+        http.RequestError.Timeout { .. } => "HTTP request timed out",
+        http.RequestError.Cancelled => "HTTP request cancelled",
+        http.RequestError.Transport { .. } => "HTTP transport error",
+        http.RequestError.BodyRead { .. } => "HTTP response body read failed",
+    }
+}
+
+priv fn classify_client_error(err: http.ClientError) -> bs_core.SinkError {
+    match err {
+        http.ClientError.Request { kind, .. } => {
+            let desc: str = classify_request_error_msg(kind)
+            if request_error_is_retryable(kind) {
+                bs_core.SinkError.retryable(0u16, desc)
+            } else {
+                bs_core.SinkError.permanent(0u16, desc)
+            }
+        },
+        http.ClientError.Response { status, body, kind, .. } => {
+            let preview: str = body_preview(body.view_of())
+            match kind {
+                http.ResponseError.Status => {
+                    if is_retryable_status(status) {
+                        bs_core.SinkError.retryable(status, preview)
+                    } else {
+                        bs_core.SinkError.permanent(status, preview)
+                    }
+                },
+                _ => bs_core.SinkError.permanent(status, preview),
+            }
+        },
+    }
+}
+
+priv fn add_request_header(
+    move req: http.ClientRequest,
+    name: str,
+    value: str,
+) -> http.ClientRequest fails { bs_core.SinkError } {
+    let next: http.ClientRequest = try {
+        req.with_header(name, value)?
+    } catch {
+        _ => fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse request header",
+        ),
+    }
+    next
+}
+
+priv fn build_request(
+    cfg: ClickHouseConfig,
+    url: str,
+    move payload: Vec<u8>,
+) -> http.ClientRequest fails { bs_core.SinkError } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: cfg.timeout_ms
+        headers_ms: cfg.timeout_ms
+        total_ms: cfg.timeout_ms
+        idle_ms: cfg.timeout_ms
+    }
+    let req: http.ClientRequest = http.ClientRequest.post(url)
+        .with_bytes_body(move payload)
+        .with_timeout(timeout)
+    req = add_request_header(move req, "X-ClickHouse-User", cfg.username)?
+    if cfg.password.len() > 0u64 {
+        req = add_request_header(move req, "X-ClickHouse-Key", cfg.password)?
+    }
+    req = add_request_header(move req, "Content-Type", "application/octet-stream")?
+    if cfg.compression == Compression.Zstd {
+        req = add_request_header(move req, "Content-Encoding", "zstd")?
+    }
+    req
+}
+
+priv fn attempt_send(
+    req: http.ClientRequest,
+) -> Result<bool, bs_core.SinkError> needs { http.Client } {
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => return Result.Err { error: classify_client_error(err) },
+    }
+    if resp.is_ok() {
+        return Result.Ok { value: true }
+    }
+    let status: u16 = resp.status
+    let preview: str = body_preview(resp.body.view_of())
+    let err: bs_core.SinkError = if is_retryable_status(status) {
+        bs_core.SinkError.retryable(status, preview)
+    } else {
+        bs_core.SinkError.permanent(status, preview)
+    }
+    Result.Err { error: err }
+}
+
+priv fn retry_schedule(cfg: ClickHouseConfig) -> schedule.Schedule {
+    let attempts: u64 = if cfg.retry_max_attempts > 0u64 { cfg.retry_max_attempts } else { 1u64 }
+    let retries: u64 = attempts - 1u64
+    let base_ns: u64 = std.u64.saturating_mul(cfg.retry_initial_ms, 1_000_000u64)
+    let max_ns: u64 = std.u64.saturating_mul(cfg.retry_max_ms, 1_000_000u64)
+    let capped: schedule.Schedule = try {
+        schedule.exponential(base_ns).capped(max_ns)?
+    } catch {
+        schedule.Error { .. } => schedule.never(),
+    }
+    let jittered: schedule.Schedule = try {
+        capped.jittered(schedule.Jitter.Equal)?
+    } catch {
+        schedule.Error { .. } => capped,
+    }
+    try {
+        jittered.with_recurs(retries)?
+    } catch {
+        schedule.Error { .. } => schedule.never(),
+    }
+}
+
+/// Encodes, compresses, and sends `batch` to ClickHouse over HTTP, retrying
+/// transport failures and retryable HTTP statuses with jittered exponential backoff.
+pub fn send_batch(
+    cfg: ClickHouseConfig,
+    batch: bs_core.SampleBatch,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    if batch.is_empty() {
+        return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
+    }
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+
+    let raw: Vec<u8> = match cfg.format {
+        WireFormat.Native => {
+            let block: bh_types.Block = sample_batch_to_block(
+                batch,
+                cfg.scope_name,
+                cfg.scope_version,
+            )
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch.rows * 128u64 + 256u64)
+            encode_native_block(block, mut out)
+            std.bytes.Bytes.into_vec(move out)
+        },
+        WireFormat.RowBinary => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(batch.rows * 128u64 + 64u64)
+            encode_row_binary(batch, cfg.scope_name, cfg.scope_version, mut out)
+            std.bytes.Bytes.into_vec(move out)
+        },
+    }
+
+    let payload: Vec<u8> = compress_payload(raw.view_of(), cfg.compression)?
+    let payload_len: u64 = payload.len()
+    let url: str = build_insert_url(cfg)
+    let req: http.ClientRequest = build_request(cfg, url, move payload)?
+
+    let sched: schedule.Schedule = retry_schedule(cfg)
+    let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(batch.rows, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
+    let outcome: Result<bool, bs_core.SinkError> = schedule.retry_with(
+        sched,
+        jitter_seed,
+        |_attempt: u64| -> Result<bool, bs_core.SinkError> {
+            attempt_send(req.clone())
+        },
+        |err: bs_core.SinkError| -> bool {
+            err.kind == bs_core.SinkErrorKind.Retryable
+        },
+        |_err: bs_core.SinkError| -> Option<u64> {
+            Option.None
+        },
+    )
+    match outcome {
+        .Ok(_) => bs_core.WriteStats { samples: batch.len(), bytes_sent: payload_len },
+        .Err(err) => fail err,
+    }
+}

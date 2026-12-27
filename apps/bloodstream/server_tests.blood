@@ -1,0 +1,300 @@
+/// Integration tests for Bloodstream HTTP handler and full ingest-to-sink pipeline.
+namespace bloodstream
+
+priv fn encode_test_prw_v2_snappy(metric_name: str, job: str, instance: str, value: f64, ts_ms: i64) -> Vec<u8> {
+    // Symbols: ["", "__name__", metric_name, "job", job, "instance", instance, "env", "prod"]
+    let symbols: [str] = [
+        "",
+        "__name__",
+        metric_name.clone(),
+        "job",
+        job.clone(),
+        "instance",
+        instance.clone(),
+        "env",
+        "prod",
+    ]
+
+    let sample_w: proto.Writer = proto.Writer.new()
+    sample_w.double(1u32, value)
+    sample_w.int64(2u32, ts_ms)
+    let sample_bytes: Vec<u8> = sample_w.finish()
+
+    let ts_w: proto.Writer = proto.Writer.new()
+    ts_w.packed_uint32(1u32, [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32])
+    ts_w.message(2u32, sample_bytes)
+    let ts_bytes: Vec<u8> = ts_w.finish()
+
+    let req_w: proto.Writer = proto.Writer.new()
+    for sym in symbols {
+        req_w.present_string(4u32, sym)
+    }
+    req_w.message(5u32, ts_bytes)
+    let wire: Vec<u8> = req_w.finish()
+
+    match (try snappy.compress(wire)) {
+        .Ok(compressed) => compressed,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+}
+
+test "healthz, readyz, metrics, 404, and 405 endpoints" {
+    let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(4u64)
+    let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(4u64)
+    let handler: BloodstreamHandler = BloodstreamHandler.new(move ingest_sink, move pm, 1_048_576u64)
+
+    let h = handler.dispatch(http.Method.Get, "/healthz", .None, .None, [])
+    assert h.status == 200u16
+
+    let r = handler.dispatch(http.Method.Get, "/readyz", .None, .None, [])
+    assert r.status == 200u16
+
+    let m = handler.dispatch(http.Method.Get, "/metrics", .None, .None, [])
+    assert m.status == 200u16
+    assert m.header("content-type") == Option<str>.Some("text/plain; version=0.0.4; charset=utf-8")
+
+    let nf = handler.dispatch(http.Method.Get, "/nope", .None, .None, [])
+    assert nf.status == 404u16
+
+    let bad_method = handler.dispatch(http.Method.Get, "/api/v1/write", .None, .None, [])
+    assert bad_method.status == 405u16
+
+    handler.close()
+    std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+}
+
+test "POST /api/v1/write decodes PRW 2.0, returns spec headers, and enqueues batch" {
+    let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(4u64)
+    let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(4u64)
+    let handler: BloodstreamHandler = BloodstreamHandler.new(move ingest_sink, move pm, 1_048_576u64)
+
+    let payload: Vec<u8> = encode_test_prw_v2_snappy(
+        "node_cpu_seconds_total",
+        "node-exporter",
+        "192.0.2.1:9100",
+        123.5,
+        1_700_000_000_000i64,
+    )
+
+    let resp = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        payload,
+    )
+    assert resp.status == 204u16
+    assert resp.header("X-Prometheus-Remote-Write-Samples-Written") == Option<str>.Some("1")
+    assert resp.header("X-Prometheus-Remote-Write-Histograms-Written") == Option<str>.Some("0")
+    assert resp.header("X-Prometheus-Remote-Write-Exemplars-Written") == Option<str>.Some("0")
+
+    let got: Result<bs_core.SampleBatch, std.sync.ChannelClosed> = try ingest_ch.recv()
+    match move got {
+        .Ok(queued) => {
+            assert queued.len() == 1u64
+            assert queued.metric_names[0u64] == "node_cpu_seconds_total"
+            assert queued.service_names[0u64] == "node-exporter"
+            assert queued.instances[0u64] == "192.0.2.1:9100"
+            assert queued.values[0u64] == 123.5
+        },
+        .Err(_) => assert false,
+    }
+
+    handler.close()
+    std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+}
+
+test "POST /api/v1/write rejects invalid content-type, encoding, corrupt body, and backpressure" {
+    let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(1u64)
+    let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(1u64)
+    let handler: BloodstreamHandler = BloodstreamHandler.new(move ingest_sink, move pm, 1_048_576u64)
+
+    let payload: Vec<u8> = encode_test_prw_v2_snappy("up", "prom", "host:9090", 1.0, 1_700_000_000_000i64)
+
+    // Missing or PRW 1.0 Content-Type -> 415
+    let r_missing_ct = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .None,
+        .Some("snappy"),
+        payload,
+    )
+    assert r_missing_ct.status == 415u16
+
+    let r_ct = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=prometheus.WriteRequest"),
+        .Some("snappy"),
+        payload,
+    )
+    assert r_ct.status == 415u16
+    assert r_ct.header("X-Prometheus-Remote-Write-Samples-Written") == Option<str>.Some("0")
+
+    // Invalid Content-Encoding -> 415
+    let r_ce = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("gzip"),
+        payload,
+    )
+    assert r_ce.status == 415u16
+
+    // Snappy bomb (uncompressed varint > limit) -> 413
+    let r_bomb = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x01u8],
+    )
+    assert r_bomb.status == 413u16
+
+    // Corrupt/truncated Snappy -> 400
+    let r_bad = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        [0x0au8, 0x00u8],
+    )
+    assert r_bad.status == 400u16
+
+    // Empty protobuf in valid Snappy -> 204 with 0 samples
+    let empty_snappy: Vec<u8> = match (try snappy.compress([])) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            []
+        },
+    }
+    let r_empty = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        empty_snappy,
+    )
+    assert r_empty.status == 204u16
+    assert r_empty.header("X-Prometheus-Remote-Write-Samples-Written") == Option<str>.Some("0")
+
+    // Fill queue (cap 1), then next write hits 429 backpressure
+    let r_ok = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        payload,
+    )
+    assert r_ok.status == 204u16
+
+    let r_full = handler.dispatch(
+        http.Method.Post,
+        "/api/v1/write",
+        .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request"),
+        .Some("snappy"),
+        payload,
+    )
+    assert r_full.status == 429u16
+    assert r_full.header("Retry-After") == Option<str>.Some("1")
+    assert r_full.header("X-Prometheus-Remote-Write-Samples-Written") == Option<str>.Some("0")
+
+    handler.close()
+    let drained: Vec<bs_core.SampleBatch> = std.sync.Channel.into_vec<bs_core.SampleBatch>(move ingest_ch)
+    assert drained.len() == 1u64
+}
+
+test "end-to-end PRW 2.0 handler -> batcher -> ClickHouse worker via http.Client.Stub" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+
+        let app_cfg: AppConfig = AppConfig {
+            sink: SinkKind.ClickHouse,
+            workers: 2u64,
+            queue_size: 8u64,
+            batch_max_rows: 2u64,
+            batch_flush_ms: 5_000u64,
+            ch_url: "https://clickhouse.example.com:8443",
+            ch_database: "default",
+            ch_table: "otel_metrics_gauge",
+            ch_username: "otel",
+            ch_password: "secret",
+            ch_format: ChFormatKind.Native,
+            ch_compression: ChCompressionKind.Zstd,
+            ..AppConfig.default()
+        }
+        let pipe_cfg: bs_pipeline.PipelineConfig = to_pipeline_config(app_cfg)
+        let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(app_cfg)
+
+        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+        let flush_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(8u64)
+        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+        let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
+
+        scope {
+            let batcher_task = fork {
+                bs_pipeline.run_batcher(pipe_cfg, ingest_ch, flush_sink, batcher_pm)
+            }
+            let worker_task = fork {
+                let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                run_flush_worker(SinkKind.ClickHouse, "clickhouse", ch_cfg, flush_ch, w_pm)
+                w_pm.close()
+            }
+
+            let handler: BloodstreamHandler = BloodstreamHandler.new(
+                move handler_sink,
+                move handler_pm,
+                1_048_576u64,
+            )
+
+            let p1: Vec<u8> = encode_test_prw_v2_snappy("metric_a", "svc", "host:1", 10.0, 1_700_000_001_000i64)
+            let p2: Vec<u8> = encode_test_prw_v2_snappy("metric_b", "svc", "host:1", 20.0, 1_700_000_002_000i64)
+            let p3: Vec<u8> = encode_test_prw_v2_snappy("metric_c", "svc", "host:1", 30.0, 1_700_000_003_000i64)
+
+            let ct: Option<str> = .Some("application/x-protobuf;proto=io.prometheus.write.v2.Request")
+            let r1 = handler.dispatch(http.Method.Post, "/api/v1/write", ct, .Some("snappy"), p1)
+            let r2 = handler.dispatch(http.Method.Post, "/api/v1/write", ct, .Some("snappy"), p2)
+            let r3 = handler.dispatch(http.Method.Post, "/api/v1/write", ct, .Some("snappy"), p3)
+            assert r1.status == 204u16
+            assert r2.status == 204u16
+            assert r3.status == 204u16
+
+            handler.close()
+            ingest_sink.close()
+
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker_task)
+        }
+
+        let exported: str = pm.export_prometheus()
+        assert exported.contains("bloodstream_received_samples_total 3")
+        assert exported.contains("bloodstream_written_samples_total{sink=\"clickhouse\"} 3")
+        // 3 samples with batch_max_rows=2 -> 2 ClickHouse POST requests (2 rows + 1 tail row)
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert sent[0u64].headers.get("X-ClickHouse-User") == .Some("otel")
+        assert sent[0u64].headers.get("X-ClickHouse-Key") == .Some("secret")
+        assert sent[0u64].headers.get("Content-Encoding") == .Some("zstd")
+
+        batcher_pm.close()
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.SampleBatch>(move flush_ch)
+        pm.close()
+    }
+}

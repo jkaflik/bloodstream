@@ -1,0 +1,987 @@
+/// Tests for `bs_clickhouse`: columnar conversion, Native/RowBinary encoders,
+/// compression round-trips, URL building, and retrying HTTP sends.
+namespace bs_clickhouse
+
+// ---------------------------------------------------------------------------
+// Test fixtures and helpers.
+// ---------------------------------------------------------------------------
+
+/// Three-row batch with repeated resource/metric attribute keys to exercise
+/// LowCardinality dictionary deduplication and CSR map offsets.
+priv fn make_batch() -> bs_core.SampleBatch {
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    b.push_sample(
+        "http_requests_total",
+        "frontend",
+        "instance-a",
+        "Total HTTP requests",
+        "1",
+        100i64,
+        200i64,
+        3.5,
+        0u32,
+        ["method", "code"],
+        ["GET", "200"],
+        ["service.name", "host.name"],
+        ["frontend", "node-a"],
+    )
+    b.push_sample(
+        "http_requests_total",
+        "frontend",
+        "instance-b",
+        "Total HTTP requests",
+        "1",
+        150i64,
+        250i64,
+        7.25,
+        1u32,
+        ["method", "code"],
+        ["GET", "200"],
+        ["service.name", "host.name"],
+        ["frontend", "node-b"],
+    )
+    b.push_sample(
+        "cpu_seconds_total",
+        "backend",
+        "instance-c",
+        "CPU seconds",
+        "s",
+        300i64,
+        400i64,
+        42.0,
+        0u32,
+        ["mode"],
+        ["user"],
+        ["service.name"],
+        ["backend"],
+    )
+    b
+}
+
+priv fn u64s_eq(got: Vec<u64>, want: [u64]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn i64s_eq(got: Vec<i64>, want: [i64]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn u32s_eq(got: Vec<u32>, want: [u32]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strs_eq(got: Vec<str>, want: [str]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if got[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn column_data_at(block: bh_types.Block, idx: u64) -> bh_types.ColumnData {
+    bh_types.ColumnData.clone_data(block.columns[idx].data)
+}
+
+priv fn field_str_at(cd: bh_types.ColumnData, idx: u64) -> str {
+    match bh_types.ColumnData.get_field(cd, idx) {
+        bh_types.Field.String(s) => s,
+        _ => "",
+    }
+}
+
+priv fn string_values(cd: bh_types.ColumnData) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = bh_types.ColumnData.len(cd)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(field_str_at(cd, i))
+        i += 1u64
+    }
+    out
+}
+
+priv fn map_column_of(cd: bh_types.ColumnData) -> bh_types.MapColumn {
+    match cd {
+        bh_types.ColumnData.Map(col) => col.clone(),
+        _ => bh_types.MapColumn.new_empty(bh_types.DataType.String, bh_types.DataType.String),
+    }
+}
+
+/// Returns `(indices, dictionary entries)` for a `LowCardinality(String)` column.
+priv fn lc_string_parts(cd: bh_types.ColumnData) -> (Vec<u32>, Vec<str>) {
+    match cd {
+        bh_types.ColumnData.LowCardinality(lc) => {
+            let indices: Vec<u32> = lc.indices.clone()
+            let dict_values: Vec<str> = []
+            let dv = std.Box.view(lc.dict)
+            let n: u64 = bh_types.ColumnData.len(dv)
+            let i: u64 = 0u64
+            while i < n {
+                dict_values.push(field_str_at(dv, i))
+                i += 1u64
+            }
+            (indices, dict_values)
+        },
+        _ => ([], []),
+    }
+}
+
+priv fn lc_dict_type() -> bh_types.DataType {
+    bh_types.DataType.LowCardinality(std.Box.new(bh_types.DataType.String))
+}
+
+priv fn map_lc_str_type() -> bh_types.DataType {
+    bh_types.DataType.Map {
+        key: std.Box.new(lc_dict_type())
+        value: std.Box.new(bh_types.DataType.String)
+    }
+}
+
+priv fn query_of(url: str) -> str {
+    let raw: [u8] = url
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 63u8 {
+            return url[i + 1u64..raw.len()].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn query_param_missing(query: str, key: str) -> bool {
+    try {
+        let _ = std.url.query_param(query, key)?
+        false
+    } catch {
+        std.NotFound { .. } => true,
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn request_body_bytes(req: http.ClientRequest) -> Vec<u8> {
+    match req.body {
+        http.ClientBody.Bytes { data } => {
+            let out: Vec<u8> = Vec.with_capacity_u8(data.len())
+            out.push_bytes(data.view_of())
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn lz4_decompress_blocks(src: [u8]) -> Vec<u8> fails { bh_codec.Error } {
+    let out: Vec<u8> = []
+    let block_out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < src.len() {
+        let remaining: [u8] = src[pos..src.len()]
+        let consumed: u64 = bh_codec.decompress_block_into_vec(
+            remaining,
+            true,
+            mut block_out,
+        )?
+        assert consumed > 0u64
+        out.push_bytes(block_out.view_of())
+        pos += consumed
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// sample_batch_to_block.
+// ---------------------------------------------------------------------------
+
+test "sample_batch_to_block builds the 12-column otel_metrics_gauge schema" {
+    let batch = make_batch()
+    let block: bh_types.Block = sample_batch_to_block(batch, "bloodstream-scope", "0.2.0")
+    assert block.rows == 3u64
+    assert block.columns.len() == 12u64
+
+    let expected_names: [str] = [
+        "ResourceAttributes",
+        "ScopeName",
+        "ScopeVersion",
+        "ServiceName",
+        "MetricName",
+        "MetricDescription",
+        "MetricUnit",
+        "Attributes",
+        "StartTimeUnix",
+        "TimeUnix",
+        "Value",
+        "Flags",
+    ]
+    let expected_types: [str] = [
+        "Map(LowCardinality(String), String)",
+        "String",
+        "String",
+        "LowCardinality(String)",
+        "String",
+        "String",
+        "String",
+        "Map(LowCardinality(String), String)",
+        "DateTime64(9)",
+        "DateTime64(9)",
+        "Float64",
+        "UInt32",
+    ]
+    for i in 0..12u64 {
+        assert block.columns[i].name == expected_names[i]
+        assert bh_types.type_name_compact(block.columns[i].dtype) == expected_types[i]
+    }
+
+    // ResourceAttributes: CSR map built from res attributes with 5 total entries.
+    let res_map: bh_types.MapColumn = map_column_of(column_data_at(block, 0u64))
+    assert u64s_eq(res_map.offsets, [0u64, 2u64, 4u64, 5u64])
+    let key_info: (Vec<u32>, Vec<str>) = lc_string_parts(std.Box.view(res_map.keys).clone_data())
+    assert u32s_eq(key_info.0, [0u32, 1u32, 0u32, 1u32, 0u32])
+    assert strs_eq(key_info.1, ["service.name", "host.name"])
+    let res_values: Vec<str> = string_values(std.Box.view(res_map.values).clone_data())
+    assert strs_eq(res_values, ["frontend", "node-a", "frontend", "node-b", "backend"])
+
+    // ScopeName / ScopeVersion repeated strings.
+    assert strs_eq(string_values(column_data_at(block, 1u64)), [
+        "bloodstream-scope",
+        "bloodstream-scope",
+        "bloodstream-scope",
+    ])
+    assert strs_eq(string_values(column_data_at(block, 2u64)), [
+        "0.2.0",
+        "0.2.0",
+        "0.2.0",
+    ])
+
+    // ServiceName: LowCardinality deduplicated in first-seen order.
+    let service_info: (Vec<u32>, Vec<str>) = lc_string_parts(column_data_at(block, 3u64))
+    assert u32s_eq(service_info.0, [0u32, 0u32, 1u32])
+    assert strs_eq(service_info.1, ["frontend", "backend"])
+
+    assert strs_eq(string_values(column_data_at(block, 4u64)), [
+        "http_requests_total",
+        "http_requests_total",
+        "cpu_seconds_total",
+    ])
+    assert strs_eq(string_values(column_data_at(block, 5u64)), [
+        "Total HTTP requests",
+        "Total HTTP requests",
+        "CPU seconds",
+    ])
+    assert strs_eq(string_values(column_data_at(block, 6u64)), ["1", "1", "s"])
+
+    // Attributes: 5 entries across 3 rows, repeated keys deduplicated.
+    let attr_map: bh_types.MapColumn = map_column_of(column_data_at(block, 7u64))
+    assert u64s_eq(attr_map.offsets, [0u64, 2u64, 4u64, 5u64])
+    let attr_key_info: (Vec<u32>, Vec<str>) = lc_string_parts(std.Box.view(attr_map.keys).clone_data())
+    assert u32s_eq(attr_key_info.0, [0u32, 1u32, 0u32, 1u32, 2u32])
+    assert strs_eq(attr_key_info.1, ["method", "code", "mode"])
+    let attr_values: Vec<str> = string_values(std.Box.view(attr_map.values).clone_data())
+    assert strs_eq(attr_values, ["GET", "200", "GET", "200", "user"])
+
+    // DateTime64(9) columns.
+    match column_data_at(block, 8u64) {
+        bh_types.ColumnData.DateTime64 { values, scale, tz } => {
+            assert i64s_eq(values, [100i64, 150i64, 300i64])
+            assert scale == 9u8
+            assert tz == ""
+        },
+        _ => assert false,
+    }
+    match column_data_at(block, 9u64) {
+        bh_types.ColumnData.DateTime64 { values, scale, tz } => {
+            assert i64s_eq(values, [200i64, 250i64, 400i64])
+            assert scale == 9u8
+            assert tz == ""
+        },
+        _ => assert false,
+    }
+    match column_data_at(block, 10u64) {
+        bh_types.ColumnData.Float64(values) => {
+            assert values.len() == 3u64
+            assert values[0u64] == 3.5
+            assert values[1u64] == 7.25
+            assert values[2u64] == 42.0
+        },
+        _ => assert false,
+    }
+    match column_data_at(block, 11u64) {
+        bh_types.ColumnData.UInt32(values) => {
+            assert u32s_eq(values, [0u32, 1u32, 0u32])
+        },
+        _ => assert false,
+    }
+}
+
+test "sample_batch_to_block handles empty batches" {
+    let block: bh_types.Block = sample_batch_to_block(
+        bs_core.SampleBatch.new(),
+        "bloodstream",
+        "0.1.0",
+    )
+    assert block.rows == 0u64
+    assert block.columns.len() == 12u64
+    for i in 0..12u64 {
+        assert bh_types.ColumnData.len(block.columns[i].data) == 0u64
+    }
+    let res_map: bh_types.MapColumn = map_column_of(column_data_at(block, 0u64))
+    assert u64s_eq(res_map.offsets, [0u64])
+    let res_keys: (Vec<u32>, Vec<str>) = lc_string_parts(std.Box.view(res_map.keys).clone_data())
+    assert u32s_eq(res_keys.0, [])
+    assert strs_eq(res_keys.1, [])
+}
+
+// ---------------------------------------------------------------------------
+// encode_native_block.
+// ---------------------------------------------------------------------------
+
+test "encode_native_block matches ClickHouse LowCardinality fixture" {
+    let dt = lc_dict_type()
+    let lc = bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String({
+            let sc = bh_types.StringColumn.new()
+            sc.push_str("foo")
+            sc
+        }))
+        indices: [0u32]
+        is_nullable: false
+    }
+    let block = bh_types.Block {
+        columns: [
+            bh_types.Column { name: "a", dtype: dt, data: bh_types.ColumnData.LowCardinality(lc) },
+        ]
+        rows: 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_byte(1u8) // columns
+    want.push_byte(1u8) // rows
+    want.push_byte(1u8)
+    want.push_str("a")
+    want.push_byte(22u8)
+    want.push_str("LowCardinality(String)")
+    want.push_u64_le(1u64) // keys serialization version prefix
+    want.push_u64_le(0x0600u64) // flags: UInt8 indices | additional keys | update dict
+    want.push_u64_le(1u64) // dictionary size
+    want.push_byte(3u8)
+    want.push_str("foo")
+    want.push_u64_le(1u64) // row count
+    want.push_byte(0u8) // index 0
+    assert out.view_of() == want.view_of()
+}
+
+test "encode_native_block writes Map offsets, deduplicated LC keys, and values" {
+    let key_sc = bh_types.StringColumn.new()
+    key_sc.push_str("a")
+    let keys_cd = bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String(key_sc))
+        indices: [0u32, 0u32]
+        is_nullable: false
+    })
+    let val_sc = bh_types.StringColumn.new()
+    val_sc.push_str("1")
+    val_sc.push_str("2")
+    let offsets: Vec<u64> = [0u64, 1u64, 2u64]
+    let map_data = bh_types.ColumnData.Map(bh_types.MapColumn {
+        offsets
+        keys: std.Box.new(keys_cd)
+        values: std.Box.new(bh_types.ColumnData.String(val_sc))
+    })
+    let block = bh_types.Block {
+        columns: [
+            bh_types.Column {
+                name: "attrs"
+                dtype: map_lc_str_type()
+                data: map_data
+            },
+        ]
+        rows: 2u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_byte(1u8) // columns
+    want.push_byte(2u8) // rows
+    want.push_byte(5u8)
+    want.push_str("attrs")
+    want.push_byte(35u8)
+    want.push_str("Map(LowCardinality(String), String)")
+    want.push_u64_le(1u64) // LC key prefix version
+    want.push_u64_le(1u64) // row 0 end offset
+    want.push_u64_le(2u64) // row 1 end offset
+    want.push_u64_le(0x0600u64) // LC key flags
+    want.push_u64_le(1u64) // dict size
+    want.push_byte(1u8)
+    want.push_str("a")
+    want.push_u64_le(2u64) // number of key indices
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(1u8)
+    want.push_str("1")
+    want.push_byte(1u8)
+    want.push_str("2")
+    assert out.view_of() == want.view_of()
+}
+
+test "encode_native_block writes only LC prefix for empty Maps" {
+    let map_data = bh_types.ColumnData.Map(bh_types.MapColumn {
+        offsets: [0u64, 0u64, 0u64]
+        keys: std.Box.new(bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+            dict: std.Box.new(bh_types.ColumnData.String(bh_types.StringColumn.new()))
+            indices: []
+            is_nullable: false
+        }))
+        values: std.Box.new(bh_types.ColumnData.String(bh_types.StringColumn.new()))
+    })
+    let block = bh_types.Block {
+        columns: [
+            bh_types.Column {
+                name: "attrs"
+                dtype: map_lc_str_type()
+                data: map_data
+            },
+        ]
+        rows: 2u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_byte(1u8)
+    want.push_byte(2u8)
+    want.push_byte(5u8)
+    want.push_str("attrs")
+    want.push_byte(35u8)
+    want.push_str("Map(LowCardinality(String), String)")
+    want.push_u64_le(1u64) // phase-1 LC prefix still written
+    want.push_u64_le(0u64) // row 0 offset
+    want.push_u64_le(0u64) // row 1 offset
+    // Empty LC keys emit zero body bytes, and empty String values emit nothing.
+    assert out.view_of() == want.view_of()
+}
+
+test "encode_native_block uses UInt16 LC indices when dictionary exceeds 256 keys" {
+    let dict_sc = bh_types.StringColumn.with_capacity(300u64, 300u64 * 4u64)
+    for i in 0..300u64 {
+        let s = "k$i"
+        dict_sc.push_str(s)
+    }
+    let lc = bh_types.LowCardinalityColumn {
+        dict: std.Box.new(bh_types.ColumnData.String(dict_sc))
+        indices: [0u32, 299u32]
+        is_nullable: false
+    }
+    let block = bh_types.Block {
+        columns: [
+            bh_types.Column {
+                name: "s"
+                dtype: lc_dict_type()
+                data: bh_types.ColumnData.LowCardinality(lc)
+            },
+        ]
+        rows: 2u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+    let raw: [u8] = out.view_of()
+    // Header: 2 varuints + 2-byte name + 1-byte type len + 22-byte type + 8-byte prefix.
+    let flags_at: u64 = 2u64 + 2u64 + 1u64 + 22u64 + 8u64
+    let flags: u64 = std.bytes.load_u64_le(raw, flags_at)
+    assert flags == 0x0601u64
+    let dict_len: u64 = std.bytes.load_u64_le(raw, flags_at + 8u64)
+    assert dict_len == 300u64
+}
+
+test "encode_native_block handles zero-row blocks without column data" {
+    let empty_map = bh_types.ColumnData.Map(bh_types.MapColumn {
+        offsets: [0u64]
+        keys: std.Box.new(bh_types.ColumnData.LowCardinality(bh_types.LowCardinalityColumn {
+            dict: std.Box.new(bh_types.ColumnData.String(bh_types.StringColumn.new()))
+            indices: []
+            is_nullable: false
+        }))
+        values: std.Box.new(bh_types.ColumnData.String(bh_types.StringColumn.new()))
+    })
+    let block = bh_types.Block {
+        columns: [
+            bh_types.Column {
+                name: "attrs"
+                dtype: map_lc_str_type()
+                data: empty_map
+            },
+        ]
+        rows: 0u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_byte(1u8) // columns
+    want.push_byte(0u8) // rows
+    want.push_byte(5u8)
+    want.push_str("attrs")
+    want.push_byte(35u8)
+    want.push_str("Map(LowCardinality(String), String)")
+    assert out.view_of() == want.view_of()
+}
+
+test "encode_native_block emits a decodable 12-column block header and LC prefix" {
+    let block: bh_types.Block = sample_batch_to_block(make_batch(), "scope", "1.0")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(block, mut out)
+    let raw: [u8] = out.view_of()
+    assert raw[0u64] == 12u8
+    assert raw[1u64] == 3u8
+    // Column 1 name "ResourceAttributes" length 18.
+    assert raw[2u64] == 18u8
+    // ResourceAttributes native type string is present after its name.
+    let tlen: u64 = raw[2u64 + 1u64 + 18u64].to_u64()
+    assert tlen == 35u64
+    let type_start: u64 = 2u64 + 1u64 + 18u64 + 1u64
+    let type_str: str = std.text.from_utf8_lossy(raw[type_start..type_start + tlen])
+    assert type_str == "Map(LowCardinality(String), String)"
+    // First low-cardinality prefix (Map key) is u64 LE version 1.
+    assert std.bytes.load_u64_le(raw, type_start + tlen) == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// encode_row_binary.
+// ---------------------------------------------------------------------------
+
+test "encode_row_binary matches exact ClickHouse RowBinary bytes" {
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    b.push_sample(
+        "up",
+        "svc",
+        "inst",
+        "Target up",
+        "1",
+        100i64,
+        250i64,
+        1.5,
+        0u32,
+        ["env", "zone"],
+        ["prod", "eu"],
+        ["service.name"],
+        ["svc"],
+    )
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_row_binary(b, "scope", "1.0", mut out)
+
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    // ResourceAttributes Map: count 1, "service.name" -> "svc".
+    want.push_byte(1u8)
+    want.push_byte(12u8)
+    want.push_str("service.name")
+    want.push_byte(3u8)
+    want.push_str("svc")
+    // ScopeName, ScopeVersion.
+    want.push_byte(5u8)
+    want.push_str("scope")
+    want.push_byte(3u8)
+    want.push_str("1.0")
+    // ServiceName, MetricName, MetricDescription, MetricUnit.
+    want.push_byte(3u8)
+    want.push_str("svc")
+    want.push_byte(2u8)
+    want.push_str("up")
+    want.push_byte(9u8)
+    want.push_str("Target up")
+    want.push_byte(1u8)
+    want.push_str("1")
+    // Attributes Map: count 2, ("env" -> "prod"), ("zone" -> "eu").
+    want.push_byte(2u8)
+    want.push_byte(3u8)
+    want.push_str("env")
+    want.push_byte(4u8)
+    want.push_str("prod")
+    want.push_byte(4u8)
+    want.push_str("zone")
+    want.push_byte(2u8)
+    want.push_str("eu")
+    // DateTime64(9) values, Float64 value, UInt32 flags.
+    want.push_u64_le(100u64)
+    want.push_u64_le(250u64)
+    want.push_u64_le(0x3ff8_0000_0000_0000u64) // f64 1.5 bits
+    want.push_u32_le(0u32)
+    assert out.view_of() == want.view_of()
+}
+
+test "encode_row_binary resets map offsets across multiple rows" {
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    b.push_sample(
+        "m",
+        "svc",
+        "i1",
+        "",
+        "",
+        1i64,
+        2i64,
+        1.0,
+        0u32,
+        ["a"],
+        ["1"],
+        [],
+        [],
+    )
+    b.push_sample(
+        "m",
+        "svc",
+        "i2",
+        "",
+        "",
+        3i64,
+        4i64,
+        2.0,
+        0u32,
+        [],
+        [],
+        ["r"],
+        ["v"],
+    )
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_row_binary(b, "", "", mut out)
+
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Row 1: empty ResourceAttributes, empty scope strings, one Attribute.
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(3u8)
+    want.push_str("svc")
+    want.push_byte(1u8)
+    want.push_str("m")
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(1u8)
+    want.push_byte(1u8)
+    want.push_str("a")
+    want.push_byte(1u8)
+    want.push_str("1")
+    want.push_u64_le(1u64)
+    want.push_u64_le(2u64)
+    want.push_u64_le(0x3ff0_0000_0000_0000u64) // 1.0
+    want.push_u32_le(0u32)
+    // Row 2: one ResourceAttribute, empty scope strings, no Attributes.
+    want.push_byte(1u8)
+    want.push_byte(1u8)
+    want.push_str("r")
+    want.push_byte(1u8)
+    want.push_str("v")
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(3u8)
+    want.push_str("svc")
+    want.push_byte(1u8)
+    want.push_str("m")
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_byte(0u8)
+    want.push_u64_le(3u64)
+    want.push_u64_le(4u64)
+    want.push_u64_le(0x4000_0000_0000_0000u64) // 2.0
+    want.push_u32_le(0u32)
+    assert out.view_of() == want.view_of()
+}
+
+// ---------------------------------------------------------------------------
+// compress_payload.
+// ---------------------------------------------------------------------------
+
+test "compress_payload None copies raw bytes unchanged" {
+    let raw: [u8] = [0u8, 1u8, 2u8, 255u8]
+    let got: Vec<u8> = compress_payload(raw, Compression.None)?
+    assert got.view_of() == raw
+}
+
+test "compress_payload Zstd round-trips through zstd decompress" {
+    let raw: Vec<u8> = []
+    for i in 0..4096u64 {
+        raw.push((i % 251u64).to_u8())
+    }
+    let compressed: Vec<u8> = compress_payload(raw.view_of(), Compression.Zstd)?
+    assert compressed.len() > 0u64
+    let decoded: Vec<u8> = std.compress.zstd.decompress(compressed.view_of(), raw.len())?
+    assert decoded.view_of() == raw.view_of()
+}
+
+test "compress_payload Lz4 round-trips through bh_codec with checksum verification" {
+    let raw: Vec<u8> = []
+    for i in 0..8192u64 {
+        raw.push((i % 199u64).to_u8())
+    }
+    let compressed: Vec<u8> = compress_payload(raw.view_of(), Compression.Lz4)?
+    let decoded: Vec<u8> = lz4_decompress_blocks(compressed.view_of())?
+    assert decoded.view_of() == raw.view_of()
+}
+
+test "compress_payload Lz4 splits payloads into 1 MiB ClickHouse blocks" {
+    let total: u64 = 1_048_576u64 + 123u64
+    let raw: Vec<u8> = Vec.with_capacity_u8(total)
+    for i in 0..total {
+        raw.push((i % 97u64).to_u8())
+    }
+    let compressed: Vec<u8> = compress_payload(raw.view_of(), Compression.Lz4)?
+    // First block must end before the full payload because a second block follows.
+    let block_out: Vec<u8> = []
+    let first_len: u64 = bh_codec.decompress_block_into_vec(
+        compressed.view_of(),
+        true,
+        mut block_out,
+    )?
+    assert first_len < compressed.len()
+    assert block_out.len() == 1_048_576u64
+    let decoded: Vec<u8> = lz4_decompress_blocks(compressed.view_of())?
+    assert decoded.view_of() == raw.view_of()
+}
+
+// ---------------------------------------------------------------------------
+// build_insert_url.
+// ---------------------------------------------------------------------------
+
+test "build_insert_url encodes SQL and default async insert params" {
+    let cfg: ClickHouseConfig = ClickHouseConfig.default()
+    let url: str = build_insert_url(cfg)
+    assert url.starts_with("http://localhost:8123/?query=")
+    assert !url.contains(" ")
+    let query: str = query_of(url)
+    let sql: str = std.url.query_param(query, "query")?
+    assert sql == "INSERT INTO default.otel_metrics_gauge (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags) FORMAT Native"
+    assert std.url.query_param(query, "async_insert")? == "1"
+    assert std.url.query_param(query, "wait_for_async_insert")? == "1"
+    assert query_param_missing(query, "decompress")
+}
+
+test "build_insert_url trims trailing slash and reflects custom config" {
+    let cfg: ClickHouseConfig = ClickHouseConfig {
+        url: "https://clickhouse.example.com:8443/",
+        database: "metrics"
+        table: "gauges"
+        format: WireFormat.RowBinary
+        compression: Compression.Lz4
+        async_insert: false
+        wait_for_async_insert: false
+    }
+    let url: str = build_insert_url(cfg)
+    assert url.starts_with("https://clickhouse.example.com:8443/?query=")
+    assert !url.contains("8443//")
+    let query: str = query_of(url)
+    let sql: str = std.url.query_param(query, "query")?
+    assert sql == "INSERT INTO metrics.gauges (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags) FORMAT RowBinary"
+    assert query_param_missing(query, "async_insert")
+    assert std.url.query_param(query, "wait_for_async_insert")? == "0"
+    assert std.url.query_param(query, "decompress")? == "1"
+}
+
+test "build_insert_url omits decompress for Zstd and None compression" {
+    let zstd_url: str = build_insert_url(ClickHouseConfig.default())
+    assert query_param_missing(query_of(zstd_url), "decompress")
+    let cfg: ClickHouseConfig = ClickHouseConfig { compression: Compression.None }
+    let none_url: str = build_insert_url(cfg)
+    assert query_param_missing(query_of(none_url), "decompress")
+    assert !none_url.contains("decompress=1")
+}
+
+// ---------------------------------------------------------------------------
+// send_batch over http.Client.Stub.
+// ---------------------------------------------------------------------------
+
+test "send_batch posts a compressed Native request and reports stats" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg: ClickHouseConfig = ClickHouseConfig {
+            username: "alice"
+            password: "secret"
+        }
+        let batch = make_batch()
+        let stats: bs_core.WriteStats = send_batch(cfg, batch)?
+        assert stats.samples == 3u64
+        assert stats.bytes_sent > 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let req: http.ClientRequest = sent[0u64].clone()
+        assert req.method == http.Method.Post
+        assert req.headers.get("X-ClickHouse-User") == .Some("alice")
+        assert req.headers.get("X-ClickHouse-Key") == .Some("secret")
+        assert req.headers.get("Content-Type") == .Some("application/octet-stream")
+        assert req.headers.get("Content-Encoding") == .Some("zstd")
+        assert req.timeout.total_ms == 15_000u64
+        assert req.url.starts_with("http://localhost:8123/?query=")
+        assert req.url.contains("async_insert=1")
+        assert req.url.contains("wait_for_async_insert=1")
+        assert !req.url.contains("decompress=1")
+
+        let body: Vec<u8> = request_body_bytes(req)
+        assert body.len() == stats.bytes_sent
+        let raw: Vec<u8> = std.compress.zstd.decompress(body.view_of(), 4_194_304u64)?
+        assert raw.len() > 2u64
+        assert raw[0u64] == 12u8
+        assert raw[1u64] == 3u8
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+}
+
+/// First `open` delegates to the stub (which answers 503) and then rewires the
+/// stub to answer 200 for the retry attempt.
+priv layer RetryRecoveringClient: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let resp: http.OpenedResponse = http.Client.open(req)?
+        if resp.status == 503u16 {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/", 200u16, "")
+        }
+        resp
+    }
+    fn read_body(
+        mut handle: http.BodyHandle,
+        max_bytes: u64,
+    ) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "send_batch retries a 503 response with schedule backoff and succeeds" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test, RetryRecoveringClient } {
+        http.ClientStubCtrl.on_post("/", 503u16, "busy")
+        let cfg: ClickHouseConfig = ClickHouseConfig {
+            retry_initial_ms: 100u64
+            retry_max_ms: 500u64
+        }
+        let stats: bs_core.WriteStats = send_batch(cfg, make_batch())?
+        assert stats.samples == 3u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let slept_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert slept_ns >= 50_000_000u64 && slept_ns <= 100_000_000u64
+    }
+}
+
+test "send_batch treats 400 as a permanent failure without retrying" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 400u16, "Code: 62. Syntax error")
+        let cfg: ClickHouseConfig = ClickHouseConfig { retry_max_attempts: 5u64 }
+        let failed: bool = try {
+            let _ = send_batch(cfg, make_batch())?
+            false
+        } catch {
+            err => match err {
+                bs_core.SinkError { kind, status_code, msg } => {
+                    assert kind == bs_core.SinkErrorKind.Permanent
+                    assert status_code == 400u16
+                    assert msg.contains("Syntax error")
+                    true
+                },
+            }
+        }
+        assert failed
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+}
+
+test "send_batch exhausts retry_max_attempts on repeated 503 responses" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 503u16, "busy")
+        let cfg: ClickHouseConfig = ClickHouseConfig {
+            retry_max_attempts: 3u64
+            retry_initial_ms: 50u64
+            retry_max_ms: 100u64
+        }
+        let failed: bool = try {
+            let _ = send_batch(cfg, make_batch())?
+            false
+        } catch {
+            err => match err {
+                bs_core.SinkError { kind, status_code, .. } => {
+                    assert kind == bs_core.SinkErrorKind.Retryable
+                    assert status_code == 503u16
+                    true
+                },
+            }
+        }
+        assert failed
+        assert http.ClientStubCtrl.request_count() == 3u64
+        // Equal-jittered 50 ms + capped 100 ms backoff elapses in [75 ms, 150 ms].
+        let slept_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert slept_ns >= 75_000_000u64 && slept_ns <= 150_000_000u64
+    }
+}
+
+test "send_batch skips empty batches without issuing an HTTP request" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        let cfg: ClickHouseConfig = ClickHouseConfig.default()
+        let stats: bs_core.WriteStats = send_batch(cfg, bs_core.SampleBatch.new())?
+        assert stats.samples == 0u64
+        assert stats.bytes_sent == 0u64
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "send_batch sends RowBinary with Lz4 framing and no Content-Encoding" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg: ClickHouseConfig = ClickHouseConfig {
+            format: WireFormat.RowBinary
+            compression: Compression.Lz4
+        }
+        let batch = make_batch()
+        let stats: bs_core.WriteStats = send_batch(cfg, batch)?
+        assert stats.samples == 3u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let req: http.ClientRequest = sent[0u64].clone()
+        assert req.headers.get("Content-Encoding") is .None
+        assert req.headers.get("X-ClickHouse-Key") is .None
+        assert req.url.contains("decompress=1")
+        let body: Vec<u8> = request_body_bytes(req)
+        assert body.len() == stats.bytes_sent
+        let raw: Vec<u8> = lz4_decompress_blocks(body.view_of())?
+        let expected: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_row_binary(batch, cfg.scope_name, cfg.scope_version, mut expected)
+        assert raw.view_of() == expected.view_of()
+    }
+}

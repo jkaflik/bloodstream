@@ -1,0 +1,35 @@
+# Example Bloodstream configuration
+# Secrets should be provided via environment variables (e.g. BLOODSTREAM_CLICKHOUSE_PASSWORD).
+
+[server]
+addr = "0.0.0.0"
+port = 9090
+max_body_bytes = 33554432
+drain_ms = 5000
+
+[pipeline]
+workers = 8
+queue_size = 64
+batch_max_rows = 10000
+batch_max_bytes = 4194304
+batch_flush_ms = 2000
+retry_max_attempts = 5
+retry_initial_ms = 1000
+retry_max_ms = 15000
+
+[sink]
+type = "clickhouse" # "clickhouse" or "noop"
+scope_name = "bloodstream"
+scope_version = "0.1.0"
+
+[clickhouse]
+url = "https://clickhouse.example.com:8443"
+database = "default"
+table = "otel_metrics_gauge"
+username = "otel"
+format = "Native" # "Native" or "RowBinary"
+compression = "zstd" # "zstd", "lz4", or "none"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 15000
+allow_private_ips = false

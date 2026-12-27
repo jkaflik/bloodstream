@@ -1,0 +1,11 @@
+/// `bs_prw`: Prometheus Remote Write 2.0 (Snappy + Protobuf) decoder into `bs_core.SampleBatch`.
+Package {
+    name: "bs_prw"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "proto", source: .Blood }
+        Dep { name: "snappy", source: .Blood }
+    ]
+}

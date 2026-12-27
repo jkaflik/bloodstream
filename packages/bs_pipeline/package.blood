@@ -1,0 +1,11 @@
+/// `bs_pipeline`: Batching, bounded MPMC queue, worker pool, retries, and Prometheus metrics.
+Package {
+    name: "bs_pipeline"
+    src: "."
+    caps: [.Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+}

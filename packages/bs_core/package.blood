@@ -1,0 +1,6 @@
+/// `bs_core`: Shared columnar sample batch, sink errors, and destination contract.
+Package {
+    name: "bs_core"
+    src: "."
+    caps: []
+}

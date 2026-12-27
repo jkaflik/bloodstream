@@ -1,0 +1,500 @@
+/// Bloodstream HTTP server, worker pool, and graceful shutdown entrypoint.
+namespace bloodstream
+
+/// Converts `AppConfig` into the `bs_pipeline.PipelineConfig` used by the batcher.
+pub fn to_pipeline_config(cfg: AppConfig) -> bs_pipeline.PipelineConfig {
+    let sink_name: str = match cfg.sink {
+        SinkKind.ClickHouse => "clickhouse",
+        SinkKind.Noop => "noop",
+    }
+    bs_pipeline.PipelineConfig {
+        sink_name: sink_name,
+        workers: cfg.workers,
+        queue_size: cfg.queue_size,
+        batch_max_rows: cfg.batch_max_rows,
+        batch_max_bytes: cfg.batch_max_bytes,
+        batch_flush_ms: cfg.batch_flush_ms,
+    }
+}
+
+/// Converts `AppConfig` into `bs_clickhouse.ClickHouseConfig`.
+pub fn to_clickhouse_config(cfg: AppConfig) -> bs_clickhouse.ClickHouseConfig {
+    let format: bs_clickhouse.WireFormat = match cfg.ch_format {
+        ChFormatKind.Native => bs_clickhouse.WireFormat.Native,
+        ChFormatKind.RowBinary => bs_clickhouse.WireFormat.RowBinary,
+    }
+    let compression: bs_clickhouse.Compression = match cfg.ch_compression {
+        ChCompressionKind.Zstd => bs_clickhouse.Compression.Zstd,
+        ChCompressionKind.Lz4 => bs_clickhouse.Compression.Lz4,
+        ChCompressionKind.None => bs_clickhouse.Compression.None,
+    }
+    bs_clickhouse.ClickHouseConfig {
+        url: cfg.ch_url.clone(),
+        database: cfg.ch_database.clone(),
+        table: cfg.ch_table.clone(),
+        username: cfg.ch_username.clone(),
+        password: cfg.ch_password.clone(),
+        scope_name: cfg.scope_name.clone(),
+        scope_version: cfg.scope_version.clone(),
+        format: format,
+        compression: compression,
+        async_insert: cfg.ch_async_insert,
+        wait_for_async_insert: cfg.ch_wait_for_async_insert,
+        timeout_ms: cfg.ch_timeout_ms,
+        allow_private_ips: cfg.ch_allow_private_ips,
+        retry_max_attempts: cfg.retry_max_attempts,
+        retry_initial_ms: cfg.retry_initial_ms,
+        retry_max_ms: cfg.retry_max_ms,
+    }
+}
+
+/// Linear HTTP/1.1 handler serving `/api/v1/write`, `/metrics`, `/healthz`, and `/readyz`.
+pub struct BloodstreamHandler {
+    priv ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    priv pm: bs_pipeline.PipelineMetrics,
+    priv decode_opts: bs_prw.DecodeOptions,
+    priv max_body_bytes: u64,
+    priv ready: bool,
+}
+
+pub fn BloodstreamHandler.new(
+    move ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    move pm: bs_pipeline.PipelineMetrics,
+    max_body_bytes: u64,
+) -> BloodstreamHandler {
+    let max_uncompressed: u64 = std.num.max<u64>(
+        std.u64.saturating_mul(max_body_bytes, 4u64),
+        67_108_864u64,
+    )
+    BloodstreamHandler {
+        ingest_sink: move ingest_sink,
+        pm: move pm,
+        decode_opts: bs_prw.DecodeOptions {
+            max_uncompressed_bytes: max_uncompressed,
+            ..bs_prw.DecodeOptions.default()
+        },
+        max_body_bytes: max_body_bytes,
+        ready: true,
+    }
+}
+
+pub fn BloodstreamHandler.close(move h: BloodstreamHandler) {
+    let BloodstreamHandler { ingest_sink, pm, .. } = move h
+    ingest_sink.release()
+    pm.close()
+}
+
+priv fn add_prw_headers(
+    move resp: http.Response,
+    samples: u64,
+    histograms: u64,
+    exemplars: u64,
+) -> http.Response {
+    resp
+        .with_header("X-Prometheus-Remote-Write-Samples-Written", "$samples")
+        .with_header("X-Prometheus-Remote-Write-Histograms-Written", "$histograms")
+        .with_header("X-Prometheus-Remote-Write-Exemplars-Written", "$exemplars")
+}
+
+priv fn check_content_encoding_snappy(encoding: Option<str>) -> bool {
+    match encoding {
+        .None => true,
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "snappy")
+        },
+    }
+}
+
+/// Pure route dispatch helper for `BloodstreamHandler` (also directly callable from tests).
+pub fn BloodstreamHandler.dispatch(
+    h: BloodstreamHandler,
+    method: http.Method,
+    path: [u8],
+    content_type: Option<str>,
+    content_encoding: Option<str>,
+    body: [u8],
+) -> http.Response {
+    if std.bytes.eq(path, "/healthz") {
+        if method == http.Method.Get || method == http.Method.Head {
+            return http.Response.text(200u16, "ok\n")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/readyz") {
+        if method == http.Method.Get || method == http.Method.Head {
+            if h.ready {
+                return http.Response.text(200u16, "ready\n")
+            }
+            return http.Response.text(503u16, "not ready\n")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/metrics") {
+        if method == http.Method.Get || method == http.Method.Head {
+            let text: str = h.pm.export_prometheus()
+            return http.Response.text(200u16, move text)
+                .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/api/v1/write") {
+        if method != http.Method.Post {
+            return http.Response.wrong_method("POST")
+        }
+
+        let ct_ok: bool = match content_type {
+            .Some(ct) => bs_prw.validate_content_type(ct),
+            .None => false,
+        }
+        if !ct_ok {
+            h.pm.record_request(415u16, 0u64)
+            return add_prw_headers(
+                http.Response.text(
+                    415u16,
+                    "unsupported content-type; expected application/x-protobuf;proto=io.prometheus.write.v2.Request\n",
+                ),
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+
+        if !check_content_encoding_snappy(content_encoding) {
+            h.pm.record_request(415u16, 0u64)
+            return add_prw_headers(
+                http.Response.text(415u16, "unsupported content-encoding; expected snappy\n"),
+                0u64,
+                0u64,
+                0u64,
+            )
+        }
+
+        let decoded: Result<bs_prw.DecodeResult, bs_prw.DecodeError> = try {
+            bs_prw.decode_snappy_v2(body, h.decode_opts)?
+        }
+        match move decoded {
+            .Err(bs_prw.DecodeError { status_code, msg }) => {
+                h.pm.record_request(status_code, 0u64)
+                return add_prw_headers(
+                    http.Response.text(status_code, "$msg\n"),
+                    0u64,
+                    0u64,
+                    0u64,
+                )
+            },
+            .Ok(bs_prw.DecodeResult { batch, stats }) => {
+                if batch.is_empty() {
+                    h.pm.record_request(204u16, 0u64)
+                    return add_prw_headers(
+                        http.Response.no_content(),
+                        0u64,
+                        0u64,
+                        0u64,
+                    )
+                }
+
+                let submitted: Result<(), bs_core.SinkError> = try {
+                    bs_pipeline.submit_nonblocking(h.ingest_sink, move batch, h.pm)?
+                }
+                match move submitted {
+                    .Ok(()) => {
+                        h.pm.record_request(204u16, stats.samples)
+                        return add_prw_headers(
+                            http.Response.no_content(),
+                            stats.samples,
+                            0u64,
+                            0u64,
+                        )
+                    },
+                    .Err(bs_core.SinkError { status_code, msg, .. }) => {
+                        h.pm.record_request(status_code, 0u64)
+                        return add_prw_headers(
+                            http.Response.text(status_code, "$msg\n")
+                                .with_header("Retry-After", "1"),
+                            0u64,
+                            0u64,
+                            0u64,
+                        )
+                    },
+                }
+            },
+        }
+    }
+
+    http.Response.text(404u16, "not found\n")
+}
+
+impl http.Handler for BloodstreamHandler {
+    fn check_head(
+        mut h: BloodstreamHandler,
+        head: http.RequestHead,
+        _rx: [u8],
+        date: [u8],
+        mut tx: std.bytes.Bytes,
+    ) -> bool {
+        if head.content_length > h.max_body_bytes {
+            h.pm.record_request(413u16, 0u64)
+            let resp: http.Response = add_prw_headers(
+                http.Response.text(413u16, "request body exceeds max_body_bytes\n"),
+                0u64,
+                0u64,
+                0u64,
+            )
+            http.write_response(mut tx, move resp, date, true, http.BodyMode.Full)
+            return false
+        }
+        true
+    }
+
+    fn handle(
+        mut h: BloodstreamHandler,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        let path_start: u64 = req.head.target.off.to_u64()
+        let path_end: u64 = path_start + req.head.path_len.to_u64()
+        let path: [u8] = if path_end <= rx.len() { rx[path_start..path_end] } else { [] }
+
+        let body_start: u64 = req.body.off.to_u64()
+        let body_end: u64 = body_start + req.body.len.to_u64()
+        let body: [u8] = if body_end <= rx.len() { rx[body_start..body_end] } else { [] }
+
+        let ct: Option<str> = http.request_header(req, rx, "content-type")
+        let ce: Option<str> = http.request_header(req, rx, "content-encoding")
+
+        let resp: http.Response = h.dispatch(req.head.method, path, ct, ce, body)
+        let mode: http.BodyMode = if req.head.method == http.Method.Head {
+            http.BodyMode.HeadOnly
+        } else {
+            http.BodyMode.Full
+        }
+        http.write_response(mut tx, move resp, date, close, mode)
+    }
+}
+
+/// Worker loop draining batched `SampleBatch` values from `flush_ch` to the active sink.
+pub fn run_flush_worker(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    flush_ch: std.sync.Channel<bs_core.SampleBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    while true {
+        let next_batch: Result<bs_core.SampleBatch, std.sync.ChannelClosed> = try {
+            flush_ch.recv()?
+        }
+        match move next_batch {
+            .Err(_) => return,
+            .Ok(batch) => {
+                let sample_count: u64 = batch.len()
+                if sample_count == 0u64 {
+                    continue
+                }
+                pm.inc_in_flight()
+                let t0: u64 = std.sys.Clock.now()
+                let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
+                    SinkKind.Noop => Result.Ok { value: bs_pipeline.noop_flush(batch) },
+                    SinkKind.ClickHouse => try {
+                        bs_clickhouse.send_batch(ch_cfg, batch)?
+                    },
+                }
+                let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)
+                let elapsed_sec: f64 = elapsed_ns.to_f64() / 1_000_000_000.0
+                pm.dec_in_flight()
+
+                match move outcome {
+                    .Ok(stats) => {
+                        pm.record_flush_ok(sink_name, stats.samples, stats.bytes_sent, elapsed_sec)
+                    },
+                    .Err(bs_core.SinkError { kind, status_code, msg }) => {
+                        pm.record_flush_err(sink_name, sample_count, elapsed_sec)
+                        let kind_str: str = match kind {
+                            .Retryable => "retryable",
+                            .Permanent => "permanent",
+                            .QueueFull => "queue_full",
+                            .Closed => "closed",
+                        }
+                        std.sys.Stdio.eprintln(
+                            "bloodstream: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$sample_count): $msg",
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn build_reactor_config(cfg: AppConfig) -> http.ClientReactorConfig {
+    let allow_http: bool = cfg.ch_url.starts_with("http://")
+    let pool_cap: u64 = std.num.max<u64>(std.u64.saturating_mul(cfg.workers, 2u64), 16u64)
+    http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(cfg.ch_allow_private_ips)
+        .with_max_idle_per_host(pool_cap)
+        .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
+        .with_max_conns_per_host(pool_cap)
+}
+
+priv fn run_server(cfg: AppConfig) -> u8 needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let listen_ip: u32 = try {
+        parse_ipv4_addr(cfg.listen_addr)?
+    } catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream: config error: $msg")
+            return 2u8
+        },
+    }
+
+    let listener: std.os.Fd = try {
+        http.listen_on(listen_ip, cfg.listen_port)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodstream: failed to listen on ${cfg.listen_addr}:${cfg.listen_port}: ${err.kind}")
+            return 1u8
+        },
+    }
+
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("bloodstream: failed to install signal handlers: ${err.kind}")
+            return 1u8
+        },
+    }
+
+    let pipe_cfg: bs_pipeline.PipelineConfig = to_pipeline_config(cfg)
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(cfg)
+    let reactor_cfg: http.ClientReactorConfig = build_reactor_config(cfg)
+
+    std.sys.Stdio.eprintln(
+        "bloodstream: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size} batch_rows=${pipe_cfg.batch_max_rows}",
+    )
+
+    let exit_code: u8 = 0u8
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(reactor_cfg),
+    } {
+        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
+        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+
+        let flush_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
+        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(pipe_cfg.queue_size)
+        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+        let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
+
+        let sink_kind: SinkKind = cfg.sink
+        let sink_name: str = pipe_cfg.sink_name.clone()
+        let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+            sink_name: pipe_cfg.sink_name.clone(),
+            ..pipe_cfg
+        }
+
+        scope {
+            let batcher_task = fork {
+                bs_pipeline.run_batcher(batcher_cfg, ingest_ch, flush_sink, batcher_pm)
+            }
+
+            let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(pipe_cfg.workers)
+            let w: u64 = 0u64
+            while w < pipe_cfg.workers {
+                let t = fork {
+                    let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    run_flush_worker(sink_kind, sink_name, ch_cfg, flush_ch, w_pm)
+                    w_pm.close()
+                }
+                worker_tasks.push(move t)
+                w += 1u64
+            }
+
+            let handler: BloodstreamHandler = BloodstreamHandler.new(
+                move handler_sink,
+                move handler_pm,
+                cfg.max_body_bytes,
+            )
+
+            let serve_opts: http.ServeOptions = http.ServeOptions {
+                addr: listen_ip,
+                config: http.Config {
+                    max_body: cfg.max_body_bytes,
+                    ..http.Config {}
+                },
+                drain_ms: cfg.drain_ms,
+                ..http.ServeOptions {}
+            }
+
+            let served: Result<(), std.sys.IoError> = try {
+                http.serve_on_signals_handler_plain(listener, mut handler, signals, serve_opts)?
+            }
+            if served is .Err(err) {
+                std.sys.Stdio.eprintln("bloodstream: http server stopped with error: ${err.kind}")
+                exit_code = 1u8
+            }
+
+            std.sys.Stdio.eprintln("bloodstream: shutting down, draining pipeline...")
+            handler.close()
+            ingest_sink.close()
+
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+
+            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move worker_tasks,
+                |move wt| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+                },
+            )
+        }
+
+        batcher_pm.close()
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.SampleBatch>(move flush_ch)
+        pm.close()
+    }
+
+    if (try std.sys.Signals.close(move signals)) is .Err(err) {
+        std.sys.Stdio.eprintln("bloodstream: signal watcher close warning: ${err.kind}")
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("bloodstream: shutdown complete")
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let cfg: AppConfig = try {
+            load_config(args)?
+        } catch {
+            ConfigError { msg } => {
+                std.sys.Stdio.eprintln("bloodstream: configuration error: $msg")
+                return 2u8
+            },
+        }
+        run_server(cfg)
+    }
+}

@@ -1,0 +1,479 @@
+/// Batching, bounded busy-free ingest, and Prometheus metrics for Bloodstream.
+namespace bs_pipeline
+
+/// Runtime configuration for one batching destination pipeline.
+@derive(Eq, Show)
+pub struct PipelineConfig {
+    pub sink_name: str
+    pub workers: u64
+    pub queue_size: u64
+    pub batch_max_rows: u64
+    pub batch_max_bytes: u64
+    pub batch_flush_ms: u64
+}
+
+/// Returns the default pipeline configuration for `sink_name`.
+pub fn PipelineConfig.default(sink_name: str) -> PipelineConfig {
+    PipelineConfig {
+        sink_name: sink_name.clone(),
+        workers: 8u64,
+        queue_size: 64u64,
+        batch_max_rows: 10_000u64,
+        batch_max_bytes: 4_194_304u64,
+        batch_flush_ms: 2_000u64,
+    }
+}
+
+/// Linearly managed handle to the `bloodstream_*` Prometheus metric registry.
+pub struct PipelineMetrics {
+    priv registry: metrics.Registry,
+    priv received_requests_total: metrics.CounterVec,
+    priv received_samples_total: metrics.Counter,
+    priv written_samples_total: metrics.CounterVec,
+    priv failed_samples_total: metrics.CounterVec,
+    priv dropped_samples_total: metrics.Counter,
+    priv bytes_sent_total: metrics.CounterVec,
+    priv queue_size: metrics.Gauge,
+    priv queue_capacity: metrics.Gauge,
+    priv in_flight_flushes: metrics.Gauge,
+    priv flush_duration_seconds: metrics.HistogramVec,
+    priv batch_samples: metrics.Histogram,
+}
+
+priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { metrics.Error } {
+    let registry: metrics.Registry = metrics.Registry.with_prefix("bloodstream")?
+    errdefer registry.close()
+
+    let received_requests_total: metrics.CounterVec = registry.counter_vec(
+        "received_requests_total",
+        "Total HTTP requests received, by status code",
+        ["status"],
+    )?
+    errdefer received_requests_total.close()
+
+    let received_samples_total: metrics.Counter = registry.counter(
+        "received_samples_total",
+        "Total samples received from remote write requests",
+    )?
+    errdefer received_samples_total.close()
+
+    let written_samples_total: metrics.CounterVec = registry.counter_vec(
+        "written_samples_total",
+        "Total samples successfully written, by sink",
+        ["sink"],
+    )?
+    errdefer written_samples_total.close()
+
+    let failed_samples_total: metrics.CounterVec = registry.counter_vec(
+        "failed_samples_total",
+        "Total samples that failed to write, by sink",
+        ["sink"],
+    )?
+    errdefer failed_samples_total.close()
+
+    let dropped_samples_total: metrics.Counter = registry.counter(
+        "dropped_samples_total",
+        "Total samples dropped due to backpressure or shutdown",
+    )?
+    errdefer dropped_samples_total.close()
+
+    let bytes_sent_total: metrics.CounterVec = registry.counter_vec(
+        "bytes_sent_total",
+        "Total bytes sent to destinations, by sink",
+        ["sink"],
+    )?
+    errdefer bytes_sent_total.close()
+
+    let queue_size_gauge: metrics.Gauge = registry.gauge(
+        "queue_size",
+        "Current number of batches queued for ingest",
+    )?
+    errdefer queue_size_gauge.close()
+
+    let queue_capacity_gauge: metrics.Gauge = registry.gauge(
+        "queue_capacity",
+        "Maximum number of batches the ingest queue can hold",
+    )?
+    errdefer queue_capacity_gauge.close()
+    queue_capacity_gauge.set(queue_capacity.to_i64())
+
+    let in_flight_flushes_gauge: metrics.Gauge = registry.gauge(
+        "in_flight_flushes",
+        "Number of flush operations currently in flight",
+    )?
+    errdefer in_flight_flushes_gauge.close()
+
+    let flush_duration_seconds: metrics.HistogramVec = registry.histogram_vec(
+        "flush_duration_seconds",
+        "Flush duration in seconds, by sink",
+        ["sink"],
+        [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0],
+    )?
+    errdefer flush_duration_seconds.close()
+
+    let batch_samples_hist: metrics.Histogram = registry.histogram(
+        "batch_samples",
+        "Number of samples per flushed batch",
+        [100.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 25000.0, 50000.0],
+    )?
+    errdefer batch_samples_hist.close()
+
+    PipelineMetrics {
+        registry,
+        received_requests_total,
+        received_samples_total,
+        written_samples_total,
+        failed_samples_total,
+        dropped_samples_total,
+        bytes_sent_total,
+        queue_size: queue_size_gauge,
+        queue_capacity: queue_capacity_gauge,
+        in_flight_flushes: in_flight_flushes_gauge,
+        flush_duration_seconds,
+        batch_samples: batch_samples_hist,
+    }
+}
+
+/// Creates a new metrics handle with all `bloodstream_*` families registered.
+pub fn PipelineMetrics.new(queue_capacity: u64) -> PipelineMetrics {
+    let built: Result<PipelineMetrics, metrics.Error> = try build_pipeline_metrics(queue_capacity)
+    match move built {
+        .Ok(m) => move m,
+        .Err(_) => {
+            assert false
+            PipelineMetrics.new(queue_capacity)
+        },
+    }
+}
+
+/// Returns another handle sharing the same underlying registry and metrics.
+pub fn PipelineMetrics.share(m: PipelineMetrics) -> PipelineMetrics {
+    PipelineMetrics {
+        registry: m.registry.share(),
+        received_requests_total: m.received_requests_total.share(),
+        received_samples_total: m.received_samples_total.share(),
+        written_samples_total: m.written_samples_total.share(),
+        failed_samples_total: m.failed_samples_total.share(),
+        dropped_samples_total: m.dropped_samples_total.share(),
+        bytes_sent_total: m.bytes_sent_total.share(),
+        queue_size: m.queue_size.share(),
+        queue_capacity: m.queue_capacity.share(),
+        in_flight_flushes: m.in_flight_flushes.share(),
+        flush_duration_seconds: m.flush_duration_seconds.share(),
+        batch_samples: m.batch_samples.share(),
+    }
+}
+
+/// Releases this handle to the registry and every metric family.
+pub fn PipelineMetrics.close(move m: PipelineMetrics) {
+    let PipelineMetrics {
+        registry,
+        received_requests_total,
+        received_samples_total,
+        written_samples_total,
+        failed_samples_total,
+        dropped_samples_total,
+        bytes_sent_total,
+        queue_size,
+        queue_capacity,
+        in_flight_flushes,
+        flush_duration_seconds,
+        batch_samples,
+    } = move m
+    received_requests_total.close()
+    received_samples_total.close()
+    written_samples_total.close()
+    failed_samples_total.close()
+    dropped_samples_total.close()
+    bytes_sent_total.close()
+    queue_size.close()
+    queue_capacity.close()
+    in_flight_flushes.close()
+    flush_duration_seconds.close()
+    batch_samples.close()
+    registry.close()
+}
+
+/// Records one accepted or rejected HTTP request and its sample count.
+pub fn PipelineMetrics.record_request(m: PipelineMetrics, status: u16, samples: u64) {
+    let status_label: str = "$status"
+    let _ = m.received_requests_total.add([status_label], 1u64) ?? ()
+    m.received_samples_total.add(samples)
+}
+
+/// Records samples rejected by ingest backpressure or shutdown.
+pub fn PipelineMetrics.record_dropped(m: PipelineMetrics, samples: u64) {
+    m.dropped_samples_total.add(samples)
+}
+
+/// Increments the ingest queue depth gauge on enqueue.
+pub fn PipelineMetrics.inc_queue_size(m: PipelineMetrics) {
+    m.queue_size.inc()
+}
+
+/// Sets the current ingest queue depth gauge.
+pub fn PipelineMetrics.set_queue_size(m: PipelineMetrics, n: i64) {
+    m.queue_size.set(n)
+}
+
+/// Increments the in-flight flush gauge.
+pub fn PipelineMetrics.inc_in_flight(m: PipelineMetrics) {
+    m.in_flight_flushes.inc()
+}
+
+/// Decrements the in-flight flush gauge.
+pub fn PipelineMetrics.dec_in_flight(m: PipelineMetrics) {
+    m.in_flight_flushes.dec()
+}
+
+/// Records a successful destination flush.
+pub fn PipelineMetrics.record_flush_ok(
+    m: PipelineMetrics,
+    sink: str,
+    samples: u64,
+    bytes_sent: u64,
+    duration_sec: f64,
+) {
+    let labels: [str] = [sink.clone()]
+    let _ = m.written_samples_total.add(labels, samples) ?? ()
+    let _ = m.bytes_sent_total.add(labels, bytes_sent) ?? ()
+    let _ = m.flush_duration_seconds.observe(labels, duration_sec) ?? ()
+    m.batch_samples.observe(samples.to_f64())
+}
+
+/// Records a failed destination flush.
+pub fn PipelineMetrics.record_flush_err(
+    m: PipelineMetrics,
+    sink: str,
+    samples: u64,
+    duration_sec: f64,
+) {
+    let labels: [str] = [sink.clone()]
+    let _ = m.failed_samples_total.add(labels, samples) ?? ()
+    let _ = m.flush_duration_seconds.observe(labels, duration_sec) ?? ()
+    m.batch_samples.observe(samples.to_f64())
+}
+
+/// Exports all registered metrics in Prometheus text exposition format.
+pub fn PipelineMetrics.export_prometheus(m: PipelineMetrics) -> str {
+    m.registry.export_prometheus()
+}
+
+/// Pure, deterministic row/byte/time accumulator for sample batches.
+pub struct BatchAccumulator {
+    priv pending: bs_core.SampleBatch,
+    priv max_rows: u64,
+    priv max_bytes: u64,
+    priv flush_ns: u64,
+    priv first_sample_ns: Option<u64>,
+}
+
+/// Creates an empty accumulator.
+pub fn BatchAccumulator.new(max_rows: u64, max_bytes: u64, flush_ms: u64) -> BatchAccumulator {
+    BatchAccumulator {
+        pending: bs_core.SampleBatch.new(),
+        max_rows,
+        max_bytes,
+        flush_ns: std.u64.saturating_mul(flush_ms, 1_000_000u64),
+        first_sample_ns: Option<u64>.None,
+    }
+}
+
+/// Appends `batch` to the pending accumulator and returns a ready batch once a
+/// row or byte threshold is reached.
+pub fn BatchAccumulator.push(
+    mut acc: BatchAccumulator,
+    batch: bs_core.SampleBatch,
+    now_ns: u64,
+) -> Option<bs_core.SampleBatch> {
+    let was_empty: bool = acc.pending.is_empty()
+    acc.pending.append_from(batch)
+    if was_empty && !acc.pending.is_empty() {
+        acc.first_sample_ns = Option<u64>.Some(now_ns)
+    }
+    if acc.pending.len() >= acc.max_rows || acc.pending.approx_bytes() >= acc.max_bytes {
+        acc.first_sample_ns = Option<u64>.None
+        let ready: bs_core.SampleBatch = std.mem.replace(
+            mut acc.pending,
+            bs_core.SampleBatch.new(),
+        )
+        return Option<bs_core.SampleBatch>.Some(move ready)
+    }
+    Option<bs_core.SampleBatch>.None
+}
+
+/// Returns the pending batch once the maximum flush delay has elapsed since its
+/// first sample.
+pub fn BatchAccumulator.flush_if_due(
+    mut acc: BatchAccumulator,
+    now_ns: u64,
+) -> Option<bs_core.SampleBatch> {
+    if acc.pending.is_empty() {
+        return Option<bs_core.SampleBatch>.None
+    }
+    match acc.first_sample_ns {
+        .Some(t0) => {
+            let due: u64 = std.u64.saturating_add(t0, acc.flush_ns)
+            if now_ns >= due {
+                acc.first_sample_ns = Option<u64>.None
+                let ready: bs_core.SampleBatch = std.mem.replace(
+                    mut acc.pending,
+                    bs_core.SampleBatch.new(),
+                )
+                return Option<bs_core.SampleBatch>.Some(move ready)
+            }
+            Option<bs_core.SampleBatch>.None
+        },
+        .None => Option<bs_core.SampleBatch>.None,
+    }
+}
+
+/// Unconditionally drains the pending batch (used during shutdown).
+pub fn BatchAccumulator.drain(mut acc: BatchAccumulator) -> Option<bs_core.SampleBatch> {
+    if acc.pending.is_empty() {
+        return Option<bs_core.SampleBatch>.None
+    }
+    acc.first_sample_ns = Option<u64>.None
+    let ready: bs_core.SampleBatch = std.mem.replace(mut acc.pending, bs_core.SampleBatch.new())
+    Option<bs_core.SampleBatch>.Some(move ready)
+}
+
+/// Returns whole milliseconds until the pending batch is due for a time flush,
+/// or `.None` when nothing is pending.
+pub fn BatchAccumulator.remaining_wait_ms(
+    acc: BatchAccumulator,
+    now_ns: u64,
+) -> Option<u64> {
+    if acc.pending.is_empty() {
+        return Option<u64>.None
+    }
+    match acc.first_sample_ns {
+        .Some(t0) => {
+            let due: u64 = std.u64.saturating_add(t0, acc.flush_ns)
+            if now_ns >= due {
+                Option<u64>.Some(0u64)
+            } else {
+                let remaining_ns: u64 = due - now_ns
+                Option<u64>.Some(
+                    std.u64.saturating_add(remaining_ns, 999_999u64) / 1_000_000u64,
+                )
+            }
+        },
+        .None => Option<u64>.Some(0u64),
+    }
+}
+
+/// Sends a ready batch to the downstream flush queue, accounting for any items
+/// rejected by a closed sink.
+priv fn deliver_batch(
+    flush_sink: std.sync.Sink<bs_core.SampleBatch>,
+    move ready: bs_core.SampleBatch,
+    pm: PipelineMetrics,
+) {
+    match flush_sink.send(move ready) {
+        .Ok(_) => (),
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => pm.record_dropped(item.len()),
+        },
+    }
+}
+
+/// Drains `ingest_ch` into `flush_sink` using row, byte, and time batching.
+///
+/// Stays blocked on `recv` while idle so it consumes no CPU, waits at most until
+/// the next flush deadline while samples are pending, and flushes any remaining
+/// partial batch when the ingest channel closes.
+pub fn run_batcher(
+    cfg: PipelineConfig,
+    ingest_ch: std.sync.Channel<bs_core.SampleBatch>,
+    flush_sink: std.sync.Sink<bs_core.SampleBatch>,
+    pm: PipelineMetrics,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = std.tasks.Tasks.width()
+    let acc: BatchAccumulator = BatchAccumulator.new(
+        cfg.batch_max_rows,
+        cfg.batch_max_bytes,
+        cfg.batch_flush_ms,
+    )
+    let running: bool = true
+    pm.set_queue_size(ingest_ch.len().to_i64())
+    while running {
+        let now: u64 = std.sys.Clock.now()
+        if acc.flush_if_due(now) is .Some(ready) {
+            deliver_batch(flush_sink, move ready, pm)
+        }
+        if acc.pending.is_empty() {
+            match (try ingest_ch.recv()) {
+                .Ok(batch) => {
+                    let received_at: u64 = std.sys.Clock.now()
+                    if acc.push(batch, received_at) is .Some(ready) {
+                        deliver_batch(flush_sink, move ready, pm)
+                    }
+                    pm.set_queue_size(ingest_ch.len().to_i64())
+                },
+                .Err(_) => {
+                    running = false
+                },
+            }
+        } else {
+            let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
+            if wait_ms == 0u64 {
+                if acc.drain() is .Some(ready) {
+                    deliver_batch(flush_sink, move ready, pm)
+                }
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            } else {
+                let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+                match ingest_ch.recv_timeout(wait_ns) {
+                    .Ok(batch) => {
+                        let received_at: u64 = std.sys.Clock.now()
+                        if acc.push(batch, received_at) is .Some(ready) {
+                            deliver_batch(flush_sink, move ready, pm)
+                        }
+                    },
+                    .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                    .Err(std.sync.RecvTimeoutError.Closed) => {
+                        running = false
+                    },
+                }
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            }
+        }
+    }
+    if acc.drain() is .Some(remainder) {
+        deliver_batch(flush_sink, move remainder, pm)
+    }
+    pm.set_queue_size(0i64)
+    flush_sink.close()
+}
+
+/// Non-blocking ingest submission with explicit queue-full and shutdown errors.
+pub fn submit_nonblocking(
+    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    move batch: bs_core.SampleBatch,
+    pm: PipelineMetrics,
+) -> () fails { bs_core.SinkError } {
+    match ingest_sink.try_send(move batch) {
+        .Ok(()) => {
+            pm.inc_queue_size()
+        },
+        .Err(err) => match move err {
+            .Full { item } => {
+                pm.record_dropped(item.len())
+                fail bs_core.SinkError.queue_full("ingest queue full")
+            },
+            .Closed { item } => {
+                pm.record_dropped(item.len())
+                fail bs_core.SinkError.closed("pipeline shutting down")
+            },
+        },
+    }
+}
+
+/// Dry-run destination flush returning batch size and approximate bytes.
+pub fn noop_flush(batch: bs_core.SampleBatch) -> bs_core.WriteStats {
+    bs_core.WriteStats {
+        samples: batch.len(),
+        bytes_sent: batch.approx_bytes(),
+    }
+}

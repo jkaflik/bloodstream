@@ -1,0 +1,479 @@
+/// Configuration types and loading for Bloodstream.
+namespace bloodstream
+
+/// Active destination for decoded metric batches.
+@derive(Copy, Eq, Show)
+pub enum SinkKind {
+    ClickHouse
+    Noop
+}
+
+/// ClickHouse wire format for encoded blocks.
+@derive(Copy, Eq, Show)
+pub enum ChFormatKind {
+    Native
+    RowBinary
+}
+
+/// Compression applied to ClickHouse request bodies.
+@derive(Copy, Eq, Show)
+pub enum ChCompressionKind {
+    Zstd
+    Lz4
+    None
+}
+
+/// A configuration loading or validation error.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// Effective Bloodstream runtime configuration.
+/// Intentionally omits `Show` so credentials cannot be formatted into logs.
+@derive(Eq)
+pub struct AppConfig {
+    pub listen_addr: str
+    pub listen_port: u16
+    pub max_body_bytes: u64
+    pub drain_ms: u64
+    pub workers: u64
+    pub queue_size: u64
+    pub batch_max_rows: u64
+    pub batch_max_bytes: u64
+    pub batch_flush_ms: u64
+    pub retry_max_attempts: u64
+    pub retry_initial_ms: u64
+    pub retry_max_ms: u64
+    pub sink: SinkKind
+    pub scope_name: str
+    pub scope_version: str
+    pub ch_url: str
+    pub ch_database: str
+    pub ch_table: str
+    pub ch_username: str
+    pub ch_password: str
+    pub ch_format: ChFormatKind
+    pub ch_compression: ChCompressionKind
+    pub ch_async_insert: bool
+    pub ch_wait_for_async_insert: bool
+    pub ch_timeout_ms: u64
+    pub ch_allow_private_ips: bool
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        listen_addr: "0.0.0.0"
+        listen_port: 9090u16
+        max_body_bytes: 33_554_432u64
+        drain_ms: 5_000u64
+        workers: 8u64
+        queue_size: 64u64
+        batch_max_rows: 10_000u64
+        batch_max_bytes: 4_194_304u64
+        batch_flush_ms: 2_000u64
+        retry_max_attempts: 5u64
+        retry_initial_ms: 1_000u64
+        retry_max_ms: 15_000u64
+        sink: SinkKind.ClickHouse
+        scope_name: "bloodstream"
+        scope_version: "0.1.0"
+        ch_url: "http://localhost:8123"
+        ch_database: "default"
+        ch_table: "otel_metrics_gauge"
+        ch_username: "default"
+        ch_password: ""
+        ch_format: ChFormatKind.Native
+        ch_compression: ChCompressionKind.Zstd
+        ch_async_insert: true
+        ch_wait_for_async_insert: true
+        ch_timeout_ms: 15_000u64
+        ch_allow_private_ips: false
+    }
+}
+
+priv fn cfg_toml_str(t: toml.Value, key: str) -> Option<str> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_str(key) {
+        .Some(v) => .Some(v),
+        .None => fail ConfigError { msg: "TOML option `$key` must be a string" },
+    }
+}
+
+priv fn cfg_toml_u64(t: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_int(key) {
+        .Some(v) => {
+            if v < 0 { fail ConfigError { msg: "TOML option `$key` must be a non-negative integer" } }
+            .Some(v.to_u64())
+        }
+        .None => fail ConfigError { msg: "TOML option `$key` must be an integer" },
+    }
+}
+
+priv fn cfg_toml_u16(t: toml.Value, key: str) -> Option<u16> fails { ConfigError } {
+    if cfg_toml_u64(t, key)? is .Some(v) {
+        if v > 65535 { fail ConfigError { msg: "TOML option `$key` must be at most 65535" } }
+        return .Some(v.to_u16())
+    }
+    .None
+}
+
+priv fn cfg_toml_bool(t: toml.Value, key: str) -> Option<bool> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_bool(key) {
+        .Some(v) => .Some(v),
+        .None => fail ConfigError { msg: "TOML option `$key` must be a boolean" },
+    }
+}
+
+priv fn cfg_parse_sink(raw: str) -> SinkKind fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "clickhouse") {
+        SinkKind.ClickHouse
+    } else if std.text.eq_ignore_ascii_case(raw, "noop") {
+        SinkKind.Noop
+    } else {
+        fail ConfigError { msg: "invalid sink type `$raw` (expected clickhouse or noop)" }
+    }
+}
+
+priv fn cfg_parse_format(raw: str) -> ChFormatKind fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "native") {
+        ChFormatKind.Native
+    } else if std.text.eq_ignore_ascii_case(raw, "rowbinary") {
+        ChFormatKind.RowBinary
+    } else {
+        fail ConfigError { msg: "invalid clickhouse format `$raw` (expected Native or RowBinary)" }
+    }
+}
+
+priv fn cfg_parse_compression(raw: str) -> ChCompressionKind fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "zstd") {
+        ChCompressionKind.Zstd
+    } else if std.text.eq_ignore_ascii_case(raw, "lz4") {
+        ChCompressionKind.Lz4
+    } else if std.text.eq_ignore_ascii_case(raw, "none") {
+        ChCompressionKind.None
+    } else {
+        fail ConfigError { msg: "invalid clickhouse compression `$raw` (expected zstd, lz4, or none)" }
+    }
+}
+
+priv fn cfg_apply_server(mut cfg: AppConfig, root: toml.Value) fails { ConfigError } {
+    if root.get_table("server") is .Some(t) {
+        if cfg_toml_str(t, "addr")? is .Some(v) { cfg.listen_addr = v }
+        if cfg_toml_u16(t, "port")? is .Some(v) { cfg.listen_port = v }
+        if cfg_toml_u64(t, "max_body_bytes")? is .Some(v) { cfg.max_body_bytes = v }
+        if cfg_toml_u64(t, "drain_ms")? is .Some(v) { cfg.drain_ms = v }
+    } else if root.get("server") is .Some(_) {
+        fail ConfigError { msg: "TOML section `server` must be a table" }
+    }
+}
+
+priv fn cfg_apply_pipeline(mut cfg: AppConfig, root: toml.Value) fails { ConfigError } {
+    if root.get_table("pipeline") is .Some(t) {
+        if cfg_toml_u64(t, "workers")? is .Some(v) { cfg.workers = v }
+        if cfg_toml_u64(t, "queue_size")? is .Some(v) { cfg.queue_size = v }
+        if cfg_toml_u64(t, "batch_max_rows")? is .Some(v) { cfg.batch_max_rows = v }
+        if cfg_toml_u64(t, "batch_max_bytes")? is .Some(v) { cfg.batch_max_bytes = v }
+        if cfg_toml_u64(t, "batch_flush_ms")? is .Some(v) { cfg.batch_flush_ms = v }
+        if cfg_toml_u64(t, "retry_max_attempts")? is .Some(v) { cfg.retry_max_attempts = v }
+        if cfg_toml_u64(t, "retry_initial_ms")? is .Some(v) { cfg.retry_initial_ms = v }
+        if cfg_toml_u64(t, "retry_max_ms")? is .Some(v) { cfg.retry_max_ms = v }
+    } else if root.get("pipeline") is .Some(_) {
+        fail ConfigError { msg: "TOML section `pipeline` must be a table" }
+    }
+}
+
+priv fn cfg_apply_sink(mut cfg: AppConfig, root: toml.Value) fails { ConfigError } {
+    if root.get_table("sink") is .Some(t) {
+        if cfg_toml_str(t, "type")? is .Some(v) { cfg.sink = cfg_parse_sink(v)? }
+        if cfg_toml_str(t, "scope_name")? is .Some(v) { cfg.scope_name = v }
+        if cfg_toml_str(t, "scope_version")? is .Some(v) { cfg.scope_version = v }
+    } else if root.get("sink") is .Some(_) {
+        fail ConfigError { msg: "TOML section `sink` must be a table" }
+    }
+}
+
+priv fn cfg_apply_clickhouse(mut cfg: AppConfig, root: toml.Value) fails { ConfigError } {
+    if root.get_table("clickhouse") is .Some(t) {
+        if cfg_toml_str(t, "url")? is .Some(v) { cfg.ch_url = v }
+        if cfg_toml_str(t, "database")? is .Some(v) { cfg.ch_database = v }
+        if cfg_toml_str(t, "table")? is .Some(v) { cfg.ch_table = v }
+        if cfg_toml_str(t, "username")? is .Some(v) { cfg.ch_username = v }
+        if cfg_toml_str(t, "password")? is .Some(v) { cfg.ch_password = v }
+        if cfg_toml_str(t, "format")? is .Some(v) { cfg.ch_format = cfg_parse_format(v)? }
+        if cfg_toml_str(t, "compression")? is .Some(v) { cfg.ch_compression = cfg_parse_compression(v)? }
+        if cfg_toml_bool(t, "async_insert")? is .Some(v) { cfg.ch_async_insert = v }
+        if cfg_toml_bool(t, "wait_for_async_insert")? is .Some(v) { cfg.ch_wait_for_async_insert = v }
+        if cfg_toml_u64(t, "timeout_ms")? is .Some(v) { cfg.ch_timeout_ms = v }
+        if cfg_toml_bool(t, "allow_private_ips")? is .Some(v) { cfg.ch_allow_private_ips = v }
+    } else if root.get("clickhouse") is .Some(_) {
+        fail ConfigError { msg: "TOML section `clickhouse` must be a table" }
+    }
+}
+
+/// Parse TOML configuration, overlaying any present values onto `base`.
+pub fn parse_toml_config(src: str, base: AppConfig) -> AppConfig fails { ConfigError } {
+    let root = try { toml.parse(src)? } catch {
+        toml.Error { line, col, msg } => fail ConfigError { msg: "invalid TOML at line $line, column $col: $msg" },
+    }
+    let cfg = base.clone()
+    cfg_apply_server(mut cfg, root)?
+    cfg_apply_pipeline(mut cfg, root)?
+    cfg_apply_sink(mut cfg, root)?
+    cfg_apply_clickhouse(mut cfg, root)?
+    cfg
+}
+
+priv fn cfg_env_u64(name: str, raw: str) -> u64 fails { ConfigError } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { at: _ } => fail ConfigError { msg: "invalid integer for $name: `$raw`" },
+        std.Overflow {} => fail ConfigError { msg: "integer out of range for $name: `$raw`" },
+    }
+}
+
+priv fn cfg_env_u16(name: str, raw: str) -> u16 fails { ConfigError } {
+    let v = cfg_env_u64(name, raw)?
+    if v > 65535 { fail ConfigError { msg: "integer out of range for $name: `$raw`" } }
+    v.to_u16()
+}
+
+priv fn cfg_env_bool(name: str, raw: str) -> bool fails { ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "true") || std.text.eq_ignore_ascii_case(raw, "1") {
+        true
+    } else if std.text.eq_ignore_ascii_case(raw, "false") || std.text.eq_ignore_ascii_case(raw, "0") {
+        false
+    } else {
+        fail ConfigError { msg: "invalid boolean for $name: `$raw` (expected true or false)" }
+    }
+}
+
+/// Overlay `BLOODSTREAM_*` environment variables onto a configuration.
+pub fn apply_env_overrides(cfg: AppConfig) -> AppConfig needs { std.sys.Env } fails { ConfigError } {
+    let out = cfg.clone()
+    if std.sys.Env.var("BLOODSTREAM_LISTEN_ADDR") is .Some(v) { out.listen_addr = v }
+    if std.sys.Env.var("BLOODSTREAM_LISTEN_PORT") is .Some(v) {
+        out.listen_port = cfg_env_u16("BLOODSTREAM_LISTEN_PORT", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_MAX_BODY_BYTES") is .Some(v) {
+        out.max_body_bytes = cfg_env_u64("BLOODSTREAM_MAX_BODY_BYTES", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_DRAIN_MS") is .Some(v) {
+        out.drain_ms = cfg_env_u64("BLOODSTREAM_DRAIN_MS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_SINK") is .Some(v) { out.sink = cfg_parse_sink(v)? }
+    if std.sys.Env.var("BLOODSTREAM_SCOPE_NAME") is .Some(v) { out.scope_name = v }
+    if std.sys.Env.var("BLOODSTREAM_SCOPE_VERSION") is .Some(v) { out.scope_version = v }
+    if std.sys.Env.var("BLOODSTREAM_WORKERS") is .Some(v) {
+        out.workers = cfg_env_u64("BLOODSTREAM_WORKERS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_QUEUE_SIZE") is .Some(v) {
+        out.queue_size = cfg_env_u64("BLOODSTREAM_QUEUE_SIZE", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_BATCH_MAX_ROWS") is .Some(v) {
+        out.batch_max_rows = cfg_env_u64("BLOODSTREAM_BATCH_MAX_ROWS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_BATCH_MAX_BYTES") is .Some(v) {
+        out.batch_max_bytes = cfg_env_u64("BLOODSTREAM_BATCH_MAX_BYTES", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_BATCH_FLUSH_MS") is .Some(v) {
+        out.batch_flush_ms = cfg_env_u64("BLOODSTREAM_BATCH_FLUSH_MS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_RETRY_MAX_ATTEMPTS") is .Some(v) {
+        out.retry_max_attempts = cfg_env_u64("BLOODSTREAM_RETRY_MAX_ATTEMPTS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_RETRY_INITIAL_MS") is .Some(v) {
+        out.retry_initial_ms = cfg_env_u64("BLOODSTREAM_RETRY_INITIAL_MS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_RETRY_MAX_MS") is .Some(v) {
+        out.retry_max_ms = cfg_env_u64("BLOODSTREAM_RETRY_MAX_MS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_URL") is .Some(v) { out.ch_url = v }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_DATABASE") is .Some(v) { out.ch_database = v }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_TABLE") is .Some(v) { out.ch_table = v }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_USER") is .Some(v) { out.ch_username = v }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_PASSWORD") is .Some(v) { out.ch_password = v }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_FORMAT") is .Some(v) {
+        out.ch_format = cfg_parse_format(v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_COMPRESSION") is .Some(v) {
+        out.ch_compression = cfg_parse_compression(v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT") is .Some(v) {
+        out.ch_async_insert = cfg_env_bool("BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT") is .Some(v) {
+        out.ch_wait_for_async_insert = cfg_env_bool("BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_TIMEOUT_MS") is .Some(v) {
+        out.ch_timeout_ms = cfg_env_u64("BLOODSTREAM_TIMEOUT_MS", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_ALLOW_PRIVATE_IPS") is .Some(v) {
+        out.ch_allow_private_ips = cfg_env_bool("BLOODSTREAM_ALLOW_PRIVATE_IPS", v)?
+    }
+    out
+}
+
+/// Find the config file path in command-line arguments (`--config <path>` or `--config=<path>`).
+pub fn parse_config_path_arg(args: [str]) -> Option<str> fails { ConfigError } {
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--config" {
+            let j = i + 1
+            if j >= args.len() {
+                fail ConfigError { msg: "--config requires a path" }
+            }
+            let p: str = args[j].clone()
+            if p.is_empty() {
+                fail ConfigError { msg: "--config path must not be empty" }
+            }
+            found = .Some(p)
+            i = j + 1
+        } else if a.starts_with("--config=") {
+            let p: str = a["--config=".len()..].clone()
+            if p.is_empty() {
+                fail ConfigError { msg: "--config path must not be empty" }
+            }
+            found = .Some(p)
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+priv fn cfg_url_authority(url: str) -> str {
+    let rest: str = if url.starts_with("https://") {
+        url[8..url.len()].clone()
+    } else if url.starts_with("http://") {
+        url[7..url.len()].clone()
+    } else {
+        url.clone()
+    }
+    let bytes: [u8] = rest
+    let slash: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len(), '/')
+    let q: u64 = std.bytes.find_byte(bytes, 0u64, slash, '?')
+    rest[0..q].clone()
+}
+
+priv fn cfg_is_loopback_url(url: str) -> bool {
+    let auth: str = cfg_url_authority(url)
+    let host: str = if auth.starts_with("[") {
+        let b: [u8] = auth
+        let close: u64 = std.bytes.find_byte(b, 0u64, b.len(), ']')
+        if close < b.len() { auth[1..close].clone() } else { auth }
+    } else {
+        let b: [u8] = auth
+        let colon: u64 = std.bytes.find_byte(b, 0u64, b.len(), ':')
+        auth[0..colon].clone()
+    }
+    std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+}
+
+priv fn cfg_validate(cfg: AppConfig) fails { ConfigError } {
+    if cfg.workers < 1 {
+        fail ConfigError { msg: "pipeline.workers must be at least 1" }
+    }
+    if cfg.queue_size < 1 {
+        fail ConfigError { msg: "pipeline.queue_size must be at least 1" }
+    }
+    if cfg.batch_max_rows < 1 {
+        fail ConfigError { msg: "pipeline.batch_max_rows must be at least 1" }
+    }
+    if cfg.listen_port < 1 {
+        fail ConfigError { msg: "server.port must be at least 1" }
+    }
+    if cfg.sink == .ClickHouse {
+        let url_trimmed: str = cfg.ch_url.trim()
+        if url_trimmed.is_empty() {
+            fail ConfigError { msg: "clickhouse.url must not be empty when sink is clickhouse" }
+        }
+        if !url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://") {
+            fail ConfigError { msg: "clickhouse.url must start with https:// or http://" }
+        }
+        if cfg_url_authority(url_trimmed).contains("@") {
+            fail ConfigError { msg: "clickhouse.url must not embed credentials; use clickhouse.username and BLOODSTREAM_CLICKHOUSE_PASSWORD" }
+        }
+        if !bs_clickhouse.is_valid_sql_ident(cfg.ch_database) {
+            fail ConfigError { msg: "clickhouse.database must be a valid SQL identifier ([A-Za-z_][A-Za-z0-9_]*)" }
+        }
+        if !bs_clickhouse.is_valid_sql_ident(cfg.ch_table) {
+            fail ConfigError { msg: "clickhouse.table must be a valid SQL identifier ([A-Za-z_][A-Za-z0-9_]*)" }
+        }
+        if !cfg.ch_allow_private_ips && cfg_is_loopback_url(url_trimmed) {
+            fail ConfigError { msg: "clickhouse.url targets localhost while allow_private_ips is false; set BLOODSTREAM_ALLOW_PRIVATE_IPS=true for local ClickHouse or configure a remote HTTPS endpoint" }
+        }
+    }
+}
+
+/// Load configuration from `--config`/`BLOODSTREAM_CONFIG`, apply environment overrides, and validate.
+pub fn load_config(args: [str]) -> AppConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    let cli_path = parse_config_path_arg(args)?
+    let env_path = std.sys.Env.var("BLOODSTREAM_CONFIG")
+    let path: Option<str> = match move cli_path {
+        .Some(p) => .Some(p),
+        .None => match move env_path {
+            .Some(p) => if p.is_empty() { .None } else { .Some(p) },
+            .None => .None,
+        },
+    }
+    let cfg = match move path {
+        .Some(p) => {
+            let src = try { std.sys.Fs.read_text(p)? } catch {
+                std.sys.IoError { kind: _, path: _ } => fail ConfigError { msg: "failed to read config file `$p`" },
+                std.Malformed { at: _ } => fail ConfigError { msg: "config file `$p` is not valid UTF-8" },
+            }
+            parse_toml_config(src, AppConfig.default())?
+        }
+        .None => AppConfig.default(),
+    }
+    let cfg = apply_env_overrides(cfg)?
+    cfg_validate(cfg)?
+    cfg
+}
+
+priv fn cfg_parse_octet(part: str) -> u8 fails { ConfigError } {
+    if part.is_empty() {
+        fail ConfigError { msg: "invalid IPv4 address: empty octet" }
+    }
+    if part.len() > 3 {
+        fail ConfigError { msg: "invalid IPv4 address octet `$part`" }
+    }
+    if part.len() > 1 && part.byte(0) == '0' {
+        fail ConfigError { msg: "invalid IPv4 address octet `$part` (leading zeros are not allowed)" }
+    }
+    let v: u64 = 0
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' {
+            fail ConfigError { msg: "invalid IPv4 address octet `$part`" }
+        }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    if v > 255 {
+        fail ConfigError { msg: "invalid IPv4 address octet `$part`" }
+    }
+    v.to_u8()
+}
+
+/// Parse a dotted IPv4 address into the `u32` byte order used by `http.ServeOptions.addr`.
+pub fn parse_ipv4_addr(s: str) -> u32 fails { ConfigError } {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") {
+        fail ConfigError { msg: "invalid IPv4 address `$s`" }
+    }
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        fail ConfigError { msg: "invalid IPv4 address `$s`" }
+    }
+    let a = cfg_parse_octet(parts[0])?
+    let b = cfg_parse_octet(parts[1])?
+    let c = cfg_parse_octet(parts[2])?
+    let d = cfg_parse_octet(parts[3])?
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}

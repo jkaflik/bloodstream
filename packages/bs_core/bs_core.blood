@@ -1,0 +1,302 @@
+/// Shared columnar metric batch and destination contracts for Bloodstream.
+namespace bs_core
+
+/// Flat columnar representation of decoded Prometheus samples.
+///
+/// Attributes and resource attributes use cumulative end-offset CSR encoding
+/// (`row i` owns `[prev_end .. offsets[i]]`), matching ClickHouse `MapColumn`
+/// layout directly with zero per-sample `Map` allocations.
+@derive(Eq, Show)
+pub struct SampleBatch {
+    pub rows: u64
+    pub metric_names: Vec<str>
+    pub service_names: Vec<str>
+    pub instances: Vec<str>
+    pub descriptions: Vec<str>
+    pub units: Vec<str>
+    pub start_time_ns: Vec<i64>
+    pub time_ns: Vec<i64>
+    pub values: Vec<f64>
+    pub flags: Vec<u32>
+    pub attr_offsets: Vec<u64>
+    pub attr_keys: Vec<str>
+    pub attr_values: Vec<str>
+    pub res_attr_offsets: Vec<u64>
+    pub res_attr_keys: Vec<str>
+    pub res_attr_values: Vec<str>
+    pub histograms_count: u64
+    pub exemplars_count: u64
+    pub string_bytes: u64 = 0u64
+}
+
+pub fn SampleBatch.new() -> SampleBatch {
+    SampleBatch {
+        rows: 0u64
+        metric_names: []
+        service_names: []
+        instances: []
+        descriptions: []
+        units: []
+        start_time_ns: []
+        time_ns: []
+        values: []
+        flags: []
+        attr_offsets: []
+        attr_keys: []
+        attr_values: []
+        res_attr_offsets: []
+        res_attr_keys: []
+        res_attr_values: []
+        histograms_count: 0u64
+        exemplars_count: 0u64
+        string_bytes: 0u64
+    }
+}
+
+pub fn SampleBatch.with_capacity(cap: u64) -> SampleBatch {
+    SampleBatch {
+        rows: 0u64
+        metric_names: Vec.with_capacity(cap)
+        service_names: Vec.with_capacity(cap)
+        instances: Vec.with_capacity(cap)
+        descriptions: Vec.with_capacity(cap)
+        units: Vec.with_capacity(cap)
+        start_time_ns: Vec.with_capacity(cap)
+        time_ns: Vec.with_capacity(cap)
+        values: Vec.with_capacity(cap)
+        flags: Vec.with_capacity(cap)
+        attr_offsets: Vec.with_capacity(cap)
+        attr_keys: Vec.with_capacity(cap * 4u64)
+        attr_values: Vec.with_capacity(cap * 4u64)
+        res_attr_offsets: Vec.with_capacity(cap)
+        res_attr_keys: Vec.with_capacity(cap * 2u64)
+        res_attr_values: Vec.with_capacity(cap * 2u64)
+        histograms_count: 0u64
+        exemplars_count: 0u64
+        string_bytes: 0u64
+    }
+}
+
+pub fn SampleBatch.is_empty(b: SampleBatch) -> bool {
+    b.rows == 0u64
+}
+
+pub fn SampleBatch.len(b: SampleBatch) -> u64 {
+    b.rows
+}
+
+/// In-memory byte estimate including fixed columns, string headers, and actual UTF-8 string bytes.
+pub fn SampleBatch.approx_bytes(b: SampleBatch) -> u64 {
+    let fixed: u64 = std.u64.saturating_mul(b.rows, 40u64)
+    let str_slots: u64 = b.metric_names.len() + b.service_names.len() + b.instances.len()
+        + b.descriptions.len() + b.units.len()
+        + b.attr_keys.len() + b.attr_values.len()
+        + b.res_attr_keys.len() + b.res_attr_values.len()
+    let headers: u64 = std.u64.saturating_mul(str_slots, 24u64)
+    std.u64.saturating_add(std.u64.saturating_add(fixed, headers), b.string_bytes)
+}
+
+/// Appends one sample row along with its pre-split resource and metric attributes.
+pub fn SampleBatch.push_sample(
+    mut b: SampleBatch,
+    metric_name: str,
+    service_name: str,
+    instance: str,
+    description: str,
+    unit: str,
+    start_time_ns: i64,
+    time_ns: i64,
+    value: f64,
+    flags: u32,
+    attr_keys: [str],
+    attr_values: [str],
+    res_keys: [str],
+    res_values: [str],
+) {
+    b.metric_names.push(metric_name.clone())
+    b.service_names.push(service_name.clone())
+    b.instances.push(instance.clone())
+    b.descriptions.push(description.clone())
+    b.units.push(unit.clone())
+    b.start_time_ns.push(start_time_ns)
+    b.time_ns.push(time_ns)
+    b.values.push(value)
+    b.flags.push(flags)
+
+    let added_bytes: u64 = metric_name.len() + service_name.len() + instance.len()
+        + description.len() + unit.len()
+
+    let i: u64 = 0u64
+    while i < attr_keys.len() && i < attr_values.len() {
+        added_bytes = std.u64.saturating_add(added_bytes, attr_keys[i].len() + attr_values[i].len())
+        b.attr_keys.push(attr_keys[i].clone())
+        b.attr_values.push(attr_values[i].clone())
+        i += 1u64
+    }
+    b.attr_offsets.push(b.attr_keys.len())
+
+    let j: u64 = 0u64
+    while j < res_keys.len() && j < res_values.len() {
+        added_bytes = std.u64.saturating_add(added_bytes, res_keys[j].len() + res_values[j].len())
+        b.res_attr_keys.push(res_keys[j].clone())
+        b.res_attr_values.push(res_values[j].clone())
+        j += 1u64
+    }
+    b.res_attr_offsets.push(b.res_attr_keys.len())
+
+    b.string_bytes = std.u64.saturating_add(b.string_bytes, added_bytes)
+    b.rows += 1u64
+}
+
+/// Appends all rows from `src` into `dst`, adjusting CSR attribute offsets.
+pub fn SampleBatch.append_from(mut dst: SampleBatch, src: SampleBatch) {
+    if src.rows == 0u64 {
+        dst.histograms_count += src.histograms_count
+        dst.exemplars_count += src.exemplars_count
+        return
+    }
+    let attr_base = dst.attr_keys.len()
+    let res_base = dst.res_attr_keys.len()
+
+    let i: u64 = 0u64
+    while i < src.rows {
+        dst.metric_names.push(src.metric_names[i].clone())
+        dst.service_names.push(src.service_names[i].clone())
+        dst.instances.push(src.instances[i].clone())
+        dst.descriptions.push(src.descriptions[i].clone())
+        dst.units.push(src.units[i].clone())
+        dst.start_time_ns.push(src.start_time_ns[i])
+        dst.time_ns.push(src.time_ns[i])
+        dst.values.push(src.values[i])
+        dst.flags.push(src.flags[i])
+        dst.attr_offsets.push(attr_base + src.attr_offsets[i])
+        dst.res_attr_offsets.push(res_base + src.res_attr_offsets[i])
+        i += 1u64
+    }
+
+    let a: u64 = 0u64
+    while a < src.attr_keys.len() {
+        dst.attr_keys.push(src.attr_keys[a].clone())
+        dst.attr_values.push(src.attr_values[a].clone())
+        a += 1u64
+    }
+
+    let r: u64 = 0u64
+    while r < src.res_attr_keys.len() {
+        dst.res_attr_keys.push(src.res_attr_keys[r].clone())
+        dst.res_attr_values.push(src.res_attr_values[r].clone())
+        r += 1u64
+    }
+
+    dst.rows += src.rows
+    dst.histograms_count += src.histograms_count
+    dst.exemplars_count += src.exemplars_count
+    dst.string_bytes = std.u64.saturating_add(dst.string_bytes, src.string_bytes)
+}
+
+pub fn SampleBatch.clear(mut b: SampleBatch) {
+    b.rows = 0u64
+    b.metric_names.clear()
+    b.service_names.clear()
+    b.instances.clear()
+    b.descriptions.clear()
+    b.units.clear()
+    b.start_time_ns.clear()
+    b.time_ns.clear()
+    b.values.clear()
+    b.flags.clear()
+    b.attr_offsets.clear()
+    b.attr_keys.clear()
+    b.attr_values.clear()
+    b.res_attr_offsets.clear()
+    b.res_attr_keys.clear()
+    b.res_attr_values.clear()
+    b.histograms_count = 0u64
+    b.exemplars_count = 0u64
+    b.string_bytes = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SinkErrorKind {
+    Retryable
+    Permanent
+    QueueFull
+    Closed
+}
+
+@derive(Eq, Show)
+pub struct SinkError {
+    pub kind: SinkErrorKind
+    pub status_code: u16
+    pub msg: str
+}
+
+pub fn SinkError.retryable(status_code: u16, msg: str) -> SinkError {
+    SinkError { kind: .Retryable, status_code: status_code, msg: msg.clone() }
+}
+
+pub fn SinkError.permanent(status_code: u16, msg: str) -> SinkError {
+    SinkError { kind: .Permanent, status_code: status_code, msg: msg.clone() }
+}
+
+pub fn SinkError.queue_full(msg: str) -> SinkError {
+    SinkError { kind: .QueueFull, status_code: 429u16, msg: msg.clone() }
+}
+
+pub fn SinkError.closed(msg: str) -> SinkError {
+    SinkError { kind: .Closed, status_code: 503u16, msg: msg.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WriteStats {
+    pub samples: u64
+    pub bytes_sent: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct PrwResponseStats {
+    pub samples: u64
+    pub histograms: u64
+    pub exemplars: u64
+}
+
+/// Common destination interface implemented by each sink (ClickHouse, noop, future sinks).
+pub trait Sink {
+    fn name(s: Self) -> str
+    fn flush(s: Self, batch: SampleBatch) -> WriteStats fails { SinkError }
+}
+
+/// Prometheus stale NaN marker bit pattern (`0x7ff0000000000002`).
+pub const STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002u64
+
+/// OTel metric datapoint flag `DATA_POINT_FLAGS_NO_RECORDED_VALUE_MASK`.
+pub const FLAG_NO_RECORDED_VALUE: u32 = 1u32
+
+test "SampleBatch push and append_from preserves CSR offsets" {
+    let a = SampleBatch.new()
+    a.push_sample(
+        "up", "node", "192.0.2.1:9100", "Target up", "",
+        0i64, 1_700_000_000_000_000_000i64, 1.0, 0u32,
+        ["env", "zone"], ["prod", "eu-west-1"],
+        ["service.name", "service.instance.id"], ["node", "192.0.2.1:9100"],
+    )
+
+    let b = SampleBatch.new()
+    b.push_sample(
+        "cpu_seconds", "apiserver", "192.0.2.2:6443", "", "s",
+        0i64, 1_700_000_005_000_000_000i64, 42.5, 0u32,
+        ["mode"], ["user"],
+        ["service.name"], ["apiserver"],
+    )
+
+    a.append_from(b)
+    assert a.len() == 2u64
+    assert a.attr_offsets[0u64] == 2u64
+    assert a.attr_offsets[1u64] == 3u64
+    assert a.attr_keys[2u64] == "mode"
+    assert a.attr_values[2u64] == "user"
+    assert a.res_attr_offsets[0u64] == 2u64
+    assert a.res_attr_offsets[1u64] == 3u64
+    assert a.res_attr_keys[2u64] == "service.name"
+    assert a.res_attr_values[2u64] == "apiserver"
+}

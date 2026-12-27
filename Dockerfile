@@ -1,0 +1,58 @@
+# syntax=docker/dockerfile:1
+
+FROM ubuntu:24.04 AS build
+
+ARG TARGETARCH
+ARG BLOOD_VERSION=0.0.25
+ARG BLOOD_SHA256_AMD64=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+ARG BLOOD_SHA256_ARM64=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      clang \
+      curl \
+      git \
+      lld \
+      pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) host="linux-x86_64"; sha="${BLOOD_SHA256_AMD64}" ;; \
+      arm64) host="linux-arm64"; sha="${BLOOD_SHA256_ARM64}" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-${BLOOD_VERSION}-${host}.tar.gz"; \
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "/tmp/${archive}"; \
+    echo "${sha}  /tmp/${archive}" | sha256sum -c -; \
+    mkdir -p /opt/blood; \
+    tar -xzf "/tmp/${archive}" -C /opt/blood; \
+    rm -f "/tmp/${archive}"
+
+ENV PATH="/opt/blood:${PATH}"
+
+WORKDIR /src
+
+COPY workspace.blood package.lock ./
+COPY packages ./packages
+COPY apps ./apps
+COPY tools ./tools
+
+RUN mkdir -p /out && \
+    blood pkg fetch && \
+    blood check && \
+    blood build bloodstream.main --release -o /out/bloodstream
+
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+USER 65532:65532
+
+COPY --from=build /out/bloodstream /usr/local/bin/bloodstream
+
+EXPOSE 9090
+
+ENTRYPOINT ["/usr/local/bin/bloodstream"]

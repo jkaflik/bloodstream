@@ -1,0 +1,10 @@
+# Blood build artifacts & stores
+.blood/
+target/
+*.o
+*.a
+*.so
+*.dylib
+/bloodstream
+*.log
+.DS_Store

@@ -1,0 +1,684 @@
+/// Deterministic fuzz, pipeline backpressure, and live chaos driver tests for `bs_chaos`.
+namespace bs_chaos
+
+priv fn assert_csr(batch: bs_core.SampleBatch) {
+    let rows: u64 = batch.rows
+    assert batch.len() == rows
+    assert batch.metric_names.len() == rows
+    assert batch.service_names.len() == rows
+    assert batch.instances.len() == rows
+    assert batch.descriptions.len() == rows
+    assert batch.units.len() == rows
+    assert batch.start_time_ns.len() == rows
+    assert batch.time_ns.len() == rows
+    assert batch.values.len() == rows
+    assert batch.flags.len() == rows
+
+    assert batch.attr_offsets.len() == rows
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < batch.attr_offsets.len() {
+        let cur: u64 = batch.attr_offsets[i]
+        assert cur >= prev
+        prev = cur
+        i += 1u64
+    }
+    assert prev == batch.attr_keys.len()
+    assert batch.attr_keys.len() == batch.attr_values.len()
+
+    assert batch.res_attr_offsets.len() == rows
+    let rprev: u64 = 0u64
+    let r: u64 = 0u64
+    while r < batch.res_attr_offsets.len() {
+        let rcur: u64 = batch.res_attr_offsets[r]
+        assert rcur >= rprev
+        rprev = rcur
+        r += 1u64
+    }
+    assert rprev == batch.res_attr_keys.len()
+    assert batch.res_attr_keys.len() == batch.res_attr_values.len()
+}
+
+test "test_prw_fuzz_random_garbage: PRW 2.0 fuzz storm rejects random garbage without panicking" {
+    let rng: Rng = Rng.new(0xf00d_1234_abcd_5678u64)
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions.default()
+    let iter: u64 = 0u64
+    while iter < 250u64 {
+        let len: u64 = rng.next_bound(2049u64)
+        let buf: Vec<u8> = Vec.with_capacity_u8(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push_byte((rng.next_u64() & 255u64).to_u8())
+            i += 1u64
+        }
+
+        let s_res: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+            try bs_prw.decode_snappy_v2(buf.view_of(), opts)
+        match s_res {
+            .Ok(decoded) => {
+                assert decoded.stats.samples == decoded.batch.rows
+                assert_csr(decoded.batch)
+            },
+            .Err(err) => assert err.status_code == 400u16 || err.status_code == 413u16,
+        }
+
+        let p_res: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+            try bs_prw.decode_protobuf_v2(buf.view_of(), opts)
+        match p_res {
+            .Ok(decoded) => {
+                assert decoded.stats.samples == decoded.batch.rows
+                assert_csr(decoded.batch)
+            },
+            .Err(err) => assert err.status_code == 400u16 || err.status_code == 413u16,
+        }
+        iter += 1u64
+    }
+    assert iter == 250u64
+    assert opts.max_uncompressed_bytes > 0u64
+}
+
+test "test_prw_fuzz_mutated_valid_payloads: PRW 2.0 mutation fuzz storm preserves decode safety" {
+    let rng: Rng = Rng.new(0xdead_beef_5511u64)
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions.default()
+    let bases: Vec<Vec<u8>> = []
+    let b: u64 = 0u64
+    while b < 6u64 {
+        let (payload, _count): (Vec<u8>, u64) =
+            generate_valid_prw_v2(mut rng, 1u64 + b, 1u64 + (b % 4u64))
+        bases.push(payload)
+        b += 1u64
+    }
+
+    let iter: u64 = 0u64
+    while iter < 200u64 {
+        let base_idx: u64 = rng.next_bound(bases.len())
+        let payload: Vec<u8> = if iter % 2u64 == 0u64 {
+            let (raw, _raw_count): (Vec<u8>, u64) = build_prw_wire_v2(
+                mut rng,
+                1u64 + rng.next_bound(3u64),
+                1u64 + rng.next_bound(4u64),
+            )
+            let rounds: u64 = 1u64 + rng.next_bound(5u64)
+            let cur: Vec<u8> = raw.clone()
+            let r: u64 = 0u64
+            while r < rounds {
+                let next: Vec<u8> = mutate_bytes(mut rng, cur.view_of())
+                cur = next
+                r += 1u64
+            }
+            snappy_encode(cur.view_of())
+        } else {
+            let rounds: u64 = 1u64 + rng.next_bound(5u64)
+            let cur: Vec<u8> = bases[base_idx].clone()
+            let r: u64 = 0u64
+            while r < rounds {
+                let next: Vec<u8> = mutate_bytes(mut rng, cur.view_of())
+                cur = next
+                r += 1u64
+            }
+            cur
+        }
+
+        let res: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+            try bs_prw.decode_snappy_v2(payload.view_of(), opts)
+        match res {
+            .Ok(decoded) => {
+                let batch: bs_core.SampleBatch = decoded.batch
+                assert batch.rows == batch.len()
+                assert decoded.stats.samples == batch.rows
+                assert_csr(batch)
+            },
+            .Err(err) => assert err.status_code == 400u16 || err.status_code == 413u16,
+        }
+        iter += 1u64
+    }
+}
+
+test "test_prw_property_valid_batches: PRW 2.0 valid batches roundtrip with exact samples and CSR invariants" {
+    let rng: Rng = Rng.new(0x0123_4567_89ab_cdefu64)
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions.default()
+    let total_samples_decoded: u64 = 0u64
+    let total_stale: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let series: u64 = 1u64 + rng.next_bound(8u64)
+        let samples: u64 = 1u64 + rng.next_bound(8u64)
+        let (payload, expected): (Vec<u8>, u64) =
+            generate_valid_prw_v2(mut rng, series, samples)
+        let res: bs_prw.DecodeResult =
+            bs_prw.decode_snappy_v2(payload.view_of(), opts)?
+        let batch: bs_core.SampleBatch = res.batch
+        assert expected == series * samples
+        assert batch.rows == expected
+        assert batch.len() == expected
+        assert res.stats.samples == expected
+        assert_csr(batch)
+
+        let j: u64 = 0u64
+        while j < batch.rows {
+            if batch.flags[j] == bs_core.FLAG_NO_RECORDED_VALUE {
+                total_stale += 1u64
+                assert batch.values[j] == 0.0
+            }
+            j += 1u64
+        }
+        total_samples_decoded += batch.rows
+        i += 1u64
+    }
+    assert total_samples_decoded > 0u64
+    assert total_stale > 0u64
+
+    let (empty_payload, empty_count): (Vec<u8>, u64) =
+        generate_valid_prw_v2(mut rng, 0u64, 5u64)
+    assert empty_count == 0u64
+    let empty_res: bs_prw.DecodeResult =
+        bs_prw.decode_snappy_v2(empty_payload.view_of(), opts)?
+    assert empty_res.batch.rows == 0u64
+    assert empty_res.stats.samples == 0u64
+
+    let (zero_payload, zero_count): (Vec<u8>, u64) =
+        generate_valid_prw_v2(mut rng, 3u64, 0u64)
+    assert zero_count == 0u64
+    let zero_res: bs_prw.DecodeResult =
+        bs_prw.decode_snappy_v2(zero_payload.view_of(), opts)?
+    assert zero_res.batch.rows == 0u64
+    assert zero_res.stats.samples == 0u64
+}
+
+test "test_prw_snappy_bomb_rejected_413: Snappy decompression bomb defense rejects oversized header with 413" {
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions.default()
+    let bomb: Vec<u8> = Vec.with_capacity_u8(8u64)
+    append_varint(mut bomb, 0x7fff_ffffu64)
+    let res: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+        try bs_prw.decode_snappy_v2(bomb.view_of(), opts)
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.status_code == 413u16,
+    }
+
+    let bomb2: Vec<u8> = Vec.with_capacity_u8(8u64)
+    append_varint(mut bomb2, 100_000_000u64)
+    let res2: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+        try bs_prw.decode_snappy_v2(bomb2.view_of(), opts)
+    match res2 {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.status_code == 413u16,
+    }
+
+    let small_opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions {
+        max_uncompressed_bytes: 1024u64,
+    }
+    let bomb3: Vec<u8> = Vec.with_capacity_u8(8u64)
+    append_varint(mut bomb3, 2048u64)
+    let res3: Result<bs_prw.DecodeResult, bs_prw.DecodeError> =
+        try bs_prw.decode_snappy_v2(bomb3.view_of(), small_opts)
+    match res3 {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.status_code == 413u16,
+    }
+}
+
+priv fn sample_batch_of(rows: u64, tag: u64) -> bs_core.SampleBatch {
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(rows)
+    let i: u64 = 0u64
+    while i < rows {
+        let metric_name: str = "chaos_metric_${tag}"
+        batch.push_sample(
+            metric_name,
+            "chaos-service",
+            "chaos-instance",
+            "chaos help",
+            "s",
+            0i64,
+            i.to_i64(),
+            (tag + i).to_f64(),
+            0u32,
+            ["env"],
+            ["test"],
+            ["service.name"],
+            ["chaos-service"],
+        )
+        i += 1u64
+    }
+    batch
+}
+
+priv fn chaos_producer(
+    sink: std.sync.Sink<bs_core.SampleBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    total_generated: std.sync.Atomic<u64>,
+    accepted: std.sync.Atomic<u64>,
+    rejected: std.sync.Atomic<u64>,
+    producer_id: u64,
+) {
+    let p_pm: bs_pipeline.PipelineMetrics = pm.share()
+    let rng: Rng = Rng.new(
+        0x1357_9bdfu64
+            ^ std.u64.wrapping_mul(producer_id + 1u64, 0x9e3779b97f4a7c15u64),
+    )
+    let round: u64 = 0u64
+    while round < 32u64 {
+        let rows: u64 = 1u64 + rng.next_bound(4u64)
+        let batch: bs_core.SampleBatch =
+            sample_batch_of(rows, producer_id * 1000u64 + round)
+        let _ = total_generated.fetch_add(rows, std.sync.Ordering.Relaxed)
+        let outcome: Result<(), bs_core.SinkError> =
+            try bs_pipeline.submit_nonblocking(sink, move batch, p_pm)
+        match outcome {
+            .Ok(()) => {
+                let _ = accepted.fetch_add(rows, std.sync.Ordering.Relaxed)
+            },
+            .Err(_) => {
+                let _ = rejected.fetch_add(rows, std.sync.Ordering.Relaxed)
+            },
+        }
+        round += 1u64
+    }
+    p_pm.close()
+}
+
+priv fn chaos_consumer(
+    flush_ch: std.sync.Channel<bs_core.SampleBatch>,
+    consumed: std.sync.Atomic<u64>,
+    gate: std.sync.Latch,
+    consumer_id: u64,
+) needs { std.sys.Clock } {
+    gate.wait()
+    let rng: Rng = Rng.new(
+        0x2468_ace0u64
+            ^ std.u64.wrapping_mul(consumer_id + 1u64, 0x9e3779b97f4a7c15u64),
+    )
+    loop {
+        let next: Result<bs_core.SampleBatch, std.sync.ChannelClosed> =
+            try flush_ch.recv()
+        match move next {
+            .Err(_) => break,
+            .Ok(batch) => {
+                let _ = consumed.fetch_add(batch.len(), std.sync.Ordering.Relaxed)
+                let pause_ms: u64 = 1u64 + rng.next_bound(2u64)
+                std.sys.Clock.sleep(std.time.millis(pause_ms.to_i64()))
+            },
+        }
+    }
+}
+
+test "test_pipeline_backpressure_conservation_chaos: pipeline multi-producer backpressure conservation chaos" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+            sink_name: "noop",
+            workers: 1u64,
+            queue_size: 2u64,
+            batch_max_rows: 1u64,
+            batch_max_bytes: 4_194_304u64,
+            batch_flush_ms: 60_000u64,
+        }
+        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> =
+            std.sync.Channel.new<bs_core.SampleBatch>(2u64)
+        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<bs_core.SampleBatch> =
+            std.sync.Channel.new<bs_core.SampleBatch>(2u64)
+        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(2u64)
+        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+
+        let total_generated: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let accepted: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let rejected: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let consumed: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let gate: std.sync.Latch = std.sync.Latch.new(1u64)
+        let consumer_ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+        let producer_ids: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+        scope {
+            let batcher_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                bs_pipeline.run_batcher(cfg, ingest_ch, flush_sink, batcher_pm)
+            }
+
+            let consumer_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+                Vec.with_capacity(2u64)
+            let c: u64 = 0u64
+            while c < 2u64 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let cid: u64 = consumer_ids.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    chaos_consumer(flush_ch, consumed, gate, cid)
+                }
+                consumer_tasks.push(move task)
+                c += 1u64
+            }
+
+            let producer_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+                Vec.with_capacity(6u64)
+            let p: u64 = 0u64
+            while p < 6u64 {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let pid: u64 = producer_ids.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                    chaos_producer(
+                        ingest_sink,
+                        pm,
+                        total_generated,
+                        accepted,
+                        rejected,
+                        pid,
+                    )
+                }
+                producer_tasks.push(move task)
+                p += 1u64
+            }
+
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move producer_tasks,
+                |move task: std.tasks.Task<(), std.tasks.NoError>| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+                },
+            )
+            ingest_sink.close()
+            gate.count_down()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+            Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move consumer_tasks,
+                |move task: std.tasks.Task<(), std.tasks.NoError>| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+                },
+            )
+        }
+
+        let total: u64 = total_generated.load(std.sync.Ordering.Acquire)
+        let accepted_samples: u64 = accepted.load(std.sync.Ordering.Acquire)
+        let rejected_samples: u64 = rejected.load(std.sync.Ordering.Acquire)
+        let consumed_samples: u64 = consumed.load(std.sync.Ordering.Acquire)
+
+        assert total > 0u64
+        assert accepted_samples > 0u64
+        assert rejected_samples > 0u64
+        assert accepted_samples + rejected_samples == total
+        assert accepted_samples == consumed_samples
+
+        let metrics_text: str = pm.export_prometheus()
+        assert metrics_text.contains("bloodstream_queue_size 0")
+        let dropped_line: str = "bloodstream_dropped_samples_total ${rejected_samples}"
+        assert metrics_text.contains(dropped_line)
+
+        batcher_pm.close()
+        ingest_sink.release()
+        flush_sink.release()
+        pm.close()
+        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.SampleBatch>(move flush_ch)
+    }
+}
+
+test "test_pipeline_timer_and_early_close_chaos: pipeline timer and early close chaos preserves pending samples" {
+    // Part A: deterministic BatchAccumulator push/timer/drain conservation.
+    let rng: Rng = Rng.new(0x7777_1234_abcd_0001u64)
+    let total_pushed: u64 = 0u64
+    let total_flushed: u64 = 0u64
+    let trial: u64 = 0u64
+    while trial < 20u64 {
+        let max_rows: u64 = 1u64 + rng.next_bound(8u64)
+        let max_bytes: u64 = 500u64 + rng.next_bound(2500u64)
+        let flush_ms: u64 = 1u64 + rng.next_bound(20u64)
+        let acc: bs_pipeline.BatchAccumulator =
+            bs_pipeline.BatchAccumulator.new(max_rows, max_bytes, flush_ms)
+        let pushed: u64 = 0u64
+        let flushed: u64 = 0u64
+        let now: u64 = rng.next_bound(1000u64) * 1_000_000u64
+        let step: u64 = 0u64
+        while step < 25u64 {
+            let rows: u64 = rng.next_bound(5u64)
+            let batch: bs_core.SampleBatch =
+                sample_batch_of(rows, trial * 100u64 + step)
+            pushed += rows
+            now += rng.next_bound(6u64) * 1_000_000u64
+            if acc.push(batch, now) is .Some(ready) {
+                flushed += ready.len()
+            }
+            now += rng.next_bound(10u64) * 1_000_000u64
+            if acc.flush_if_due(now) is .Some(due) {
+                flushed += due.len()
+            }
+            step += 1u64
+        }
+        if acc.drain() is .Some(tail) {
+            flushed += tail.len()
+        }
+        assert flushed == pushed
+        total_pushed += pushed
+        total_flushed += flushed
+        trial += 1u64
+    }
+    assert total_pushed > 0u64
+    assert total_flushed == total_pushed
+
+    // Part B: run_batcher timer flush + early close drains the final partial batch.
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+            sink_name: "noop",
+            workers: 1u64,
+            queue_size: 1u64,
+            batch_max_rows: 10_000u64,
+            batch_max_bytes: 100_000_000u64,
+            batch_flush_ms: 1u64,
+        }
+        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> =
+            std.sync.Channel.new<bs_core.SampleBatch>(1u64)
+        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<bs_core.SampleBatch> =
+            std.sync.Channel.new<bs_core.SampleBatch>(0u64)
+        let flush_sink: std.sync.Sink<bs_core.SampleBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(1u64)
+        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+
+        scope {
+            let batcher_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                bs_pipeline.run_batcher(cfg, ingest_ch, flush_sink, batcher_pm)
+            }
+            let brng: Rng = Rng.new(0x5555_aaaa_0000_9999u64)
+            let sent_total: u64 = 0u64
+            let burst: u64 = 0u64
+            while burst < 12u64 {
+                let rows: u64 = 1u64 + brng.next_bound(6u64)
+                let batch: bs_core.SampleBatch =
+                    sample_batch_of(rows, 9000u64 + burst)
+                if ingest_sink.send(move batch) is .Ok(()) {
+                    sent_total += rows
+                } else {
+                    assert false
+                }
+                if burst == 3u64 || burst == 8u64 {
+                    std.sys.Clock.Test.advance(std.time.millis(2i64))
+                }
+                burst += 1u64
+            }
+            ingest_sink.close()
+            let joined: Result<(), std.tasks.NoError> =
+                std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+            match joined {
+                .Ok(()) => (),
+                .Err(_) => assert false,
+            }
+            let outputs: Vec<bs_core.SampleBatch> =
+                std.sync.Channel.into_vec<bs_core.SampleBatch>(move flush_ch)
+            assert outputs.len() >= 1u64
+            let delivered: u64 = 0u64
+            for out in outputs {
+                delivered += out.len()
+            }
+            assert delivered == sent_total
+            assert sent_total > 0u64
+            let metrics_text: str = pm.export_prometheus()
+            assert metrics_text.contains("bloodstream_queue_size 0")
+        }
+        batcher_pm.close()
+        ingest_sink.release()
+        flush_sink.release()
+        pm.close()
+        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+    }
+}
+
+priv fn stub_config_reply(
+    status: u16,
+    written_samples: Option<u64>,
+) -> http.ClientStubConfig fails { http.InvalidHeader } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    if written_samples is .Some(n) {
+        headers.set(
+            "X-Prometheus-Remote-Write-Samples-Written",
+            std.text.show(n),
+        )?
+    }
+    let body: Vec<u8> = []
+    let route: http.StubRoute = http.StubRoute.ok(
+        http.Method.Post,
+        http.StubMatch.Any,
+        status,
+        headers,
+        body,
+    )
+    http.ClientStubConfig.empty().with_route(route)
+}
+
+priv fn assert_report_base(
+    report: ChaosReport,
+    cfg: ChaosConfig,
+    expected_valid: u64,
+    expected_faults: u64,
+    expected_samples: u64,
+    expected_bytes: u64,
+) {
+    assert report.requests_sent == cfg.requests
+    assert report.valid_sent == expected_valid
+    assert report.faults_sent == expected_faults
+    assert report.samples_sent == expected_samples
+    assert report.bytes_sent == expected_bytes
+    assert report.transport_errors == 0u64
+    assert report.elapsed_ms == 0u64
+    let accounted: u64 = report.status_204
+        + report.status_400
+        + report.status_413
+        + report.status_415
+        + report.status_429
+        + report.status_503
+        + report.status_5xx
+        + report.status_other
+        + report.transport_errors
+    assert accounted == report.requests_sent
+}
+
+test "test_chaos_driver_with_stub_client: chaos driver with stub client matches exact report totals" {
+    let cfg: ChaosConfig = ChaosConfig {
+        url: "http://127.0.0.1:9090/api/v1/write",
+        workers: 4u64,
+        requests: 40u64,
+        fault_pct: 50u64,
+        seed: 0x5eed_cafe_1337u64,
+        series: 6u64,
+        samples: 4u64,
+        timeout_ms: 5000u64,
+    }
+
+    let expected_valid: u64 = 0u64
+    let expected_faults: u64 = 0u64
+    let expected_samples: u64 = 0u64
+    let expected_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cfg.requests {
+        let generated: GeneratedRequest = generate_indexed_request(cfg, i)
+        if generated.kind.is_fault() {
+            expected_faults += 1u64
+        } else {
+            expected_valid += 1u64
+        }
+        expected_samples += generated.expected_samples
+        expected_bytes += generated.body.len()
+        i += 1u64
+    }
+    assert expected_valid > 0u64
+    assert expected_faults > 0u64
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let stub204: http.ClientStubConfig = stub_config_reply(204u16, Option.Some(3u64))?
+        let r204: ChaosReport = provide { http.Client.Stub(stub204) } {
+            let report: ChaosReport = run_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_report_base(
+            r204,
+            cfg,
+            expected_valid,
+            expected_faults,
+            expected_samples,
+            expected_bytes,
+        )
+        assert r204.status_204 == cfg.requests
+        assert r204.status_400 == 0u64
+        assert r204.status_429 == 0u64
+        assert r204.status_503 == 0u64
+        assert r204.status_5xx == 0u64
+        assert r204.status_other == 0u64
+        assert r204.samples_accepted_header == cfg.requests * 3u64
+
+        let stub400: http.ClientStubConfig = stub_config_reply(400u16, Option.None)?
+        let r400: ChaosReport = provide { http.Client.Stub(stub400) } {
+            let report: ChaosReport = run_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_report_base(
+            r400,
+            cfg,
+            expected_valid,
+            expected_faults,
+            expected_samples,
+            expected_bytes,
+        )
+        assert r400.status_400 == cfg.requests
+        assert r400.status_204 == 0u64
+        assert r400.samples_accepted_header == 0u64
+
+        let stub429: http.ClientStubConfig = stub_config_reply(429u16, Option.None)?
+        let r429: ChaosReport = provide { http.Client.Stub(stub429) } {
+            let report: ChaosReport = run_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_report_base(
+            r429,
+            cfg,
+            expected_valid,
+            expected_faults,
+            expected_samples,
+            expected_bytes,
+        )
+        assert r429.status_429 == cfg.requests
+        assert r429.status_204 == 0u64
+        assert r429.status_5xx == 0u64
+
+        let stub503: http.ClientStubConfig = stub_config_reply(503u16, Option.None)?
+        let r503: ChaosReport = provide { http.Client.Stub(stub503) } {
+            let report: ChaosReport = run_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_report_base(
+            r503,
+            cfg,
+            expected_valid,
+            expected_faults,
+            expected_samples,
+            expected_bytes,
+        )
+        assert r503.status_503 == cfg.requests
+        assert r503.status_5xx == 0u64
+        assert r503.status_204 == 0u64
+        assert r503.ok()
+        assert r429.ok()
+        assert r400.ok()
+        assert r204.ok()
+    }
+}

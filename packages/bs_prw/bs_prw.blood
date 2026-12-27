@@ -1,0 +1,425 @@
+/// Prometheus Remote Write 2.0 (Snappy + Protobuf) decoder into `bs_core.SampleBatch`.
+namespace bs_prw
+
+/// Error returned by PRW decoding; `status_code` is an HTTP status for the receiver response.
+@derive(Eq, Show)
+pub struct DecodeError {
+    pub status_code: u16
+    pub msg: str
+}
+
+/// Decoder resource limits. `Copy` so callers can pass it to multiple decode calls cheaply.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    pub max_uncompressed_bytes: u64 = 67_108_864u64
+    pub max_decoded_bytes: u64 = 134_217_728u64
+    pub max_symbols: u64 = 2_000_000u64
+    pub max_series: u64 = 1_000_000u64
+    pub max_samples: u64 = 2_000_000u64
+}
+
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+pub struct DecodeResult {
+    pub batch: bs_core.SampleBatch
+    pub stats: bs_core.PrwResponseStats
+}
+
+/// True when `content_type` explicitly declares Prometheus Remote Write 2.0.
+///
+/// Requires media type `application/x-protobuf` and a `proto=io.prometheus.write.v2.Request`
+/// parameter (matched case-insensitively and whitespace-tolerantly). Bare
+/// `application/x-protobuf` (which signifies PRW 1.0) is rejected so PRW 1.0
+/// traffic is never silently dropped as empty v2 requests.
+pub fn validate_content_type(content_type: str) -> bool {
+    let parts: Vec<str> = content_type.split(";")
+    if parts.len() == 0u64 {
+        return false
+    }
+    let media: str = parts[0u64].trim()
+    if !std.text.eq_ignore_ascii_case(media, "application/x-protobuf") {
+        return false
+    }
+
+    let saw_proto: bool = false
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let part: str = parts[i].trim()
+        if !part.is_empty() {
+            let bytes: [u8] = part
+            let eq: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len(), 61u8)
+            if eq < bytes.len() {
+                let name: [u8] = std.bytes.trim_ascii(bytes[0u64..eq])
+                if std.bytes.eq_ignore_ascii_case(name, 0u64, name.len(), "proto") {
+                    let raw_val: [u8] = std.bytes.trim_ascii(bytes[eq + 1u64..bytes.len()])
+                    let val: [u8] = if raw_val.len() >= 2u64
+                        && raw_val[0u64] == 34u8
+                        && raw_val[raw_val.len() - 1u64] == 34u8
+                    {
+                        raw_val[1u64..raw_val.len() - 1u64]
+                    } else {
+                        raw_val
+                    }
+                    if !std.bytes.eq_ignore_ascii_case(
+                        val,
+                        0u64,
+                        val.len(),
+                        "io.prometheus.write.v2.Request",
+                    ) {
+                        return false
+                    }
+                    saw_proto = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    saw_proto
+}
+
+priv fn map_snappy_error(e: snappy.Error) -> DecodeError {
+    match e {
+        .OutputTooLarge => DecodeError {
+            status_code: 413u16,
+            msg: "snappy output exceeds limit",
+        },
+        .Truncated => DecodeError {
+            status_code: 400u16,
+            msg: "truncated snappy payload",
+        },
+        .Corrupt => DecodeError {
+            status_code: 400u16,
+            msg: "corrupt snappy payload",
+        },
+        .BadMagic => DecodeError {
+            status_code: 400u16,
+            msg: "bad snappy magic",
+        },
+        .UnsupportedChunk => DecodeError {
+            status_code: 400u16,
+            msg: "unsupported snappy chunk",
+        },
+        .ChecksumMismatch => DecodeError {
+            status_code: 400u16,
+            msg: "snappy checksum mismatch",
+        },
+    }
+}
+
+/// Decompresses a raw Snappy block and decodes the PRW 2.0 protobuf payload inside it.
+pub fn decode_snappy_v2(compressed: [u8], opts: DecodeOptions) -> DecodeResult fails { DecodeError } {
+    let raw = snappy.decompress(compressed, opts.max_uncompressed_bytes) catch {
+        e => fail map_snappy_error(e),
+    }
+    decode_protobuf_v2(raw, opts)?
+}
+
+/// Decodes an uncompressed `io.prometheus.write.v2.Request` protobuf message.
+pub fn decode_protobuf_v2(wire: [u8], opts: DecodeOptions) -> DecodeResult fails { DecodeError } {
+    try {
+        decode_request(wire, opts)?
+    } catch {
+        proto.Error { at, fault } => {
+            let code: u16 = match fault {
+                .MessageTooLarge { .. } => 413u16,
+                _ => 400u16,
+            }
+            fail DecodeError {
+                status_code: code,
+                msg: "malformed protobuf at ${at}: ${fault}",
+            }
+        },
+        _ => ?,
+    }
+}
+
+const MAX_SAFE_TS_MS: i64 = 9_223_372_036_854i64
+const MIN_SAFE_TS_MS: i64 = -9_223_372_036_854i64
+
+priv fn ms_to_ns(ms: i64) -> i64 fails { DecodeError } {
+    if ms > MAX_SAFE_TS_MS || ms < MIN_SAFE_TS_MS {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "timestamp milliseconds out of DateTime64(9) range",
+        }
+    }
+    ms * 1_000_000i64
+}
+
+priv fn decode_request(
+    wire: [u8],
+    opts: DecodeOptions,
+) -> DecodeResult fails { proto.Error, DecodeError } {
+    let ropts = proto.Options {
+        max_message_bytes: opts.max_uncompressed_bytes,
+        max_fields: opts.max_uncompressed_bytes,
+        discard_unknown: true,
+    }
+
+    // Pass 1: collect the symbol table so timeseries may appear before or after symbols.
+    // Official io.prometheus.write.v2.Request: reserved 1..3, symbols = 4, timeseries = 5.
+    let r1 = proto.Reader.new(wire, ropts)?
+    let symbols: Vec<str> = Vec.new()
+    while true {
+        let next = r1.next(wire)?
+        let .Some(f) = next else { break }
+        if f.number() == 4u32 {
+            if symbols.len() >= opts.max_symbols {
+                fail DecodeError {
+                    status_code: 413u16,
+                    msg: "symbol table exceeds limit",
+                }
+            }
+            let sym = r1.string(wire, f)?
+            symbols.push(sym)
+        }
+    }
+    if symbols.len() > 0u64 && !symbols[0u64].is_empty() {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "PRW 2.0 symbols[0] must be empty string",
+        }
+    }
+
+    // Pass 2: decode all timeseries with the complete symbol table available.
+    let batch = bs_core.SampleBatch.new()
+    let series_count: u64 = 0u64
+    let r2 = proto.Reader.new(wire, ropts)?
+    while true {
+        let next = r2.next(wire)?
+        let .Some(f) = next else { break }
+        if f.number() == 5u32 {
+            if series_count >= opts.max_series {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "too many series",
+                }
+            }
+            series_count += 1u64
+            decode_timeseries(wire, r2, f, symbols.view_of(), opts, mut batch)?
+        }
+    }
+
+    let stats = bs_core.PrwResponseStats {
+        samples: batch.len(),
+        histograms: batch.histograms_count,
+        exemplars: batch.exemplars_count,
+    }
+    DecodeResult { batch: batch, stats: stats }
+}
+
+priv fn decode_timeseries(
+    wire: [u8],
+    req_r: proto.Reader,
+    ts_field: proto.Field,
+    symbols: [str],
+    opts: DecodeOptions,
+    mut batch: bs_core.SampleBatch,
+) fails { proto.Error, DecodeError } {
+    let r1 = req_r.child(wire, ts_field)?
+    let labels: Vec<u32> = Vec.new()
+    let help_ref: u32 = 0u32
+    let unit_ref: u32 = 0u32
+
+    // Pass 1: labels and metadata (may follow samples in wire order).
+    // Official io.prometheus.write.v2.Metadata: type = 1, help_ref = 3, unit_ref = 4.
+    while true {
+        let next = r1.next(wire)?
+        let .Some(f) = next else { break }
+        match f.number() {
+            1u32 => {
+                r1.read_repeated_uint32(wire, f, mut labels)?
+            },
+            5u32 => {
+                let mr = r1.child(wire, f)?
+                while true {
+                    let mnext = mr.next(wire)?
+                    let .Some(mf) = mnext else { break }
+                    match mf.number() {
+                        1u32 => {
+                            let _ = mr.enum_i32(wire, mf)?
+                        },
+                        3u32 => {
+                            help_ref = mr.uint32(wire, mf)?
+                        },
+                        4u32 => {
+                            unit_ref = mr.uint32(wire, mf)?
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    if labels.len() % 2u64 != 0u64 {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "odd labels_refs length",
+        }
+    }
+
+    let check: u64 = 0u64
+    while check < labels.len() {
+        if labels[check].to_u64() >= symbols.len() {
+            fail DecodeError {
+                status_code: 400u16,
+                msg: "label symbol index out of bounds",
+            }
+        }
+        check += 1u64
+    }
+    if help_ref != 0u32 && help_ref.to_u64() >= symbols.len() {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "metadata help_ref out of bounds",
+        }
+    }
+    if unit_ref != 0u32 && unit_ref.to_u64() >= symbols.len() {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "metadata unit_ref out of bounds",
+        }
+    }
+
+    let description: str = if help_ref == 0u32 {
+        ""
+    } else {
+        symbols[help_ref.to_u64()].clone()
+    }
+    let unit: str = if unit_ref == 0u32 {
+        ""
+    } else {
+        symbols[unit_ref.to_u64()].clone()
+    }
+
+    let metric_name: str = ""
+    let service_name: str = ""
+    let instance: str = ""
+    let attr_keys: Vec<str> = Vec.new()
+    let attr_values: Vec<str> = Vec.new()
+    let res_keys: Vec<str> = Vec.new()
+    let res_values: Vec<str> = Vec.new()
+
+    let pair: u64 = 0u64
+    while pair < labels.len() {
+        let key = symbols[labels[pair].to_u64()]
+        let val = symbols[labels[pair + 1u64].to_u64()]
+        if key == "__name__" {
+            metric_name = val.clone()
+        } else if key == "job" {
+            service_name = val.clone()
+            res_keys.push("service.name")
+            res_values.push(val.clone())
+        } else if key == "instance" {
+            instance = val.clone()
+            res_keys.push("service.instance.id")
+            res_values.push(val.clone())
+        } else {
+            attr_keys.push(key.clone())
+            attr_values.push(val.clone())
+        }
+        pair += 2u64
+    }
+
+    // Precompute expanded in-memory row byte cost to bound symbol-table amplification.
+    let row_str_bytes: u64 = metric_name.len() + service_name.len() + instance.len()
+        + description.len() + unit.len()
+    let ai: u64 = 0u64
+    while ai < attr_keys.len() {
+        row_str_bytes = std.u64.saturating_add(row_str_bytes, attr_keys[ai].len() + attr_values[ai].len())
+        ai += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < res_keys.len() {
+        row_str_bytes = std.u64.saturating_add(row_str_bytes, res_keys[ri].len() + res_values[ri].len())
+        ri += 1u64
+    }
+    let row_slots: u64 = 5u64 + std.u64.saturating_mul(attr_keys.len() + res_keys.len(), 2u64)
+    let row_cost: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(40u64, std.u64.saturating_mul(row_slots, 24u64)),
+        row_str_bytes,
+    )
+
+    // Pass 2: samples, histograms, and exemplars.
+    let r2 = req_r.child(wire, ts_field)?
+    while true {
+        let next = r2.next(wire)?
+        let .Some(f) = next else { break }
+        match f.number() {
+            2u32 => {
+                let sr = r2.child(wire, f)?
+                let value: f64 = 0.0
+                let timestamp: i64 = 0i64
+                let start_timestamp: i64 = 0i64
+                while true {
+                    let snext = sr.next(wire)?
+                    let .Some(sf) = snext else { break }
+                    match sf.number() {
+                        1u32 => {
+                            value = sr.double(wire, sf)?
+                        },
+                        2u32 => {
+                            timestamp = sr.int64(wire, sf)?
+                        },
+                        3u32 => {
+                            start_timestamp = sr.int64(wire, sf)?
+                        },
+                        _ => {},
+                    }
+                }
+                if batch.rows >= opts.max_samples {
+                    fail DecodeError {
+                        status_code: 400u16,
+                        msg: "too many samples",
+                    }
+                }
+                if std.u64.saturating_add(batch.approx_bytes(), row_cost) > opts.max_decoded_bytes {
+                    fail DecodeError {
+                        status_code: 413u16,
+                        msg: "decoded batch exceeds memory limit",
+                    }
+                }
+                let start_ns: i64 = if start_timestamp != 0i64 {
+                    ms_to_ns(start_timestamp)?
+                } else {
+                    0i64
+                }
+                let time_ns: i64 = ms_to_ns(timestamp)?
+                let flags: u32 = 0u32
+                let sample_value: f64 = value
+                if std.f64.to_bits(value) == bs_core.STALE_NAN_BITS {
+                    flags = bs_core.FLAG_NO_RECORDED_VALUE
+                    sample_value = 0.0
+                }
+                batch.push_sample(
+                    metric_name,
+                    service_name,
+                    instance,
+                    description,
+                    unit,
+                    start_ns,
+                    time_ns,
+                    sample_value,
+                    flags,
+                    attr_keys.view_of(),
+                    attr_values.view_of(),
+                    res_keys.view_of(),
+                    res_values.view_of(),
+                )
+            },
+            3u32 => {
+                r2.expect_wire(f, proto.WireType.LengthDelimited)?
+                batch.histograms_count += 1u64
+            },
+            4u32 => {
+                r2.expect_wire(f, proto.WireType.LengthDelimited)?
+                batch.exemplars_count += 1u64
+            },
+            _ => {},
+        }
+    }
+}
