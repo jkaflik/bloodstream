@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ubuntu:24.04 AS build
+FROM ubuntu:24.04 AS build-base
 
 ARG TARGETARCH
 ARG BLOOD_VERSION=0.0.25
@@ -40,9 +40,29 @@ COPY tools ./tools
 
 RUN mkdir -p /out && \
     blood pkg fetch && \
-    blood check && \
-    blood build bloodstream.main --release -o /out/bloodstream-prw && \
-    blood build bloodstream_otel.main --release -o /out/bloodstream-otel
+    blood check
+
+FROM build-base AS build-otel
+ARG TARGETARCH
+# Target portable baseline ISA: ARMv8.0 (`generic`, works on Cortex-A72/RPi4 as well
+# as Cortex-A76/RPi5/Neoverse) and `x86-64-v2` on amd64.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) cpu="x86-64-v2" ;; \
+      arm64) cpu="generic" ;; \
+      *) cpu="generic" ;; \
+    esac; \
+    BLOOD_CPU="${cpu}" blood build bloodstream_otel.main --release -o /out/bloodstream-otel
+
+FROM build-base AS build-prw
+ARG TARGETARCH
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) cpu="x86-64-v2" ;; \
+      arm64) cpu="generic" ;; \
+      *) cpu="generic" ;; \
+    esac; \
+    BLOOD_CPU="${cpu}" blood build bloodstream.main --release -o /out/bloodstream-prw
 
 FROM ubuntu:24.04 AS otel
 
@@ -52,7 +72,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ENV MALLOC_ARENA_MAX=2
 
-COPY --from=build /out/bloodstream-otel /usr/local/bin/bloodstream-otel
+COPY --from=build-otel /out/bloodstream-otel /usr/local/bin/bloodstream-otel
 
 EXPOSE 4318
 
@@ -68,7 +88,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # cleanly to the OS under concurrent worker load.
 ENV MALLOC_ARENA_MAX=2
 
-COPY --from=build /out/bloodstream-prw /usr/local/bin/bloodstream-prw
+COPY --from=build-prw /out/bloodstream-prw /usr/local/bin/bloodstream-prw
 RUN ln -s /usr/local/bin/bloodstream-prw /usr/local/bin/bloodstream
 
 USER 65532:65532
