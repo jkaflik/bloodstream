@@ -854,6 +854,24 @@ priv fn copy_row_attr_range_csr(
     added
 }
 
+priv fn copy_u64_csr_range(
+    src_offsets: [u32],
+    src_vals: [u64],
+    row: u64,
+    mut dst_offsets: Vec<u32>,
+    mut dst_vals: Vec<u64>,
+) {
+    let start: u64 = if row == 0u64 || row >= src_offsets.len() { 0u64 } else { src_offsets[row - 1u64].to_u64() }
+    let end: u64 = if row >= src_offsets.len() { 0u64 } else { src_offsets[row].to_u64() }
+    assert (end - start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst_vals.len())
+    let i: u64 = start
+    while i < end {
+        dst_vals.push(src_vals[i])
+        i += 1u64
+    }
+    dst_offsets.push(dst_vals.len().to_u32())
+}
+
 priv fn copy_row_scalars_and_dists(
     src: bs_core.MetricBatch,
     row: u64,
@@ -913,6 +931,33 @@ priv fn copy_row_scalars_and_dists(
         ei += 1u64
     }
     dst.hist_bound_offsets.push(dst.hist_explicit_bounds.len().to_u32())
+
+    dst.exp_hist_counts.push(src.exp_hist_counts[row])
+    dst.exp_hist_sums.push(src.exp_hist_sums[row])
+    dst.exp_hist_has_sum.push(src.exp_hist_has_sum[row])
+    dst.exp_hist_mins.push(src.exp_hist_mins[row])
+    dst.exp_hist_has_min.push(src.exp_hist_has_min[row])
+    dst.exp_hist_maxs.push(src.exp_hist_maxs[row])
+    dst.exp_hist_has_max.push(src.exp_hist_has_max[row])
+    dst.exp_hist_scales.push(src.exp_hist_scales[row])
+    dst.exp_hist_zero_counts.push(src.exp_hist_zero_counts[row])
+    dst.exp_hist_zero_thresholds.push(src.exp_hist_zero_thresholds[row])
+    dst.exp_hist_pos_offsets.push(src.exp_hist_pos_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_pos_bucket_offsets.view_of(),
+        src.exp_hist_pos_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_pos_bucket_offsets,
+        mut dst.exp_hist_pos_bucket_counts,
+    )
+    dst.exp_hist_neg_offsets.push(src.exp_hist_neg_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_neg_bucket_offsets.view_of(),
+        src.exp_hist_neg_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_neg_bucket_offsets,
+        mut dst.exp_hist_neg_bucket_counts,
+    )
 
     dst.summary_counts.push(src.summary_counts[row])
     dst.summary_sums.push(src.summary_sums[row])
@@ -1198,10 +1243,12 @@ priv fn parse_metric_kind(s: str, ctx: str) -> bs_core.MetricKind fails { Transf
         .Sum
     } else if low == "histogram" {
         .Histogram
+    } else if low == "exponential_histogram" || low == "exp_histogram" {
+        .ExponentialHistogram
     } else if low == "summary" {
         .Summary
     } else {
-        fail transform_err("invalid $ctx '$s': expected gauge, sum, histogram, or summary")
+        fail transform_err("invalid $ctx '$s': expected gauge, sum, histogram, exponential_histogram, or summary")
     }
 }
 

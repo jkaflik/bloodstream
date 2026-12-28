@@ -382,6 +382,92 @@ pub fn MetricsHandler.close(move h: MetricsHandler) {
     pm.close()
 }
 
+priv struct SubmitOutcome {
+    status: u16
+    msg: str
+}
+
+/// Shared admission, backpressure, and durable-spool acknowledgement path used
+/// by both OTLP/HTTP (`/v1/metrics`) and OTLP/gRPC (`MetricsService/Export`).
+priv fn submit_metric_batch_to_ingest(
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    pm: MetricsTelemetry,
+    source: str,
+    move batch: bs_core.MetricBatch,
+) -> SubmitOutcome {
+    let count: u64 = batch.len()
+    if count == 0u64 {
+        return SubmitOutcome { status: 200u16, msg: "" }
+    }
+    let batch_bytes: u64 = std.num.max<u64>(batch.allocated_bytes(), batch.expanded_bytes())
+    if batch_bytes > MAX_INGEST_QUEUED_BYTES {
+        return SubmitOutcome {
+            status: 413u16
+            msg: "decoded OTLP metrics batch exceeds ingest memory limit"
+        }
+    }
+    if !try_reserve_queue_bytes(queued_bytes, batch_bytes) {
+        return SubmitOutcome {
+            status: 429u16
+            msg: "metrics ingest memory budget exceeded"
+        }
+    }
+    let reply_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+    let reply_sink: std.sync.Sink<u16> = reply_ch.sink()
+    match ingest_sink.try_send(IngestMsg {
+        batch: move batch
+        bytes: batch_bytes
+        ack: move reply_sink
+    }) {
+        .Ok(()) => {
+            let status: u16 = match (try reply_ch.recv()) {
+                .Ok(code) => code,
+                .Err(_) => 503u16,
+            }
+            std.sync.Channel.release<u16>(move reply_ch)
+            if status == 200u16 {
+                pm.record_received(source, count)
+                return SubmitOutcome { status: 200u16, msg: "" }
+            }
+            if status == 413u16 {
+                return SubmitOutcome {
+                    status: 413u16
+                    msg: "encoded OTLP metrics batch exceeds spool quota"
+                }
+            }
+            if status == 503u16 {
+                return SubmitOutcome {
+                    status: 503u16
+                    msg: "durable metrics spool full"
+                }
+            }
+            SubmitOutcome {
+                status: 500u16
+                msg: "failed to persist OTLP metrics to spool"
+            }
+        },
+        .Err(std.sync.SendError.Full { item }) => {
+            release_ingest_msg(move item)
+            std.sync.Channel.release<u16>(move reply_ch)
+            release_queue_bytes(queued_bytes, batch_bytes)
+            SubmitOutcome {
+                status: 429u16
+                msg: "metrics ingest queue full"
+            }
+        },
+        .Err(std.sync.SendError.Closed { item }) => {
+            release_ingest_msg(move item)
+            std.sync.Channel.release<u16>(move reply_ch)
+            release_queue_bytes(queued_bytes, batch_bytes)
+            SubmitOutcome {
+                status: 503u16
+                msg: "metrics ingest shutting down"
+            }
+        },
+    }
+}
+
 /// Dispatches an HTTP request to `/healthz`, `/readyz`, `/metrics`, or `/v1/metrics`.
 pub fn MetricsHandler.dispatch(
     h: MetricsHandler,
@@ -439,61 +525,22 @@ pub fn MetricsHandler.dispatch(
                 return http.Response.text(status_code, "${msg}\n")
             },
             .Ok(batch) => {
-                let count: u64 = batch.len()
-                if count == 0u64 {
+                let outcome: SubmitOutcome = submit_metric_batch_to_ingest(
+                    h.ingest_sink,
+                    h.queued_bytes,
+                    h.pm,
+                    "otlp",
+                    move batch,
+                )
+                if outcome.status == 200u16 {
                     return http.Response.bytes(200u16, [])
                         .with_header("Content-Type", "application/x-protobuf")
                 }
-                let batch_bytes: u64 = std.num.max<u64>(batch.allocated_bytes(), batch.expanded_bytes())
-                if batch_bytes > MAX_INGEST_QUEUED_BYTES {
-                    return http.Response.text(413u16, "decoded OTLP metrics batch exceeds ingest memory limit\n")
-                }
-                if !try_reserve_queue_bytes(h.queued_bytes, batch_bytes) {
-                    return http.Response.text(429u16, "metrics ingest memory budget exceeded\n")
+                if outcome.status == 429u16 || outcome.status == 503u16 {
+                    return http.Response.text(outcome.status, "${outcome.msg}\n")
                         .with_header("Retry-After", "1")
                 }
-                let reply_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
-                let reply_sink: std.sync.Sink<u16> = reply_ch.sink()
-                match h.ingest_sink.try_send(IngestMsg {
-                    batch: move batch
-                    bytes: batch_bytes
-                    ack: move reply_sink
-                }) {
-                    .Ok(()) => {
-                        let status: u16 = match (try reply_ch.recv()) {
-                            .Ok(code) => code,
-                            .Err(_) => 503u16,
-                        }
-                        std.sync.Channel.release<u16>(move reply_ch)
-                        if status == 200u16 {
-                            h.pm.record_received("otlp", count)
-                            return http.Response.bytes(200u16, [])
-                                .with_header("Content-Type", "application/x-protobuf")
-                        }
-                        if status == 413u16 {
-                            return http.Response.text(413u16, "encoded OTLP metrics batch exceeds spool quota\n")
-                        }
-                        if status == 503u16 {
-                            return http.Response.text(503u16, "durable metrics spool full\n")
-                                .with_header("Retry-After", "1")
-                        }
-                        return http.Response.text(500u16, "failed to persist OTLP metrics to spool\n")
-                    },
-                    .Err(std.sync.SendError.Full { item }) => {
-                        release_ingest_msg(move item)
-                        std.sync.Channel.release<u16>(move reply_ch)
-                        release_queue_bytes(h.queued_bytes, batch_bytes)
-                        return http.Response.text(429u16, "metrics ingest queue full\n")
-                            .with_header("Retry-After", "1")
-                    },
-                    .Err(std.sync.SendError.Closed { item }) => {
-                        release_ingest_msg(move item)
-                        std.sync.Channel.release<u16>(move reply_ch)
-                        release_queue_bytes(h.queued_bytes, batch_bytes)
-                        return http.Response.text(503u16, "metrics ingest shutting down\n")
-                            .with_header("Retry-After", "1")
-                    },
-                }
+                return http.Response.text(outcome.status, "${outcome.msg}\n")
             },
         }
     }
@@ -847,10 +894,32 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
             return 1u8
         },
     }
+    let grpc_listener: Option<std.os.Fd> = if cfg.grpc_enabled {
+        let g_res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(listen_ip), cfg.grpc_port),
+                std.sys.ListenOptions { backlog: 128 },
+            )?
+        }
+        match move g_res {
+            .Ok(gfd) => Option.Some(move gfd),
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("bloodstream-metrics: gRPC listen failed: ${err.kind}")
+                return 1u8
+            },
+        }
+    } else {
+        Option.None
+    }
     let signals: std.sys.SignalWatcher = try {
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
     } catch {
         err => {
+            match move grpc_listener {
+                .Some(gfd) => std.sys.Net.close_quiet(move gfd),
+                .None => (),
+            }
             std.sys.Net.close_quiet(move listener)
             std.sys.Stdio.eprintln("bloodstream-metrics: signal setup failed: ${err.kind}")
             return 1u8
@@ -864,9 +933,15 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
         .with_max_idle_per_host(std.num.max<u64>(cfg.workers * 2u64, 4u64))
         .with_max_idle_total(std.num.max<u64>(cfg.workers * 2u64, 4u64))
 
-    std.sys.Stdio.eprintln(
-        "bloodstream-metrics: listening on ${cfg.listen_addr}:${cfg.listen_port} routes=${route_names.len()} pipelines=${cfg.pipelines.len()} spool_recovered_bytes=${init_stats.total_bytes}",
-    )
+    if cfg.grpc_enabled {
+        std.sys.Stdio.eprintln(
+            "bloodstream-metrics: listening on ${cfg.listen_addr}:${cfg.listen_port} (HTTP) and ${cfg.listen_addr}:${cfg.grpc_port} (gRPC) routes=${route_names.len()} pipelines=${cfg.pipelines.len()} spool_recovered_bytes=${init_stats.total_bytes}",
+        )
+    } else {
+        std.sys.Stdio.eprintln(
+            "bloodstream-metrics: listening on ${cfg.listen_addr}:${cfg.listen_port} (HTTP, gRPC disabled) routes=${route_names.len()} pipelines=${cfg.pipelines.len()} spool_recovered_bytes=${init_stats.total_bytes}",
+        )
+    }
 
     let exit_code: u8 = 0u8
     let shared_engine = std.sync.Shared.new_mutex(move engine)
@@ -885,6 +960,23 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
         let ingest_ch: std.sync.Channel<IngestMsg> = std.sync.Channel.new<IngestMsg>(16u64)
         let ingest_sink: std.sync.Sink<IngestMsg> = ingest_ch.sink()
         let handler_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+        let grpc_fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        let grpc_active: bool = match move grpc_listener {
+            .Some(gfd) => {
+                match grpc_fd_ch.try_send(move gfd) {
+                    .Ok(()) => true,
+                    .Err(std.sync.SendError.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        false
+                    },
+                    .Err(std.sync.SendError.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        false
+                    },
+                }
+            },
+            .None => false,
+        }
 
         scope {
             let ingest_task = fork {
@@ -918,6 +1010,33 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
                 w += 1u64
             }
 
+            let grpc_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if grpc_active {
+                let g_max_conns: u64 = cfg.grpc_max_conns
+                let g_max_body: u64 = cfg.max_body_bytes
+                let gt = fork {
+                    let g_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+                    let g_queued: std.sync.Shared<std.sync.Atomic<u64>> = queued_bytes.share()
+                    let g_stop: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+                    let g_pm: MetricsTelemetry = pm.share()
+                    run_grpc_server_from_ch(
+                        grpc_fd_ch,
+                        g_max_conns,
+                        g_max_body,
+                        g_sink,
+                        g_queued,
+                        g_stop,
+                        g_pm,
+                    )
+                    g_pm.close()
+                    g_sink.release()
+                    std.sync.Shared.release_atomic<u64>(move g_queued)
+                    std.sync.Shared.release_atomic<bool>(move g_stop)
+                }
+                Option.Some(move gt)
+            } else {
+                Option.None
+            }
+
             let handler: MetricsHandler = MetricsHandler.new(
                 move handler_sink,
                 queued_bytes.share(),
@@ -948,6 +1067,13 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
             std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
             handler.close()
 
+            match move grpc_task {
+                .Some(gt) => {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move gt)
+                },
+                .None => (),
+            }
+
             ingest_sink.close()
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move ingest_task)
 
@@ -959,6 +1085,7 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
             )
         }
 
+        drain_fd_channel(move grpc_fd_ch)
         ingest_sink.release()
         release_ingest_channel(move ingest_ch)
     }

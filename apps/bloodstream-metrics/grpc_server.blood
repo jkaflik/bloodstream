@@ -1,0 +1,885 @@
+/// OTLP/gRPC (`MetricsService/Export`) server running over HTTP/2 (`h2c`) with
+/// bounded concurrency, bounded message framing, deadline enforcement, and
+/// graceful shutdown.
+///
+/// Note on `grpc.ServerHandler`: the trait carries an implicit `Self: std.Discard`
+/// bound and `grpc.ServerConnection.close` drops the handler without a cleanup
+/// hook, so handlers holding linear `std.sync.Sink`, `std.sync.Shared`, or
+/// `MetricsTelemetry` handles cannot be stored inside `ServerConnection` without
+/// leaking references. This module drives `http.H2Socket` directly using `grpc`'s
+/// public wire helpers (`parse_request_headers`, `Deframer`, `response_headers`,
+/// `frame_message`, `response_trailers`, `trailers_only_headers`) so every linear
+/// handle is explicitly owned and released on connection exit.
+namespace bloodstream_metrics
+
+/// Full gRPC method path for OTLP MetricsService Export.
+pub const OTLP_GRPC_METRICS_PATH: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+
+priv const GRPC_POLL_SLICE_NS: u64 = 100_000_000u64
+priv const GRPC_SEND_LIMIT_BYTES: u64 = 65_536u64
+priv const GRPC_LISTENER_TOKEN_RAW: u64 = 1u64
+priv const GRPC_MAX_STREAMS_PER_CONN: u32 = 32u32
+priv const GRPC_DEFAULT_CALL_DEADLINE_NS: u64 = 30_000_000_000u64
+priv const GRPC_MAX_CONN_BUFFERED_BYTES: u64 = 33_554_432u64
+
+priv struct ActiveGrpcCall {
+    deframer: grpc.Deframer
+    seen_message: bool
+    headers_sent: bool
+    deadline_ns: u64
+    finished: bool
+    buffered_bytes: u64
+}
+
+priv fn grpc_envelope_limits(max_body_bytes: u64) -> grpc.EnvelopeLimits {
+    grpc.EnvelopeLimits {
+        max_recv_message_bytes: std.num.min<u64>(max_body_bytes, MAX_OTLP_DECODED_BYTES)
+        max_send_message_bytes: GRPC_SEND_LIMIT_BYTES
+    }
+}
+
+priv fn grpc_conn_max_buffered(max_decoded_bytes: u64) -> u64 {
+    std.num.min<u64>(
+        std.u64.saturating_mul(max_decoded_bytes, 2u64),
+        GRPC_MAX_CONN_BUFFERED_BYTES,
+    )
+}
+
+priv fn grpc_resolve_call_deadline_ns(timeout_ns: Option<u64>, now_ns: u64) -> Option<u64> {
+    match timeout_ns {
+        .Some(ns) => {
+            if ns == 0u64 {
+                Option.None
+            } else {
+                Option.Some(std.u64.saturating_add(now_ns, ns))
+            }
+        },
+        .None => Option.Some(std.u64.saturating_add(now_ns, GRPC_DEFAULT_CALL_DEADLINE_NS)),
+    }
+}
+
+priv fn grpc_normalize_deframer_status(move st: grpc.Status) -> grpc.Status {
+    if st.code == grpc.Code.Internal {
+        grpc.Status { code: grpc.Code.InvalidArgument, ..move st }
+    } else {
+        move st
+    }
+}
+
+priv fn grpc_remove_call(
+    mut calls: Map<u32, ActiveGrpcCall>,
+    stream: u32,
+    mut conn_buffered: u64,
+) -> Option<ActiveGrpcCall> {
+    match move calls.remove(stream) {
+        .Some(call) => {
+            conn_buffered = std.u64.saturating_sub(conn_buffered, call.buffered_bytes)
+            Option.Some(move call)
+        },
+        .None => Option.None,
+    }
+}
+
+priv fn grpc_status_from_decode_err(err: bs_otel.OtlpDecodeError) -> grpc.Status {
+    if err.status_code == 413u16 {
+        grpc.Status.resource_exhausted(err.msg)
+    } else {
+        grpc.Status.invalid_argument(err.msg)
+    }
+}
+
+priv fn grpc_status_from_submit(outcome: SubmitOutcome) -> grpc.Status {
+    if outcome.status == 413u16 || outcome.status == 429u16 {
+        grpc.Status.resource_exhausted(outcome.msg)
+    } else if outcome.status == 503u16 {
+        grpc.Status.unavailable(outcome.msg)
+    } else if outcome.status == 400u16 {
+        grpc.Status.invalid_argument(outcome.msg)
+    } else {
+        grpc.Status.internal(outcome.msg)
+    }
+}
+
+priv fn grpc_call_deadline_expired(deadline_ns: u64, now_ns: u64) -> bool {
+    deadline_ns > 0u64 && now_ns >= deadline_ns
+}
+
+priv fn grpc_send_status(
+    mut socket: http.H2Socket,
+    stream: u32,
+    headers_sent: bool,
+    status: grpc.Status,
+) -> bool {
+    let res: Result<(), http.H2Error> = try {
+        if headers_sent {
+            socket.send_trailers(stream, grpc.response_trailers(status, grpc.Metadata.new()))?
+        } else {
+            socket.send_headers(stream, grpc.trailers_only_headers(status, grpc.Metadata.new()), true)?
+        }
+    }
+    match res {
+        .Ok(()) => true,
+        .Err(http.H2Error { stream: err_stream, .. }) => err_stream != 0u32,
+    }
+}
+
+priv fn grpc_send_empty_ok(
+    mut socket: http.H2Socket,
+    stream: u32,
+    headers_sent: bool,
+    limits: grpc.EnvelopeLimits,
+) -> bool {
+    if !headers_sent {
+        let fast_res: Result<bool, http.H2Error> = try {
+            socket.send_grpc_ok(stream, [])?
+        }
+        match fast_res {
+            .Ok(true) => return true,
+            .Ok(false) => (),
+            .Err(http.H2Error { stream: err_stream, .. }) => return err_stream != 0u32,
+        }
+    }
+    let slow_res: Result<(), http.H2Error> = try {
+        if !headers_sent {
+            socket.send_headers(
+                stream,
+                grpc.response_headers(grpc.Compression.Identity, grpc.Metadata.new()),
+                false,
+            )?
+        }
+        let frame_res: Result<Vec<u8>, grpc.Status> = try {
+            grpc.frame_message([], grpc.Compression.Identity, limits)?
+        }
+        match move frame_res {
+            .Ok(frame) => {
+                socket.send_data(stream, frame.view_of(), false)?
+                socket.send_trailers(
+                    stream,
+                    grpc.response_trailers(grpc.Status.ok(), grpc.Metadata.new()),
+                )?
+            },
+            .Err(st) => {
+                socket.send_trailers(stream, grpc.response_trailers(st, grpc.Metadata.new()))?
+            },
+        }
+    }
+    match slow_res {
+        .Ok(()) => true,
+        .Err(http.H2Error { stream: err_stream, .. }) => err_stream != 0u32,
+    }
+}
+
+priv fn grpc_reset_if_open(
+    mut socket: http.H2Socket,
+    stream: u32,
+    conn_ok: bool,
+    end_stream: bool,
+    code: http.H2Code,
+) -> bool {
+    if conn_ok && !end_stream {
+        socket.reset(stream, code)
+    }
+    conn_ok
+}
+
+priv fn grpc_send_status_and_reset(
+    mut socket: http.H2Socket,
+    stream: u32,
+    headers_sent: bool,
+    end_stream: bool,
+    status: grpc.Status,
+) -> bool {
+    let reset_code: http.H2Code = if status.code == grpc.Code.Ok {
+        http.H2Code.NoError
+    } else {
+        http.H2Code.Cancel
+    }
+    let conn_ok: bool = grpc_send_status(mut socket, stream, headers_sent, status)
+    grpc_reset_if_open(mut socket, stream, conn_ok, end_stream, reset_code)
+}
+
+priv fn grpc_send_empty_ok_and_reset(
+    mut socket: http.H2Socket,
+    stream: u32,
+    headers_sent: bool,
+    end_stream: bool,
+    limits: grpc.EnvelopeLimits,
+) -> bool {
+    let conn_ok: bool = grpc_send_empty_ok(mut socket, stream, headers_sent, limits)
+    grpc_reset_if_open(mut socket, stream, conn_ok, end_stream, http.H2Code.NoError)
+}
+
+priv fn grpc_handle_headers(
+    mut socket: http.H2Socket,
+    mut calls: Map<u32, ActiveGrpcCall>,
+    stream: u32,
+    headers: Vec<http.H2Field>,
+    end_stream: bool,
+    limits: grpc.EnvelopeLimits,
+) -> bool needs { std.sys.Clock } {
+    let parsed: Result<grpc.RequestHead, grpc.Status> = try {
+        grpc.parse_request_headers(headers)?
+    }
+    let head: grpc.RequestHead = match move parsed {
+        .Ok(h) => h,
+        .Err(st) => return grpc_send_status_and_reset(mut socket, stream, false, end_stream, st),
+    }
+    if head.path != OTLP_GRPC_METRICS_PATH {
+        return grpc_send_status_and_reset(
+            mut socket,
+            stream,
+            false,
+            end_stream,
+            grpc.Status.unimplemented("unsupported gRPC method"),
+        )
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = match grpc_resolve_call_deadline_ns(head.timeout_ns, now_ns) {
+        .Some(dl) => dl,
+        .None => return grpc_send_status_and_reset(
+            mut socket,
+            stream,
+            false,
+            end_stream,
+            grpc.Status.deadline_exceeded("deadline exceeded"),
+        ),
+    }
+    if end_stream {
+        return grpc_send_empty_ok(mut socket, stream, false, limits)
+    }
+    if socket.expects_continue(stream) {
+        let cont_res: Result<(), http.H2Error> = try {
+            socket.send_continue(stream)?
+        }
+        if cont_res is .Err(http.H2Error { stream: err_stream, .. }) && err_stream == 0u32 {
+            return false
+        }
+    }
+    let deframer: grpc.Deframer = grpc.Deframer.new(head.encoding, limits)
+    calls.insert(
+        stream,
+        ActiveGrpcCall {
+            deframer: deframer
+            seen_message: false
+            headers_sent: false
+            deadline_ns: deadline_ns
+            finished: false
+            buffered_bytes: 0u64
+        },
+    )
+    true
+}
+
+priv fn grpc_process_unary_payload(
+    mut socket: http.H2Socket,
+    stream: u32,
+    mut call: ActiveGrpcCall,
+    payload: [u8],
+    end_stream: bool,
+    limits: grpc.EnvelopeLimits,
+    max_decoded_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    pm: MetricsTelemetry,
+) -> bool {
+    call.finished = true
+    let decoded: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> = try {
+        bs_otel.decode_otlp_metrics_protobuf(payload, 50_000u64, max_decoded_bytes, 0i64)?
+    }
+    match move decoded {
+        .Err(err) => {
+            grpc_send_status_and_reset(
+                mut socket,
+                stream,
+                call.headers_sent,
+                end_stream,
+                grpc_status_from_decode_err(err),
+            )
+        },
+        .Ok(batch) => {
+            if batch.is_empty() {
+                return grpc_send_empty_ok_and_reset(mut socket, stream, call.headers_sent, end_stream, limits)
+            }
+            let outcome: SubmitOutcome = submit_metric_batch_to_ingest(
+                ingest_sink,
+                queued_bytes,
+                pm,
+                "otlp_grpc",
+                move batch,
+            )
+            if outcome.status == 200u16 {
+                grpc_send_empty_ok_and_reset(mut socket, stream, call.headers_sent, end_stream, limits)
+            } else {
+                grpc_send_status_and_reset(
+                    mut socket,
+                    stream,
+                    call.headers_sent,
+                    end_stream,
+                    grpc_status_from_submit(outcome),
+                )
+            }
+        },
+    }
+}
+
+priv fn grpc_handle_data(
+    mut socket: http.H2Socket,
+    mut calls: Map<u32, ActiveGrpcCall>,
+    mut conn_buffered: u64,
+    conn_max_buffered: u64,
+    stream: u32,
+    bytes: Vec<u8>,
+    end_stream: bool,
+    limits: grpc.EnvelopeLimits,
+    max_decoded_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    pm: MetricsTelemetry,
+) -> bool needs { std.sys.Clock } {
+    let received: u64 = bytes.len()
+    let .Some(call) = grpc_remove_call(mut calls, stream, mut conn_buffered) else {
+        if !end_stream {
+            socket.reset(stream, http.H2Code.Cancel)
+        }
+        return true
+    }
+    if grpc_call_deadline_expired(call.deadline_ns, std.sys.Clock.now()) {
+        return grpc_send_status_and_reset(
+            mut socket,
+            stream,
+            call.headers_sent,
+            end_stream,
+            grpc.Status.deadline_exceeded("deadline exceeded"),
+        )
+    }
+    let next_call_buffered: u64 = std.u64.saturating_add(call.buffered_bytes, received)
+    let next_conn_buffered: u64 = std.u64.saturating_add(conn_buffered, next_call_buffered)
+    if next_conn_buffered > conn_max_buffered {
+        return grpc_send_status_and_reset(
+            mut socket,
+            stream,
+            call.headers_sent,
+            end_stream,
+            grpc.Status.resource_exhausted("connection receive buffer limit exceeded"),
+        )
+    }
+    if !end_stream && received > 0u64 {
+        let rel_res: Result<(), http.H2Error> = try {
+            socket.release_stream_capacity(stream, received)?
+        }
+        if rel_res is .Err(http.H2Error { code, stream: err_stream }) {
+            if err_stream == 0u32 {
+                return false
+            }
+            socket.reset(stream, code)
+            return true
+        }
+    }
+
+    let payloads: Vec<Vec<u8>> = []
+    let fed: Result<(), grpc.Status> = try {
+        call.deframer.feed(bytes.view_of(), mut payloads)?
+    }
+    if fed is .Err(st) {
+        return grpc_send_status_and_reset(
+            mut socket,
+            stream,
+            call.headers_sent,
+            end_stream,
+            grpc_normalize_deframer_status(move st),
+        )
+    }
+
+    let conn_ok: bool = true
+    let i: u64 = 0u64
+    while i < payloads.len() {
+        if call.finished {
+            break
+        }
+        if call.seen_message {
+            call.finished = true
+            conn_ok = grpc_send_status_and_reset(
+                mut socket,
+                stream,
+                call.headers_sent,
+                end_stream,
+                grpc.Status.invalid_argument("unary call accepts at most one message"),
+            )
+            break
+        }
+        call.seen_message = true
+        conn_ok = grpc_process_unary_payload(
+            mut socket,
+            stream,
+            mut call,
+            payloads[i].view_of(),
+            end_stream,
+            limits,
+            max_decoded_bytes,
+            ingest_sink,
+            queued_bytes,
+            pm,
+        )
+        i += 1u64
+    }
+    if !conn_ok {
+        return false
+    }
+    if !call.finished {
+        if end_stream {
+            let fin: Result<(), grpc.Status> = try {
+                call.deframer.finish()?
+            }
+            match fin {
+                .Err(st) => {
+                    return grpc_send_status(
+                        mut socket,
+                        stream,
+                        call.headers_sent,
+                        grpc_normalize_deframer_status(move st),
+                    )
+                },
+                .Ok(()) => {
+                    if !call.seen_message {
+                        return grpc_send_empty_ok(mut socket, stream, call.headers_sent, limits)
+                    }
+                },
+            }
+        } else {
+            call.buffered_bytes = next_call_buffered
+            conn_buffered = next_conn_buffered
+            calls.insert(stream, call)
+        }
+    }
+    true
+}
+
+priv fn grpc_handle_trailers(
+    mut socket: http.H2Socket,
+    mut calls: Map<u32, ActiveGrpcCall>,
+    mut conn_buffered: u64,
+    stream: u32,
+    limits: grpc.EnvelopeLimits,
+) -> bool {
+    let .Some(call) = grpc_remove_call(mut calls, stream, mut conn_buffered) else {
+        return true
+    }
+    if call.finished {
+        return true
+    }
+    let fin: Result<(), grpc.Status> = try {
+        call.deframer.finish()?
+    }
+    match fin {
+        .Err(st) => {
+            grpc_send_status(
+                mut socket,
+                stream,
+                call.headers_sent,
+                grpc_normalize_deframer_status(move st),
+            )
+        },
+        .Ok(()) => {
+            if !call.seen_message {
+                grpc_send_empty_ok(mut socket, stream, call.headers_sent, limits)
+            } else {
+                true
+            }
+        },
+    }
+}
+
+priv fn grpc_expire_due_calls(
+    mut socket: http.H2Socket,
+    mut calls: Map<u32, ActiveGrpcCall>,
+    mut conn_buffered: u64,
+    now_ns: u64,
+) -> bool {
+    if calls.is_empty() {
+        return true
+    }
+    let expired: Vec<u32> = []
+    let keys: [u32] = calls.keys_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let sid: u32 = keys[i]
+        if calls.get_view(sid) is .Some(c) && grpc_call_deadline_expired(c.deadline_ns, now_ns) {
+            expired.push(sid)
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < expired.len() {
+        let sid: u32 = expired[j]
+        if grpc_remove_call(mut calls, sid, mut conn_buffered) is .Some(c) && !c.finished {
+            let ok: bool = grpc_send_status_and_reset(
+                mut socket,
+                sid,
+                c.headers_sent,
+                false,
+                grpc.Status.deadline_exceeded("deadline exceeded"),
+            )
+            if !ok {
+                return false
+            }
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn grpc_h2_config(max_body_bytes: u64) -> http.H2Config {
+    let base: http.H2Config = http.H2Config.streaming()
+    let body_cap: u64 = std.num.max<u64>(base.max_body, std.u64.saturating_add(max_body_bytes, 5u64))
+    let buf_cap: u64 = std.num.max<u64>(base.max_buffered, std.u64.saturating_add(max_body_bytes, 65_536u64))
+    http.H2Config {
+        max_streams: GRPC_MAX_STREAMS_PER_CONN
+        max_body: body_cap
+        max_buffered: buf_cap
+        ..base
+    }
+}
+
+priv fn send_fd_channel(move fd: std.os.Fd) -> std.sync.Channel<std.os.Fd> needs { std.sys.Net } {
+    let ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+    match ch.try_send(move fd) {
+        .Ok(()) => (),
+        .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item),
+        .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item),
+    }
+    ch
+}
+
+priv fn drain_fd_channel(move ch: std.sync.Channel<std.os.Fd>) needs { std.sys.Net } {
+    let items: Vec<std.os.Fd> = std.sync.Channel.into_vec<std.os.Fd>(move ch)
+    std.Vec.drain_with<std.os.Fd>(move items, |move fd| {
+        std.sys.Net.close_quiet(move fd)
+    })
+}
+
+priv fn run_grpc_conn_from_ch(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    max_body_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn_fd: std.os.Fd = match (try conn_ch.recv()) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    run_grpc_conn(move conn_fd, max_body_bytes, ingest_sink, queued_bytes, stop_flag, pm)
+}
+
+priv fn run_grpc_conn(
+    move conn_fd: std.os.Fd,
+    max_body_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let h2_res: Result<http.H2Socket, http.FetchError> = try {
+        http.H2Socket.accept(move conn_fd, grpc_h2_config(max_body_bytes))?
+    }
+    let socket: http.H2Socket = match move h2_res {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let limits: grpc.EnvelopeLimits = grpc_envelope_limits(max_body_bytes)
+    let max_decoded_bytes: u64 = std.num.min<u64>(
+        std.u64.saturating_mul(max_body_bytes, 2u64),
+        MAX_OTLP_DECODED_BYTES,
+    )
+    let conn_max_buffered: u64 = grpc_conn_max_buffered(max_decoded_bytes)
+    let conn_buffered: u64 = 0u64
+    let calls: Map<u32, ActiveGrpcCall> = Map.new()
+    let conn_open: bool = true
+    let draining: bool = false
+
+    while conn_open && !is_stopping(stop_flag) {
+        let now_ns: u64 = std.sys.Clock.now()
+        if !grpc_expire_due_calls(mut socket, mut calls, mut conn_buffered, now_ns) {
+            break
+        }
+        if draining && calls.is_empty() {
+            break
+        }
+        let deadline: u64 = std.u64.saturating_add(now_ns, GRPC_POLL_SLICE_NS)
+        let polled_res: Result<http.H2Poll, http.H2Error> = try {
+            try {
+                socket.poll_stream(deadline)?
+            } catch {
+                http.H2Error { stream, code } => fail http.H2Error { stream: stream, code: code },
+                _ => fail http.H2Error { stream: 0u32, code: http.H2Code.Internal },
+            }
+        }
+        match move polled_res {
+            .Err(http.H2Error { stream, .. }) => {
+                if stream != 0u32 {
+                    let _ = grpc_remove_call(mut calls, stream, mut conn_buffered)
+                } else {
+                    conn_open = false
+                }
+            },
+            .Ok(.Progress) => (),
+            .Ok(.Timeout) => (),
+            .Ok(.Eof) => {
+                conn_open = false
+            },
+            .Ok(.Event(ev)) => {
+                match move ev {
+                    .Headers { stream, headers, end_stream } => {
+                        conn_open = grpc_handle_headers(mut socket, mut calls, stream, headers, end_stream, limits)
+                    },
+                    .Data { stream, bytes, end_stream } => {
+                        conn_open = grpc_handle_data(
+                            mut socket,
+                            mut calls,
+                            mut conn_buffered,
+                            conn_max_buffered,
+                            stream,
+                            bytes,
+                            end_stream,
+                            limits,
+                            max_decoded_bytes,
+                            ingest_sink,
+                            queued_bytes,
+                            pm,
+                        )
+                    },
+                    .Trailers { stream, .. } => {
+                        conn_open = grpc_handle_trailers(mut socket, mut calls, mut conn_buffered, stream, limits)
+                    },
+                    .Informational { .. } => (),
+                    .Reset { stream, .. } => {
+                        let _ = grpc_remove_call(mut calls, stream, mut conn_buffered)
+                    },
+                    .GoAway { .. } => {
+                        draining = true
+                        socket.drain()
+                    },
+                }
+            },
+        }
+        if draining && calls.is_empty() {
+            conn_open = false
+        }
+    }
+
+    socket.drain()
+    let flush_res: Result<(), http.FetchError> = try {
+        socket.flush(std.u64.saturating_add(std.sys.Clock.now(), GRPC_POLL_SLICE_NS))?
+    }
+    match move flush_res {
+        .Ok(()) => (),
+        .Err(_) => (),
+    }
+    calls.clear()
+    conn_buffered = 0u64
+    http.H2Socket.close(move socket)
+}
+
+priv fn reap_finished_grpc_tasks(
+    done_ch: std.sync.Channel<u64>,
+    mut active_ids: Vec<u64>,
+    mut active_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>,
+) needs { std.tasks.Tasks } {
+    while true {
+        match done_ch.try_recv() {
+            .Ok(done_id) => {
+                let i: u64 = 0u64
+                while i < active_ids.len() {
+                    if active_ids[i] == done_id {
+                        match (try active_ids.swap_remove(i)) {
+                            .Ok(_) => (),
+                            .Err(_) => break,
+                        }
+                        match (try active_tasks.swap_remove(i)) {
+                            .Ok(t) => {
+                                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+                            },
+                            .Err(_) => (),
+                        }
+                        break
+                    }
+                    i += 1u64
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Runs the OTLP/gRPC server on a listener transferred through `listener_ch`
+/// until `stop_flag` is set, enforcing `max_conns` concurrent connections with
+/// bounded task-slot reuse. Always closes the listener before returning.
+priv fn run_grpc_server_from_ch(
+    listener_ch: std.sync.Channel<std.os.Fd>,
+    max_conns: u64,
+    max_body_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let listener: std.os.Fd = match (try listener_ch.recv()) {
+        .Ok(fd) => move fd,
+        .Err(_) => return,
+    }
+    run_grpc_server_on_listener(
+        move listener,
+        max_conns,
+        max_body_bytes,
+        ingest_sink,
+        queued_bytes,
+        stop_flag,
+        pm,
+    )
+}
+
+/// Runs the OTLP/gRPC server on an already-bound listener until `stop_flag` is set,
+/// enforcing `max_conns` concurrent connections with bounded task-slot reuse.
+/// Takes ownership of `listener` and closes it before returning.
+priv fn run_grpc_server_on_listener(
+    move listener: std.os.Fd,
+    max_conns: u64,
+    max_body_bytes: u64,
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let cap: u64 = if max_conns < 1u64 { 1u64 } else { max_conns }
+    let nb_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+    }
+    if nb_res is .Err(err) {
+        std.sys.Stdio.eprintln("bloodstream-metrics: gRPC listener non-blocking setup failed: ${err.kind}")
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        std.sys.Poll.open()?
+    }
+    let poller: std.sys.Poller = match move poller_res {
+        .Ok(p) => p,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: gRPC poller open failed: ${err.kind}")
+            std.sys.Net.close_quiet(move listener)
+            return
+        },
+    }
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: GRPC_LISTENER_TOKEN_RAW },
+            std.sys.Interest.of(.Readable),
+        )?
+    }
+    if reg_res is .Err(err) {
+        std.sys.Stdio.eprintln("bloodstream-metrics: gRPC poller register failed: ${err.kind}")
+        match (try std.sys.Poll.close(mut poller)) {
+            .Ok(()) => (),
+            .Err(cerr) => {
+                std.sys.Stdio.eprintln("bloodstream-metrics: gRPC poller close warning: ${cerr.kind}")
+            },
+        }
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(cap)
+    let done_ch: std.sync.Channel<u64> = std.sync.Channel.new<u64>(cap)
+    let done_sink: std.sync.Sink<u64> = done_ch.sink()
+    let active_ids: Vec<u64> = Vec.with_capacity(cap)
+    let active_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+    let next_conn_id: u64 = 1u64
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+    scope {
+        while !is_stopping(stop_flag) {
+            let n: u64 = (try std.sys.Poll.wait(mut poller, mut events, .Some(GRPC_POLL_SLICE_NS))).ok() ?? 0u64
+            reap_finished_grpc_tasks(done_ch, mut active_ids, mut active_tasks)
+            if n == 0u64 {
+                continue
+            }
+            while !is_stopping(stop_flag) {
+                let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                    std.sys.Net.accept_nonblocking(listener)?
+                }
+                match move acc {
+                    .Ok(conn_fd) => {
+                        reap_finished_grpc_tasks(done_ch, mut active_ids, mut active_tasks)
+                        if active_ids.len() >= cap {
+                            std.sys.Net.close_quiet(move conn_fd)
+                            continue
+                        }
+                        match conn_ch.try_send(move conn_fd) {
+                            .Ok(()) => {
+                                let conn_id: u64 = next_conn_id
+                                next_conn_id = std.u64.saturating_add(next_conn_id, 1u64)
+                                let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                    let c_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+                                    let c_queued: std.sync.Shared<std.sync.Atomic<u64>> = queued_bytes.share()
+                                    let c_stop: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+                                    let c_pm: MetricsTelemetry = pm.share()
+                                    let c_done: std.sync.Sink<u64> = done_sink.share()
+                                    run_grpc_conn_from_ch(conn_ch, max_body_bytes, c_sink, c_queued, c_stop, c_pm)
+                                    c_pm.close()
+                                    c_sink.release()
+                                    std.sync.Shared.release_atomic<u64>(move c_queued)
+                                    std.sync.Shared.release_atomic<bool>(move c_stop)
+                                    let _ = c_done.try_send(conn_id)
+                                    c_done.release()
+                                }
+                                active_ids.push(conn_id)
+                                active_tasks.push_linear(move task)
+                            },
+                            .Err(std.sync.SendError.Full { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                            .Err(std.sync.SendError.Closed { item }) => {
+                                std.sys.Net.close_quiet(move item)
+                            },
+                        }
+                    },
+                    .Err(err) => {
+                        if err.kind == std.sys.IoKind.WouldBlock {
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(10i64))
+                        break
+                    },
+                }
+            }
+        }
+
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move active_tasks,
+            |move t| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+            },
+        )
+    }
+
+    drain_fd_channel(move conn_ch)
+    done_sink.close()
+    done_sink.release()
+    std.sync.Channel.release<u64>(move done_ch)
+    match (try std.sys.Poll.deregister_fd(mut poller, listener.borrow())) {
+        .Ok(()) => (),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: gRPC poller deregister warning: ${err.kind}")
+        },
+    }
+    match (try std.sys.Poll.close(mut poller)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: gRPC poller close warning: ${err.kind}")
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+}

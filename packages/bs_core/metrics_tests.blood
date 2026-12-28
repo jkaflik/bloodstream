@@ -438,8 +438,312 @@ test "MetricBatch with_capacity, freeze, clear, and byte accounting" {
     assert b.hist_explicit_bounds.len() == 0u64
     assert b.summary_quantiles.len() == 0u64
     assert b.summary_quantile_values.len() == 0u64
+    assert b.exp_hist_pos_bucket_counts.len() == 0u64
+    assert b.exp_hist_neg_bucket_counts.len() == 0u64
     assert b.res_attr_key_ids.len() == 0u64
     assert b.scope_attr_key_ids.len() == 0u64
     assert b.attr_key_ids.len() == 0u64
     assert b.allocated_bytes() > 0u64
+}
+
+priv fn build_exp_hist_batch() -> MetricBatch {
+    let b: MetricBatch = MetricBatch.new()
+    let rk: [u32] = [b.strings.intern("service.name")]
+    let rv: [u32] = [b.strings.intern("api")]
+    let sk: [u32] = [b.strings.intern("library")]
+    let sv: [u32] = [b.strings.intern("otel-exp")]
+    let ak: [u32] = [b.strings.intern("route")]
+    let av: [u32] = [b.strings.intern("/items")]
+
+    // Row 0: Non-empty pos/neg buckets, negative scale, negative pos/neg offsets, all optional fields present.
+    let m0 = MetricRowMetaIds {
+        metric_name: b.strings.intern("http.exp.duration")
+        description: b.strings.intern("Exp latency")
+        unit: b.strings.intern("ms")
+        service_name: b.strings.intern("api")
+        scope_name: b.strings.intern("http")
+        scope_version: b.strings.intern("3.0.0")
+        kind: .ExponentialHistogram
+        temporality: .Delta
+        is_monotonic: false
+        start_time_ns: 1_000i64
+        time_ns: 2_000i64
+        flags: 0u32
+        meta_expanded_bytes: 42u64
+    }
+    b.push_exp_histogram_ids(
+        m0,
+        ExpHistogramData {
+            count: 15u64
+            sum: .Some(250.5)
+            min_val: .Some(-12.5)
+            max_val: .Some(99.0)
+            scale: -2i32
+            zero_count: 3u64
+            zero_threshold: 0.001
+            pos_offset: -4i32
+            neg_offset: -7i32
+        },
+        [1u64, 4u64, 2u64],
+        [3u64, 2u64],
+        rk, rv, 3u64,
+        sk, sv, 8u64,
+        ak, av, 6u64,
+    )
+
+    // Row 1: Empty pos/neg buckets, no optional sum/min/max, positive scale, zero_threshold = 0.0.
+    let m1 = MetricRowMetaIds {
+        metric_name: b.strings.intern("http.exp.empty")
+        service_name: b.strings.intern("api")
+        kind: .ExponentialHistogram
+        temporality: .Cumulative
+        start_time_ns: 2_000i64
+        time_ns: 3_000i64
+        flags: FLAG_NO_RECORDED_VALUE
+        meta_expanded_bytes: 17u64
+    }
+    b.push_exp_histogram_ids(
+        m1,
+        ExpHistogramData {
+            count: 0u64
+            sum: .None
+            min_val: .None
+            max_val: .None
+            scale: 3i32
+            zero_count: 0u64
+            zero_threshold: 0.0
+            pos_offset: 0i32
+            neg_offset: 0i32
+        },
+        [],
+        [],
+        rk, rv, 3u64,
+        [], [], 0u64,
+        [], [], 0u64,
+    )
+
+    b
+}
+
+test "MetricBatch push_exp_histogram_ids preserves negative scale/offsets, optionals, and CSR ranges" {
+    let b: MetricBatch = build_exp_hist_batch()
+    assert b.len() == 2u64
+    assert b.count_kind(.ExponentialHistogram) == 2u64
+
+    // Row 0: populated exponential histogram.
+    assert b.kinds[0u64] == MetricKind.ExponentialHistogram
+    assert b.temporalities[0u64] == Temporality.Delta
+    assert b.metric_name(0u64) == "http.exp.duration"
+    assert b.exp_hist_counts[0u64] == 15u64
+    assert b.exp_hist_has_sum[0u64] == 1u8
+    assert b.exp_hist_sums[0u64] == 250.5
+    assert b.exp_hist_has_min[0u64] == 1u8
+    assert b.exp_hist_mins[0u64] == -12.5
+    assert b.exp_hist_has_max[0u64] == 1u8
+    assert b.exp_hist_maxs[0u64] == 99.0
+    assert b.exp_hist_scales[0u64] == -2i32
+    assert b.exp_hist_zero_counts[0u64] == 3u64
+    assert b.exp_hist_zero_thresholds[0u64] == 0.001
+    assert b.exp_hist_pos_offsets[0u64] == -4i32
+    assert b.exp_hist_neg_offsets[0u64] == -7i32
+    let (ps0, pe0) = b.exp_hist_pos_bucket_range(0u64)
+    assert (ps0, pe0) == (0u64, 3u64)
+    assert b.exp_hist_pos_bucket_counts[ps0] == 1u64
+    assert b.exp_hist_pos_bucket_counts[ps0 + 1u64] == 4u64
+    assert b.exp_hist_pos_bucket_counts[ps0 + 2u64] == 2u64
+    let (ns0, ne0) = b.exp_hist_neg_bucket_range(0u64)
+    assert (ns0, ne0) == (0u64, 2u64)
+    assert b.exp_hist_neg_bucket_counts[ns0] == 3u64
+    assert b.exp_hist_neg_bucket_counts[ns0 + 1u64] == 2u64
+    assert b.find_res_attr(0u64, "service.name") == Option.Some("api")
+    assert b.find_scope_attr(0u64, "library") == Option.Some("otel-exp")
+    assert b.find_attr(0u64, "route") == Option.Some("/items")
+
+    // Row 1: empty buckets and absent optional fields.
+    assert b.kinds[1u64] == MetricKind.ExponentialHistogram
+    assert b.temporalities[1u64] == Temporality.Cumulative
+    assert b.flags[1u64] == FLAG_NO_RECORDED_VALUE
+    assert b.exp_hist_counts[1u64] == 0u64
+    assert b.exp_hist_has_sum[1u64] == 0u8
+    assert b.exp_hist_has_min[1u64] == 0u8
+    assert b.exp_hist_has_max[1u64] == 0u8
+    assert b.exp_hist_scales[1u64] == 3i32
+    assert b.exp_hist_zero_counts[1u64] == 0u64
+    assert b.exp_hist_zero_thresholds[1u64] == 0.0
+    assert b.exp_hist_pos_offsets[1u64] == 0i32
+    assert b.exp_hist_neg_offsets[1u64] == 0i32
+    assert b.exp_hist_pos_bucket_range(1u64) == (3u64, 3u64)
+    assert b.exp_hist_neg_bucket_range(1u64) == (2u64, 2u64)
+
+    // Other CSR columns remain empty.
+    assert b.hist_bucket_counts.len() == 0u64
+    assert b.hist_explicit_bounds.len() == 0u64
+    assert b.summary_quantiles.len() == 0u64
+    assert b.exp_hist_pos_bucket_counts.len() == 3u64
+    assert b.exp_hist_neg_bucket_counts.len() == 2u64
+    assert b.exp_hist_pos_bucket_range(99u64) == (0u64, 0u64)
+    assert b.exp_hist_neg_bucket_range(99u64) == (0u64, 0u64)
+}
+
+test "MetricBatch non-exp-histogram rows add zero exp_hist CSR elements" {
+    let b: MetricBatch = build_mixed_metric_batch()
+    assert b.count_kind(.ExponentialHistogram) == 0u64
+    assert b.exp_hist_pos_bucket_counts.len() == 0u64
+    assert b.exp_hist_neg_bucket_counts.len() == 0u64
+    let r: u64 = 0u64
+    while r < b.len() {
+        assert b.exp_hist_pos_bucket_range(r) == (0u64, 0u64)
+        assert b.exp_hist_neg_bucket_range(r) == (0u64, 0u64)
+        assert b.exp_hist_counts[r] == 0u64
+        assert b.exp_hist_has_sum[r] == 0u8
+        assert b.exp_hist_has_min[r] == 0u8
+        assert b.exp_hist_has_max[r] == 0u8
+        r += 1u64
+    }
+}
+
+test "MetricBatch append_from handles exp_hist empty fast path and non-empty CSR rebasing" {
+    let src: MetricBatch = build_exp_hist_batch()
+    src.freeze()
+
+    // Empty fast path.
+    let fast_dst: MetricBatch = MetricBatch.new()
+    fast_dst.append_from(src)
+    assert fast_dst.len() == 2u64
+    assert fast_dst.count_kind(.ExponentialHistogram) == 2u64
+    assert fast_dst.exp_hist_scales[0u64] == -2i32
+    assert fast_dst.exp_hist_pos_offsets[0u64] == -4i32
+    assert fast_dst.exp_hist_neg_offsets[0u64] == -7i32
+    assert fast_dst.exp_hist_zero_thresholds[0u64] == 0.001
+    assert fast_dst.exp_hist_pos_bucket_range(0u64) == (0u64, 3u64)
+    assert fast_dst.exp_hist_neg_bucket_range(0u64) == (0u64, 2u64)
+    assert fast_dst.exp_hist_pos_bucket_range(1u64) == (3u64, 3u64)
+    assert fast_dst.exp_hist_neg_bucket_range(1u64) == (2u64, 2u64)
+    assert fast_dst.find_attr(0u64, "route") == Option.Some("/items")
+
+    // Non-empty destination with a seed exp histogram so both CSR bases are non-zero.
+    let dst: MetricBatch = MetricBatch.new()
+    let m_seed = MetricRowMetaIds {
+        metric_name: dst.strings.intern("seed.exp")
+        service_name: dst.strings.intern("api")
+        kind: .ExponentialHistogram
+        meta_expanded_bytes: 11u64
+    }
+    dst.push_exp_histogram_ids(
+        m_seed,
+        ExpHistogramData {
+            count: 9u64
+            sum: .Some(10.0)
+            scale: -1i32
+            zero_count: 1u64
+            zero_threshold: 0.5
+            pos_offset: 2i32
+            neg_offset: -3i32
+        },
+        [7u64, 8u64],
+        [9u64],
+        [], [], 0u64,
+        [], [], 0u64,
+        [], [], 0u64,
+    )
+
+    dst.append_from(src)
+    assert dst.len() == 3u64
+    assert dst.count_kind(.ExponentialHistogram) == 3u64
+    assert dst.service_name_ids[0u64] == dst.service_name_ids[1u64]
+
+    // Seed at row 0.
+    assert dst.exp_hist_pos_bucket_range(0u64) == (0u64, 2u64)
+    assert dst.exp_hist_neg_bucket_range(0u64) == (0u64, 1u64)
+
+    // Appended row 0 -> row 1 (pos base = 2, neg base = 1).
+    assert dst.exp_hist_scales[1u64] == -2i32
+    assert dst.exp_hist_pos_offsets[1u64] == -4i32
+    assert dst.exp_hist_neg_offsets[1u64] == -7i32
+    assert dst.exp_hist_has_sum[1u64] == 1u8
+    assert dst.exp_hist_sums[1u64] == 250.5
+    assert dst.exp_hist_has_min[1u64] == 1u8
+    assert dst.exp_hist_mins[1u64] == -12.5
+    assert dst.exp_hist_has_max[1u64] == 1u8
+    assert dst.exp_hist_maxs[1u64] == 99.0
+    assert dst.exp_hist_zero_counts[1u64] == 3u64
+    assert dst.exp_hist_zero_thresholds[1u64] == 0.001
+    assert dst.exp_hist_pos_bucket_range(1u64) == (2u64, 5u64)
+    assert dst.exp_hist_pos_bucket_counts[2u64] == 1u64
+    assert dst.exp_hist_pos_bucket_counts[3u64] == 4u64
+    assert dst.exp_hist_pos_bucket_counts[4u64] == 2u64
+    assert dst.exp_hist_neg_bucket_range(1u64) == (1u64, 3u64)
+    assert dst.exp_hist_neg_bucket_counts[1u64] == 3u64
+    assert dst.exp_hist_neg_bucket_counts[2u64] == 2u64
+    assert dst.find_scope_attr(1u64, "library") == Option.Some("otel-exp")
+    assert dst.find_attr(1u64, "route") == Option.Some("/items")
+
+    // Appended row 1 -> row 2 (empty buckets after rebased range).
+    assert dst.exp_hist_pos_bucket_range(2u64) == (5u64, 5u64)
+    assert dst.exp_hist_neg_bucket_range(2u64) == (3u64, 3u64)
+    assert dst.exp_hist_has_sum[2u64] == 0u8
+    assert dst.exp_hist_has_min[2u64] == 0u8
+    assert dst.exp_hist_has_max[2u64] == 0u8
+}
+
+test "MetricBatch copy_row_into, clear, and byte accounting for ExponentialHistogram" {
+    let src: MetricBatch = build_exp_hist_batch()
+    let dst: MetricBatch = MetricBatch.new()
+
+    // Copy row 1 (empty) then row 0 (populated) to verify rebasing in copy_row_into.
+    src.copy_row_into(1u64, mut dst)
+    src.copy_row_into(0u64, mut dst)
+
+    assert dst.len() == 2u64
+    assert dst.exp_hist_pos_bucket_range(0u64) == (0u64, 0u64)
+    assert dst.exp_hist_neg_bucket_range(0u64) == (0u64, 0u64)
+    assert dst.exp_hist_has_sum[0u64] == 0u8
+    assert dst.exp_hist_scales[0u64] == 3i32
+
+    assert dst.exp_hist_scales[1u64] == -2i32
+    assert dst.exp_hist_pos_offsets[1u64] == -4i32
+    assert dst.exp_hist_neg_offsets[1u64] == -7i32
+    assert dst.exp_hist_zero_counts[1u64] == 3u64
+    assert dst.exp_hist_zero_thresholds[1u64] == 0.001
+    assert dst.exp_hist_has_sum[1u64] == 1u8
+    assert dst.exp_hist_sums[1u64] == 250.5
+    assert dst.exp_hist_has_min[1u64] == 1u8
+    assert dst.exp_hist_mins[1u64] == -12.5
+    assert dst.exp_hist_has_max[1u64] == 1u8
+    assert dst.exp_hist_maxs[1u64] == 99.0
+    assert dst.exp_hist_pos_bucket_range(1u64) == (0u64, 3u64)
+    assert dst.exp_hist_pos_bucket_counts[1u64] == 4u64
+    assert dst.exp_hist_neg_bucket_range(1u64) == (0u64, 2u64)
+    assert dst.exp_hist_neg_bucket_counts[0u64] == 3u64
+    assert dst.find_attr(1u64, "route") == Option.Some("/items")
+
+    // Exact approx_bytes check: 2 rows * 218 + 8 attr IDs * 4 + (3 pos + 2 neg) * 8 + pool bytes.
+    let expected_id_bytes: u64 = (dst.res_attr_key_ids.len() + dst.res_attr_val_ids.len()
+        + dst.scope_attr_key_ids.len() + dst.scope_attr_val_ids.len()
+        + dst.attr_key_ids.len() + dst.attr_val_ids.len()) * 4u64
+    let expected_pool_bytes: u64 = dst.strings.bytes.len() + dst.strings.offsets.len() * 4u64
+    let expected_approx: u64 = 2u64 * 218u64 + expected_id_bytes + 5u64 * 8u64 + expected_pool_bytes
+    assert dst.approx_bytes() == expected_approx
+    assert dst.expanded_bytes() >= dst.approx_bytes()
+    assert dst.allocated_bytes() >= dst.approx_bytes()
+
+    dst.clear()
+    assert dst.is_empty()
+    assert dst.exp_hist_counts.len() == 0u64
+    assert dst.exp_hist_sums.len() == 0u64
+    assert dst.exp_hist_has_sum.len() == 0u64
+    assert dst.exp_hist_mins.len() == 0u64
+    assert dst.exp_hist_has_min.len() == 0u64
+    assert dst.exp_hist_maxs.len() == 0u64
+    assert dst.exp_hist_has_max.len() == 0u64
+    assert dst.exp_hist_scales.len() == 0u64
+    assert dst.exp_hist_zero_counts.len() == 0u64
+    assert dst.exp_hist_zero_thresholds.len() == 0u64
+    assert dst.exp_hist_pos_offsets.len() == 0u64
+    assert dst.exp_hist_pos_bucket_offsets.len() == 0u64
+    assert dst.exp_hist_pos_bucket_counts.len() == 0u64
+    assert dst.exp_hist_neg_offsets.len() == 0u64
+    assert dst.exp_hist_neg_bucket_offsets.len() == 0u64
+    assert dst.exp_hist_neg_bucket_counts.len() == 0u64
+    assert dst.allocated_bytes() > 0u64
 }

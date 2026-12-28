@@ -846,6 +846,7 @@ priv fn metric_type_str(kind: bs_core.MetricKind) -> str {
         .Gauge => "gauge"
         .Sum => "sum"
         .Histogram => "histogram"
+        .ExponentialHistogram => "exponential_histogram"
         .Summary => "summary"
     }
 }
@@ -855,6 +856,7 @@ priv fn metric_kind_short_str(kind: bs_core.MetricKind, is_monotonic: bool) -> s
         .Sum => if is_monotonic { "counter" } else { "gauge" }
         .Gauge => "gauge"
         .Histogram => "histogram"
+        .ExponentialHistogram => "exponential_histogram"
         .Summary => "summary"
     }
 }
@@ -1745,8 +1747,9 @@ priv fn parse_metric_kind_name(raw: str) -> bs_core.MetricKind fails { Projectio
     if lower == "gauge" { return .Gauge }
     if lower == "sum" { return .Sum }
     if lower == "histogram" { return .Histogram }
+    if lower == "exponential_histogram" || lower == "exp_histogram" { return .ExponentialHistogram }
     if lower == "summary" { return .Summary }
-    fail ProjectionError { msg: "invalid match_kinds entry '$raw' (expected gauge, sum, histogram, or summary)" }
+    fail ProjectionError { msg: "invalid match_kinds entry '$raw' (expected gauge, sum, histogram, exponential_histogram, or summary)" }
 }
 
 /// Parses a `ProjectionSpec` from a decoded TOML table value.

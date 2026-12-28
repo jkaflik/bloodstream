@@ -173,10 +173,11 @@ wait_for_metrics_drain() {
   local timeout_sec="${2:-45}"
   local mode="${3:-exact}"
   local route="${4:-}"
-  python3 - "${metrics_url}" "${timeout_sec}" "${mode}" "${route}" <<'PY'
+  local source="${5:-otlp}"
+  python3 - "${metrics_url}" "${timeout_sec}" "${mode}" "${route}" "${source}" <<'PY'
 import re, sys, time, urllib.request
 
-url, timeout_s, mode, route = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+url, timeout_s, mode, route, source = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 line_re = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([-+0-9.eE]+)$')
 lbl_re = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 
@@ -219,7 +220,7 @@ while time.monotonic() < deadline:
         s = scrape()
         segs = get_gauge(s, "bloodstream_metrics_spool_segments")
         inflight = get_gauge(s, "bloodstream_metrics_in_flight_flushes")
-        received = sum_counter(s, "bloodstream_metrics_received_points_total", {"source": "otlp"})
+        received = sum_counter(s, "bloodstream_metrics_received_points_total", {"source": source})
         if route:
             written = sum_counter(s, "bloodstream_metrics_written_points_total", {"route": route})
             failed = sum_counter(s, "bloodstream_metrics_send_failed_total", {"route": route})
@@ -238,7 +239,7 @@ while time.monotonic() < deadline:
         last = str(exc)
     time.sleep(0.25)
 
-raise SystemExit(f"Timed out waiting for metrics drain ({mode}, route={route!r}); last={last!r}")
+raise SystemExit(f"Timed out waiting for metrics drain ({mode}, route={route!r}, source={source!r}); last={last!r}")
 PY
 }
 
@@ -299,6 +300,7 @@ truncate_otel_tables() {
   ch_query "TRUNCATE TABLE default.otel_metrics_gauge" >/dev/null
   ch_query "TRUNCATE TABLE default.otel_metrics_sum" >/dev/null
   ch_query "TRUNCATE TABLE default.otel_metrics_histogram" >/dev/null
+  ch_query "TRUNCATE TABLE default.otel_metrics_exponential_histogram" >/dev/null
   ch_query "TRUNCATE TABLE default.otel_metrics_summary" >/dev/null
 }
 
@@ -313,77 +315,28 @@ start_metrics_agent() {
   wait_for_http_ok "http://127.0.0.1:${port}/readyz" "bloodstream-metrics /readyz" 20
 }
 
-# ---------------------------------------------------------------------------
-# Scenario 1: Default 4-table typed OTel routing across zstd, lz4, none.
-# ---------------------------------------------------------------------------
-run_scenario_1() {
-  log "=== Scenario 1: Default 4-table typed OTel routing (zstd, lz4, none) ==="
-  local comp
-  for comp in zstd lz4 none; do
-    log "Scenario 1 [${comp}]: starting..."
-    truncate_otel_tables
-
-    local port
-    port="$(find_free_port)"
-    local state_dir="${TMPDIR_ROOT}/s1_${comp}_state"
-    local cfg_path="${TMPDIR_ROOT}/s1_${comp}.toml"
-    local log_path="${TMPDIR_ROOT}/s1_${comp}.log"
-    mkdir -p "${state_dir}"
-
-    cat >"${cfg_path}" <<EOF
-[server]
-addr = "127.0.0.1"
-port = ${port}
-max_body_bytes = 16777216
-drain_ms = 5000
-
-[spool]
-state_dir = "${state_dir}"
-max_bytes = 67108864
-
-[clickhouse]
-url = "${CH_URL}"
-database = "default"
-username = "${CLICKHOUSE_USER}"
-compression = "${comp}"
-async_insert = true
-wait_for_async_insert = true
-timeout_ms = 15000
-allow_private_ips = true
-workers = 2
-otel_gauge_table = "otel_metrics_gauge"
-otel_sum_table = "otel_metrics_sum"
-otel_histogram_table = "otel_metrics_histogram"
-otel_summary_table = "otel_metrics_summary"
-EOF
-
-    start_metrics_agent "${cfg_path}" "${log_path}" "${port}"
-
-    local chaos_out
-    if ! chaos_out="$("${BS_CHAOS_BIN}" \
-      --mode otlp-metrics \
-      --url "http://127.0.0.1:${port}/v1/metrics" \
-      --workers 6 \
-      --requests 180 \
-      --fault-pct 30 \
-      --series 8 \
-      --samples 4 \
-      --seed 42 \
-      --timeout-ms 10000)"; then
-      die "Scenario 1 [${comp}]: bs_chaos failed: ${chaos_out}"
+find_distinct_port() {
+  local other="$1"
+  local candidate
+  while true; do
+    candidate="$(find_free_port)"
+    if [[ "${candidate}" != "${other}" ]]; then
+      printf '%s' "${candidate}"
+      return 0
     fi
-    log "Scenario 1 [${comp}]: bs_chaos completed"
+  done
+}
 
-    wait_for_metrics_drain "http://127.0.0.1:${port}/metrics" 60 "exact"
-    local metrics_text
-    metrics_text="$(parse_prom_metrics_py "http://127.0.0.1:${port}/metrics")"
+verify_otel_5tables() {
+  local label="$1"
+  local source="$2"
+  local metrics_text="$3"
+  local check_rich_cols="${4:-1}"
+  python3 - "${CH_URL}" "${CLICKHOUSE_USER}" "${CLICKHOUSE_PASSWORD}" "${label}" "${source}" "${metrics_text}" "${check_rich_cols}" <<'PY'
+import re, sys, urllib.request, urllib.error
 
-    stop_process_expect_zero "bloodstream-metrics (s1/${comp})"
-
-    python3 - "${CH_URL}" "${CLICKHOUSE_USER}" "${CLICKHOUSE_PASSWORD}" "${comp}" "${metrics_text}" <<'PY'
-import json, re, sys, urllib.request, urllib.error
-
-ch_url, ch_user, ch_pwd, comp, metrics_text = sys.argv[1:6]
+ch_url, ch_user, ch_pwd, label, source, metrics_text, check_rich_s = sys.argv[1:8]
+check_rich = check_rich_s == "1"
 line_re = re.compile(r'^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([-+0-9.eE]+)$')
 lbl_re = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 
@@ -421,15 +374,16 @@ def query_scalar(sql):
         raise RuntimeError(f"CH HTTP {e.code}: {e.read().decode('utf-8','replace')}\nSQL: {sql}") from e
 
 samples = parse_metrics(metrics_text)
-received = get_metric(samples, "bloodstream_metrics_received_points_total", {"source": "otlp"})
+received = get_metric(samples, "bloodstream_metrics_received_points_total", {"source": source})
 send_failed = get_metric(samples, "bloodstream_metrics_send_failed_total", {})
-assert received > 0, f"[{comp}] expected received > 0"
-assert send_failed == 0, f"[{comp}] expected send_failed == 0, got {send_failed}"
+assert received > 0, f"[{label}] expected received ({source}) > 0"
+assert send_failed == 0, f"[{label}] expected send_failed == 0, got {send_failed}"
 
 route_table_map = [
     ("otel_gauge", "default.otel_metrics_gauge"),
     ("otel_sum", "default.otel_metrics_sum"),
     ("otel_histogram", "default.otel_metrics_histogram"),
+    ("otel_exp_histogram", "default.otel_metrics_exponential_histogram"),
     ("otel_summary", "default.otel_metrics_summary"),
 ]
 
@@ -438,36 +392,113 @@ sum_written = 0
 for route, table in route_table_map:
     written = get_metric(samples, "bloodstream_metrics_written_points_total", {"route": route})
     ch_count = int(query_scalar(f"SELECT count() FROM {table}"))
-    assert ch_count == written, f"[{comp}] {table}: ClickHouse count {ch_count} != written {written}"
-    assert ch_count > 0, f"[{comp}] {table}: expected > 0 rows"
+    assert ch_count == written, f"[{label}] {table}: ClickHouse count {ch_count} != written {written}"
+    assert ch_count > 0, f"[{label}] {table}: expected > 0 rows"
     sum_ch += ch_count
     sum_written += written
 
-assert sum_written == received, f"[{comp}] sum(written)={sum_written} != received={received}"
-assert sum_ch == received, f"[{comp}] sum(ch)={sum_ch} != received={received}"
+assert sum_written == received, f"[{label}] sum(written)={sum_written} != received={received}"
+assert sum_ch == received, f"[{label}] sum(ch)={sum_ch} != received={received}"
 
-# Verify rich column content in ClickHouse.
-checks = [
-    ("gauge ResourceAttributes non-empty", "SELECT countIf(length(ResourceAttributes) > 0) FROM default.otel_metrics_gauge"),
-    ("gauge Attributes non-empty", "SELECT countIf(length(Attributes) > 0) FROM default.otel_metrics_gauge"),
-    ("sum AggregationTemporality in (1,2)", "SELECT countIf(AggregationTemporality NOT IN (1, 2)) FROM default.otel_metrics_sum"),
-    ("sum IsMonotonic = 1", "SELECT countIf(IsMonotonic = 1) FROM default.otel_metrics_sum"),
-    ("sum IsMonotonic = 0", "SELECT countIf(IsMonotonic = 0) FROM default.otel_metrics_sum"),
-    ("histogram BucketCounts non-empty", "SELECT countIf(length(BucketCounts) > 0) FROM default.otel_metrics_histogram"),
-    ("histogram ExplicitBounds non-empty", "SELECT countIf(length(ExplicitBounds) > 0) FROM default.otel_metrics_histogram"),
-    ("histogram AggregationTemporality in (1,2)", "SELECT countIf(AggregationTemporality NOT IN (1, 2)) FROM default.otel_metrics_histogram"),
-    ("summary ValueAtQuantiles.Quantile non-empty", "SELECT countIf(length(ValueAtQuantiles.Quantile) > 0) FROM default.otel_metrics_summary"),
-    ("summary ValueAtQuantiles.Value non-empty", "SELECT countIf(length(ValueAtQuantiles.Value) > 0) FROM default.otel_metrics_summary"),
-]
-for label, sql in checks:
-    val = int(query_scalar(sql))
-    if "NOT IN" in sql:
-        assert val == 0, f"[{comp}] check failed ({label}): {val} invalid rows"
-    else:
-        assert val > 0, f"[{comp}] check failed ({label}): got {val}"
+if check_rich:
+    checks = [
+        ("gauge ResourceAttributes non-empty", "SELECT countIf(length(ResourceAttributes) > 0) FROM default.otel_metrics_gauge", "gt0"),
+        ("gauge Attributes non-empty", "SELECT countIf(length(Attributes) > 0) FROM default.otel_metrics_gauge", "gt0"),
+        ("sum AggregationTemporality in (1,2)", "SELECT countIf(AggregationTemporality NOT IN (1, 2)) FROM default.otel_metrics_sum", "eq0"),
+        ("sum IsMonotonic = 1", "SELECT countIf(IsMonotonic = 1) FROM default.otel_metrics_sum", "gt0"),
+        ("sum IsMonotonic = 0", "SELECT countIf(IsMonotonic = 0) FROM default.otel_metrics_sum", "gt0"),
+        ("histogram BucketCounts non-empty", "SELECT countIf(length(BucketCounts) > 0) FROM default.otel_metrics_histogram", "gt0"),
+        ("histogram ExplicitBounds non-empty", "SELECT countIf(length(ExplicitBounds) > 0) FROM default.otel_metrics_histogram", "gt0"),
+        ("histogram AggregationTemporality in (1,2)", "SELECT countIf(AggregationTemporality NOT IN (1, 2)) FROM default.otel_metrics_histogram", "eq0"),
+        ("exp_histogram PositiveBucketCounts non-empty", "SELECT countIf(length(PositiveBucketCounts) > 0) FROM default.otel_metrics_exponential_histogram", "gt0"),
+        ("exp_histogram Scale < 0", "SELECT countIf(Scale < 0) FROM default.otel_metrics_exponential_histogram", "gt0"),
+        ("exp_histogram Scale >= 0", "SELECT countIf(Scale >= 0) FROM default.otel_metrics_exponential_histogram", "gt0"),
+        ("exp_histogram AggregationTemporality in (1,2)", "SELECT countIf(AggregationTemporality NOT IN (1, 2)) FROM default.otel_metrics_exponential_histogram", "eq0"),
+        ("exp_histogram ZeroThreshold >= 0", "SELECT countIf(ZeroThreshold < 0) FROM default.otel_metrics_exponential_histogram", "eq0"),
+        ("summary ValueAtQuantiles.Quantile non-empty", "SELECT countIf(length(ValueAtQuantiles.Quantile) > 0) FROM default.otel_metrics_summary", "gt0"),
+        ("summary ValueAtQuantiles.Value non-empty", "SELECT countIf(length(ValueAtQuantiles.Value) > 0) FROM default.otel_metrics_summary", "gt0"),
+    ]
+    for chk_label, sql, op in checks:
+        val = int(query_scalar(sql))
+        if op == "eq0":
+            assert val == 0, f"[{label}] check failed ({chk_label}): {val} invalid rows"
+        else:
+            assert val > 0, f"[{label}] check failed ({chk_label}): got {val}"
 
-print(f"[e2e] Scenario 1 [{comp}] OK: received={received} rows (gauge/sum/hist/sumry verified)")
+print(f"[e2e] {label} OK: received={received} rows (source={source}, gauge/sum/hist/exp_hist/summary verified)")
 PY
+}
+
+# ---------------------------------------------------------------------------
+# Scenario 1: Default 5-table typed OTel routing across zstd, lz4, none.
+# ---------------------------------------------------------------------------
+run_scenario_1() {
+  log "=== Scenario 1: Default 5-table typed OTel routing (zstd, lz4, none) ==="
+  local comp
+  for comp in zstd lz4 none; do
+    log "Scenario 1 [${comp}]: starting..."
+    truncate_otel_tables
+
+    local port
+    port="$(find_free_port)"
+    local state_dir="${TMPDIR_ROOT}/s1_${comp}_state"
+    local cfg_path="${TMPDIR_ROOT}/s1_${comp}.toml"
+    local log_path="${TMPDIR_ROOT}/s1_${comp}.log"
+    mkdir -p "${state_dir}"
+
+    cat >"${cfg_path}" <<EOF
+[server]
+addr = "127.0.0.1"
+port = ${port}
+grpc_enabled = false
+max_body_bytes = 16777216
+drain_ms = 5000
+
+[spool]
+state_dir = "${state_dir}"
+max_bytes = 67108864
+
+[clickhouse]
+url = "${CH_URL}"
+database = "default"
+username = "${CLICKHOUSE_USER}"
+compression = "${comp}"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 15000
+allow_private_ips = true
+workers = 2
+otel_gauge_table = "otel_metrics_gauge"
+otel_sum_table = "otel_metrics_sum"
+otel_histogram_table = "otel_metrics_histogram"
+otel_exp_histogram_table = "otel_metrics_exponential_histogram"
+otel_summary_table = "otel_metrics_summary"
+EOF
+
+    start_metrics_agent "${cfg_path}" "${log_path}" "${port}"
+
+    local chaos_out
+    if ! chaos_out="$("${BS_CHAOS_BIN}" \
+      --mode otlp-metrics \
+      --url "http://127.0.0.1:${port}/v1/metrics" \
+      --workers 6 \
+      --requests 180 \
+      --fault-pct 30 \
+      --series 8 \
+      --samples 4 \
+      --seed 42 \
+      --timeout-ms 10000)"; then
+      die "Scenario 1 [${comp}]: bs_chaos failed: ${chaos_out}"
+    fi
+    log "Scenario 1 [${comp}]: bs_chaos completed"
+
+    wait_for_metrics_drain "http://127.0.0.1:${port}/metrics" 60 "exact" "" "otlp"
+    local metrics_text
+    metrics_text="$(parse_prom_metrics_py "http://127.0.0.1:${port}/metrics")"
+
+    stop_process_expect_zero "bloodstream-metrics (s1/${comp})"
+
+    verify_otel_5tables "Scenario 1 [${comp}]" "otlp" "${metrics_text}" 1
   done
 }
 
@@ -490,6 +521,7 @@ run_scenario_2() {
 [server]
 addr = "127.0.0.1"
 port = ${port}
+grpc_enabled = false
 max_body_bytes = 16777216
 drain_ms = 5000
 
@@ -927,6 +959,7 @@ run_scenario_3() {
 [server]
 addr = "127.0.0.1"
 port = ${port}
+grpc_enabled = false
 max_body_bytes = 16777216
 drain_ms = 5000
 
@@ -1210,6 +1243,78 @@ EOF
   log "Scenario 4 OK: ClickHouse otel_metrics_gauge count=${ch_count} == samples_accepted_header=${accepted}"
 }
 
+# ---------------------------------------------------------------------------
+# Scenario 5: Live OTLP/gRPC (:4317) chaos into real ClickHouse.
+# ---------------------------------------------------------------------------
+run_scenario_5() {
+  log "=== Scenario 5: Live OTLP/gRPC chaos into real ClickHouse ==="
+  truncate_otel_tables
+
+  local port
+  port="$(find_free_port)"
+  local grpc_port
+  grpc_port="$(find_distinct_port "${port}")"
+  local state_dir="${TMPDIR_ROOT}/s5_grpc_state"
+  local cfg_path="${TMPDIR_ROOT}/s5_grpc.toml"
+  local log_path="${TMPDIR_ROOT}/s5_grpc.log"
+  mkdir -p "${state_dir}"
+
+  cat >"${cfg_path}" <<EOF
+[server]
+addr = "127.0.0.1"
+port = ${port}
+grpc_enabled = true
+grpc_port = ${grpc_port}
+grpc_max_conns = 128
+max_body_bytes = 16777216
+drain_ms = 5000
+
+[spool]
+state_dir = "${state_dir}"
+max_bytes = 67108864
+
+[clickhouse]
+url = "${CH_URL}"
+database = "default"
+username = "${CLICKHOUSE_USER}"
+compression = "zstd"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 15000
+allow_private_ips = true
+workers = 2
+otel_gauge_table = "otel_metrics_gauge"
+otel_sum_table = "otel_metrics_sum"
+otel_histogram_table = "otel_metrics_histogram"
+otel_exp_histogram_table = "otel_metrics_exponential_histogram"
+otel_summary_table = "otel_metrics_summary"
+EOF
+
+  start_metrics_agent "${cfg_path}" "${log_path}" "${port}"
+
+  local chaos_out
+  if ! chaos_out="$("${BS_CHAOS_BIN}" \
+    --mode otlp-grpc \
+    --url "http://127.0.0.1:${grpc_port}" \
+    --workers 6 \
+    --requests 150 \
+    --fault-pct 30 \
+    --series 8 \
+    --samples 4 \
+    --timeout-ms 10000)"; then
+    die "Scenario 5: bs_chaos --mode otlp-grpc failed: ${chaos_out}"
+  fi
+  log "Scenario 5: bs_chaos --mode otlp-grpc completed"
+
+  wait_for_metrics_drain "http://127.0.0.1:${port}/metrics" 60 "exact" "" "otlp_grpc"
+  local metrics_text
+  metrics_text="$(parse_prom_metrics_py "http://127.0.0.1:${port}/metrics")"
+
+  stop_process_expect_zero "bloodstream-metrics (s5/otlp-grpc)"
+
+  verify_otel_5tables "Scenario 5 [otlp-grpc]" "otlp_grpc" "${metrics_text}" 1
+}
+
 main() {
   build_or_check_binaries
   start_clickhouse
@@ -1217,7 +1322,8 @@ main() {
   run_scenario_2
   run_scenario_3
   run_scenario_4
-  log "ALL 4 REAL CLICKHOUSE E2E SCENARIOS PASSED"
+  run_scenario_5
+  log "ALL 5 REAL CLICKHOUSE E2E SCENARIOS PASSED"
 }
 
 main "$@"

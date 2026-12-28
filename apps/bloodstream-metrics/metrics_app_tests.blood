@@ -53,6 +53,31 @@ priv fn make_all_kinds_otlp_payload() -> Vec<u8> {
     m_hist.string(1u32, "http.latency")
     m_hist.message(9u32, h_w.finish().view_of())
 
+    // ExponentialHistogram
+    let pos_b = proto.Writer.new()
+    pos_b.sint32(1u32, 1i32)
+    pos_b.packed_uint64(2u32, [2u64, 4u64])
+    let neg_b = proto.Writer.new()
+    neg_b.sint32(1u32, 0i32)
+    neg_b.packed_uint64(2u32, [1u64])
+    let eh_dp = proto.Writer.new()
+    eh_dp.fixed64(3u32, 1_700_000_003_500_000_000u64)
+    eh_dp.fixed64(4u32, 8u64)
+    eh_dp.present_double(5u32, 42.0)
+    eh_dp.sint32(6u32, 2i32)
+    eh_dp.fixed64(7u32, 1u64)
+    eh_dp.message(8u32, pos_b.finish().view_of())
+    eh_dp.message(9u32, neg_b.finish().view_of())
+    eh_dp.present_double(12u32, -1.5)
+    eh_dp.present_double(13u32, 16.0)
+    eh_dp.present_double(14u32, 0.001)
+    let eh_w = proto.Writer.new()
+    eh_w.message(1u32, eh_dp.finish().view_of())
+    eh_w.enum_i32(2u32, 1i32) // Delta
+    let m_exp_hist = proto.Writer.new()
+    m_exp_hist.string(1u32, "http.latency.exp")
+    m_exp_hist.message(10u32, eh_w.finish().view_of())
+
     // Summary
     let q50 = proto.Writer.new()
     q50.present_double(1u32, 0.5)
@@ -72,6 +97,7 @@ priv fn make_all_kinds_otlp_payload() -> Vec<u8> {
     sm_w.message(2u32, m_gauge.finish().view_of())
     sm_w.message(2u32, m_sum.finish().view_of())
     sm_w.message(2u32, m_hist.finish().view_of())
+    sm_w.message(2u32, m_exp_hist.finish().view_of())
     sm_w.message(2u32, m_sumy.finish().view_of())
 
     let rm_w = proto.Writer.new()
@@ -282,6 +308,7 @@ workers = 2
 otel_gauge_table = "otel_metrics_gauge"
 otel_sum_table = "otel_metrics_sum"
 otel_histogram_table = "otel_metrics_histogram"
+otel_exp_histogram_table = "otel_metrics_exponential_histogram"
 otel_summary_table = "otel_metrics_summary"
 
 [[pipeline]]
@@ -549,7 +576,7 @@ test "MetricsHandler dispatches health, metrics, and raw/gzip/zstd OTLP /v1/metr
                 .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
                 _ => "",
             }
-            assert m_text.contains("bloodstream_metrics_received_points_total{source=\"otlp\"} 12")
+            assert m_text.contains("bloodstream_metrics_received_points_total{source=\"otlp\"} 15")
 
             handler.close()
             ingest_sink.close()
@@ -566,7 +593,7 @@ test "MetricsHandler dispatches health, metrics, and raw/gzip/zstd OTLP /v1/metr
     }
 }
 
-test "default typed OTel routes all four kinds through MultiSpool to ClickHouse Stub" {
+test "default typed OTel routes all five kinds through MultiSpool to ClickHouse Stub" {
     let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
     provide {
         std.sim.SimDisk,
@@ -584,7 +611,7 @@ test "default typed OTel routes all four kinds through MultiSpool to ClickHouse 
         }
         let engine: MetricsEngine = MetricsEngine.new(cfg)?
         let routes: Vec<str> = engine.route_names()
-        assert routes == ["otel_gauge", "otel_sum", "otel_histogram", "otel_summary"]
+        assert routes == ["otel_gauge", "otel_sum", "otel_histogram", "otel_exp_histogram", "otel_summary"]
         let worker_routes: Vec<RouteTarget> = engine.route_targets()
 
         let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
@@ -609,19 +636,20 @@ test "default typed OTel routes all four kinds through MultiSpool to ClickHouse 
         assert status == 200u16
 
         let st_before: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
-        assert st_before.pending_segments == 4u64
+        assert st_before.pending_segments == 5u64
 
         run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
 
         let st_after: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
         assert st_after.pending_segments == 0u64
         assert st_after.total_bytes == 0u64
-        assert http.ClientStubCtrl.request_count() == 4u64
+        assert http.ClientStubCtrl.request_count() == 5u64
 
         let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         let saw_gauge: bool = false
         let saw_sum: bool = false
         let saw_hist: bool = false
+        let saw_exp_hist: bool = false
         let saw_sumy: bool = false
         let i: u64 = 0u64
         while i < sent.len() {
@@ -633,10 +661,11 @@ test "default typed OTel routes all four kinds through MultiSpool to ClickHouse 
             if q.starts_with("INSERT INTO default.otel_metrics_gauge ") { saw_gauge = true }
             if q.starts_with("INSERT INTO default.otel_metrics_sum ") { saw_sum = true }
             if q.starts_with("INSERT INTO default.otel_metrics_histogram ") { saw_hist = true }
+            if q.starts_with("INSERT INTO default.otel_metrics_exponential_histogram ") { saw_exp_hist = true }
             if q.starts_with("INSERT INTO default.otel_metrics_summary ") { saw_sumy = true }
             i += 1u64
         }
-        assert saw_gauge && saw_sum && saw_hist && saw_sumy
+        assert saw_gauge && saw_sum && saw_hist && saw_exp_hist && saw_sumy
 
         pm.close()
         std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
@@ -1135,4 +1164,311 @@ test "strict URL and max_body_bytes validation rejects bypasses and insecure rem
     assert is_protobuf_content_type(.Some("application/x-protobuf; charset=utf-8"))
     assert is_protobuf_content_type(.Some("APPLICATION/X-PROTOBUF"))
     assert !is_protobuf_content_type(.Some("text/plain; x=application/x-protobuf"))
+}
+
+test "gRPC config validation, env overrides, and exp_histogram derived route length" {
+    let same_port: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        listen_port: 4318u16
+        grpc_enabled: true
+        grpc_port: 4318u16
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(same_port)) is .Err(_))
+
+    let zero_grpc_port: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        grpc_enabled: true
+        grpc_port: 0u16
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(zero_grpc_port)) is .Err(_))
+
+    let bad_grpc_conns: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        grpc_enabled: true
+        grpc_max_conns: 4_097u64
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(bad_grpc_conns)) is .Err(_))
+
+    let bad_exp_table: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        ch_otel_exp_histogram_table: "bad-table-name"
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(bad_exp_table)) is .Err(_))
+
+    // Unprojected pipeline with 51-char name produces a 65-char `<name>_exp_histogram` route (>64).
+    let long_name: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let long_pipe: MetricsAppConfig = parse_toml_config("""
+[[pipeline]]
+name = "${long_name}"
+""", MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        ..MetricsAppConfig.default()
+    })?
+    assert ((try cfg_validate(long_pipe)) is .Err(_))
+
+    let mem_env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODSTREAM_CLICKHOUSE_URL", "https://clickhouse.example.com:8443"),
+        ("BLOODSTREAM_GRPC_ENABLED", "false"),
+        ("BLOODSTREAM_GRPC_PORT", "14317"),
+        ("BLOODSTREAM_GRPC_MAX_CONNS", "64"),
+    ])?
+    provide {
+        std.sys.Env.Fixed(move mem_env),
+        std.sys.Fs.Empty,
+    } {
+        let cfg: MetricsAppConfig = load_config([])?
+        assert !cfg.grpc_enabled
+        assert cfg.grpc_port == 14_317u16
+        assert cfg.grpc_max_conns == 64u64
+    }
+}
+
+test "OTLP/gRPC loopback server exports identity and gzip batches, rejects invalid and unknown calls" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.Dns.Live,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg: MetricsAppConfig = MetricsAppConfig {
+            state_dir: "/var/lib/bs-metrics-grpc-e2e"
+            ch_url: "https://clickhouse.example.com:8443"
+            spool_max_bytes: 1_048_576u64
+            ..MetricsAppConfig.default()
+        }
+        let engine: MetricsEngine = MetricsEngine.new(cfg)?
+        let routes: Vec<str> = engine.route_names()
+        let worker_routes: Vec<RouteTarget> = engine.route_targets()
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg.state_dir}/spool",
+            routes.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f00_0001u32), 0u16),
+            std.sys.ListenOptions { backlog: 16 },
+        )?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            std.sys.Net.local_port(listener)?
+        }
+        let grpc_port: u16 = match move port_res {
+            .Ok(p) => p,
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            },
+        }
+
+        let shared_engine = std.sync.Shared.new_mutex(move engine)
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ingest_done = std.sync.Shared.new_atomic(false)
+        let queued_bytes = std.sync.Shared.new_atomic(0u64)
+        let ingest_ch: std.sync.Channel<IngestMsg> = std.sync.Channel.new<IngestMsg>(8u64)
+        let ingest_sink: std.sync.Sink<IngestMsg> = ingest_ch.sink()
+        let g_fd_ch: std.sync.Channel<std.os.Fd> = send_fd_channel(move listener)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+
+        scope {
+            let ingest_task = fork {
+                let i_pm: MetricsTelemetry = pm.share()
+                run_metrics_ingest(shared_engine, ingest_ch, queued_bytes, shared_spool, ingest_done, i_pm)
+                i_pm.close()
+            }
+            let grpc_task = fork {
+                let s_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+                let s_queued: std.sync.Shared<std.sync.Atomic<u64>> = queued_bytes.share()
+                let s_stop: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+                let s_pm: MetricsTelemetry = pm.share()
+                run_grpc_server_from_ch(
+                    g_fd_ch,
+                    8u64,
+                    1_048_576u64,
+                    s_sink,
+                    s_queued,
+                    s_stop,
+                    s_pm,
+                )
+                s_pm.close()
+                s_sink.release()
+                std.sync.Shared.release_atomic<u64>(move s_queued)
+                std.sync.Shared.release_atomic<bool>(move s_stop)
+            }
+
+            let client_res: Result<(), grpc.Status> = try {
+                let ch_cfg: grpc.ChannelConfig = grpc.ChannelConfig.cleartext("127.0.0.1", grpc_port)?
+                    .with_private_ips()
+                    .with_default_timeout_ms(5_000u64)
+                let client: grpc.Channel = grpc.Channel.open(move ch_cfg)?
+
+                let raw: Vec<u8> = make_all_kinds_otlp_payload()
+                let calls_res: Result<(), grpc.Status> = try {
+                    let ok_id: grpc.UnaryReply = client.unary(
+                        OTLP_GRPC_METRICS_PATH,
+                        raw.view_of(),
+                        grpc.CallOptions.default(),
+                    )?
+                    assert ok_id.payload.is_empty()
+
+                    let gz_opts: grpc.CallOptions = grpc.CallOptions.default()
+                        .with_compression(grpc.Compression.Gzip)
+                    let ok_gz: grpc.UnaryReply = client.unary(
+                        OTLP_GRPC_METRICS_PATH,
+                        raw.view_of(),
+                        move gz_opts,
+                    )?
+                    assert ok_gz.payload.is_empty()
+
+                    let bad_proto: Result<grpc.UnaryReply, grpc.Status> = try {
+                        client.unary(
+                            OTLP_GRPC_METRICS_PATH,
+                            [0xffu8, 0xffu8, 0xffu8, 0x7fu8],
+                            grpc.CallOptions.default(),
+                        )?
+                    }
+                    match move bad_proto {
+                        .Err(st) => assert st.code == grpc.Code.InvalidArgument,
+                        .Ok(_) => assert false,
+                    }
+
+                    let unknown_rpc: Result<grpc.UnaryReply, grpc.Status> = try {
+                        client.unary(
+                            "/unknown.Service/Export",
+                            raw.view_of(),
+                            grpc.CallOptions.default(),
+                        )?
+                    }
+                    match move unknown_rpc {
+                        .Err(st) => assert st.code == grpc.Code.Unimplemented,
+                        .Ok(_) => assert false,
+                    }
+                }
+
+                client.close()
+                calls_res?
+            }
+
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move grpc_task)
+            ingest_sink.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move ingest_task)
+            assert (client_res is .Ok(_))
+        }
+
+        drain_fd_channel(move g_fd_ch)
+        ingest_sink.release()
+        release_ingest_channel(move ingest_ch)
+
+        let st_before: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
+        assert st_before.pending_segments == 10u64
+
+        std.sync.Shared.with(stop_flag, |a| { a.store(false, std.sync.Ordering.Release) })
+        run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
+        assert http.ClientStubCtrl.request_count() == 10u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let saw_exp_hist: bool = false
+        let si: u64 = 0u64
+        while si < sent.len() {
+            let q: str = (try std.url.query_param(url_query(sent[si].url), "query")).ok() ?? ""
+            if q.starts_with("INSERT INTO default.otel_metrics_exponential_histogram ") {
+                saw_exp_hist = true
+            }
+            si += 1u64
+        }
+        assert saw_exp_hist
+
+        let m_text: str = pm.export_prometheus()
+        assert m_text.contains("bloodstream_metrics_received_points_total{source=\"otlp_grpc\"} 10")
+
+        pm.close()
+        std.sync.Shared.release_mutex<MetricsEngine>(move shared_engine)
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+        std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    }
+}
+
+test "gRPC H2 config, envelope clamping, buffer budget, default deadline, and deframer status normalization" {
+    let h2_cfg: http.H2Config = grpc_h2_config(1_048_576u64)
+    assert h2_cfg.max_streams == 32u32
+
+    let clamped: grpc.EnvelopeLimits = grpc_envelope_limits(67_108_864u64)
+    assert clamped.max_recv_message_bytes == MAX_OTLP_DECODED_BYTES
+    assert clamped.max_send_message_bytes == GRPC_SEND_LIMIT_BYTES
+
+    let small: grpc.EnvelopeLimits = grpc_envelope_limits(1_048_576u64)
+    assert small.max_recv_message_bytes == 1_048_576u64
+
+    assert grpc_conn_max_buffered(1_048_576u64) == 2_097_152u64
+    assert grpc_conn_max_buffered(16_777_216u64) == 33_554_432u64
+    assert grpc_conn_max_buffered(67_108_864u64) == 33_554_432u64
+
+    // Absent grpc-timeout gets default 30s deadline; zero timeout fails immediately.
+    let now_ns: u64 = 1_000_000_000u64
+    let default_dl: u64 = match grpc_resolve_call_deadline_ns(.None, now_ns) {
+        .Some(dl) => dl,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+    assert default_dl == now_ns + 30_000_000_000u64
+    assert !grpc_call_deadline_expired(default_dl, default_dl - 1u64)
+    assert grpc_call_deadline_expired(default_dl, default_dl)
+    assert (grpc_resolve_call_deadline_ns(.Some(0u64), now_ns) is .None)
+    assert grpc_resolve_call_deadline_ns(.Some(5_000_000_000u64), now_ns) == .Some(now_ns + 5_000_000_000u64)
+
+    // Client-provoked Deframer Internal errors map to InvalidArgument; other codes remain intact.
+    let norm_int: grpc.Status = grpc_normalize_deframer_status(grpc.Status.internal("corrupt gzip"))
+    assert norm_int.code == grpc.Code.InvalidArgument
+    assert norm_int.message == "corrupt gzip"
+    assert grpc_normalize_deframer_status(grpc.Status.resource_exhausted("too large")).code == grpc.Code.ResourceExhausted
+    assert grpc_normalize_deframer_status(grpc.Status.unimplemented("bad enc")).code == grpc.Code.Unimplemented
+    assert grpc_normalize_deframer_status(grpc.Status.invalid_argument("bad frame")).code == grpc.Code.InvalidArgument
+    // Also exercise Deframer.feed directly with a corrupt gzip envelope.
+    let deframer: grpc.Deframer = grpc.Deframer.new(grpc.Compression.Gzip, small)
+    let out: Vec<Vec<u8>> = []
+    let bad_gz_res: Result<(), grpc.Status> = try {
+        deframer.feed([1u8, 0u8, 0u8, 0u8, 4u8, 0xffu8, 0xfeu8, 0xfdu8, 0xfcu8], mut out)?
+    }
+    match move bad_gz_res {
+        .Err(st) => assert grpc_normalize_deframer_status(move st).code == grpc.Code.InvalidArgument,
+        .Ok(()) => assert false,
+    }
+
+    // grpc_remove_call subtracts buffered_bytes without underflow.
+    let calls: Map<u32, ActiveGrpcCall> = Map.new()
+    calls.insert(
+        1u32,
+        ActiveGrpcCall {
+            deframer: grpc.Deframer.new(grpc.Compression.Identity, small)
+            seen_message: false
+            headers_sent: false
+            deadline_ns: default_dl
+            finished: false
+            buffered_bytes: 2_048u64
+        },
+    )
+    let conn_buffered: u64 = 2_048u64
+    let removed: Option<ActiveGrpcCall> = grpc_remove_call(mut calls, 1u32, mut conn_buffered)
+    assert (removed is .Some(_))
+    assert conn_buffered == 0u64
+    assert (grpc_remove_call(mut calls, 1u32, mut conn_buffered) is .None)
+    assert conn_buffered == 0u64
 }

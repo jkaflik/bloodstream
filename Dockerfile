@@ -121,6 +121,6 @@ COPY --from=build-metrics /out/bloodstream-metrics /usr/local/bin/bloodstream-me
 
 USER 65532:65532
 
-EXPOSE 4318
+EXPOSE 4317 4318
 
 ENTRYPOINT ["/usr/local/bin/bloodstream-metrics"]

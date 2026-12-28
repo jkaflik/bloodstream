@@ -66,12 +66,26 @@ priv fn assert_metric_csr(batch: bs_core.MetricBatch) {
     assert batch.hist_has_min.len() == rows
     assert batch.hist_maxs.len() == rows
     assert batch.hist_has_max.len() == rows
+    assert batch.exp_hist_counts.len() == rows
+    assert batch.exp_hist_sums.len() == rows
+    assert batch.exp_hist_has_sum.len() == rows
+    assert batch.exp_hist_mins.len() == rows
+    assert batch.exp_hist_has_min.len() == rows
+    assert batch.exp_hist_maxs.len() == rows
+    assert batch.exp_hist_has_max.len() == rows
+    assert batch.exp_hist_scales.len() == rows
+    assert batch.exp_hist_zero_counts.len() == rows
+    assert batch.exp_hist_zero_thresholds.len() == rows
+    assert batch.exp_hist_pos_offsets.len() == rows
+    assert batch.exp_hist_neg_offsets.len() == rows
     assert batch.summary_counts.len() == rows
     assert batch.summary_sums.len() == rows
 
-    // All 6 CSR offset/value pairs.
+    // All 8 CSR offset/value pairs.
     assert_csr_offsets(batch.hist_bucket_offsets.view_of(), rows, batch.hist_bucket_counts.len())
     assert_csr_offsets(batch.hist_bound_offsets.view_of(), rows, batch.hist_explicit_bounds.len())
+    assert_csr_offsets(batch.exp_hist_pos_bucket_offsets.view_of(), rows, batch.exp_hist_pos_bucket_counts.len())
+    assert_csr_offsets(batch.exp_hist_neg_bucket_offsets.view_of(), rows, batch.exp_hist_neg_bucket_counts.len())
     assert_csr_offsets(batch.summary_quantile_offsets.view_of(), rows, batch.summary_quantiles.len())
     assert batch.summary_quantiles.len() == batch.summary_quantile_values.len()
     assert_csr_offsets(batch.res_attr_offsets.view_of(), rows, batch.res_attr_key_ids.len())
@@ -326,11 +340,13 @@ test "test_otlp_metrics_property_full_pipeline: full decode->transform->delta->p
     let total_gauges: u64 = 0u64
     let total_sums: u64 = 0u64
     let total_hists: u64 = 0u64
+    let total_exp_hist_kind: u64 = 0u64
+    let total_exp_hists: u64 = 0u64
     let total_summaries: u64 = 0u64
 
     let iter: u64 = 0u64
     while iter < 40u64 {
-        let series_count: u64 = 5u64 + rng.next_bound(8u64)
+        let series_count: u64 = 6u64 + rng.next_bound(8u64)
         let points_per_series: u64 = 2u64 + rng.next_bound(4u64)
         let (wire, expected): (Vec<u8>, u64) =
             build_otlp_metrics_wire(mut rng, series_count, points_per_series)
@@ -338,6 +354,8 @@ test "test_otlp_metrics_property_full_pipeline: full decode->transform->delta->p
         let decoded: bs_core.MetricBatch =
             bs_otel.decode_otlp_metrics_protobuf(wire.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
         assert decoded.rows == expected
+        assert decoded.count_kind(.ExponentialHistogram) > 0u64
+        total_exp_hist_kind += decoded.count_kind(.ExponentialHistogram)
         assert_metric_csr(decoded)
 
         let (transformed, tstats): (bs_core.MetricBatch, bs_transform.TransformStats) =
@@ -381,6 +399,11 @@ test "test_otlp_metrics_property_full_pipeline: full decode->transform->delta->p
         if h_rows > 0u64 { assert h_bytes.len() > 0u64 }
         total_hists += h_rows
 
+        let (eh_rows, eh_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_exp_histograms(ch_zstd, delta_batch, mut scratch)?
+        if eh_rows > 0u64 { assert eh_bytes.len() > 0u64 }
+        total_exp_hists += eh_rows
+
         let (su_rows, su_bytes): (u64, Vec<u8>) =
             bs_clickhouse.encode_and_compress_metric_summaries(ch_lz4, delta_batch, mut scratch)?
         if su_rows > 0u64 { assert su_bytes.len() > 0u64 }
@@ -393,6 +416,8 @@ test "test_otlp_metrics_property_full_pipeline: full decode->transform->delta->p
     assert total_gauges > 0u64
     assert total_sums > 0u64
     assert total_hists > 0u64
+    assert total_exp_hist_kind > 0u64
+    assert total_exp_hists > 0u64
     assert total_summaries > 0u64
 }
 
@@ -828,4 +853,174 @@ test "test_otlp_live_driver_against_stub: OTLP live chaos driver accounts 200/40
         assert r415.status_415 == cfg.requests
         assert r415.ok()
     }
+}
+
+test "test_otlp_grpc_generator_covers_all_fault_kinds: valid and hostile OTLP/gRPC requests" {
+    let rng: Rng = Rng.new(0x0719_689c_cafe_1001u64)
+    let fallback_ns: i64 = 1_700_000_000_000_000_000i64
+
+    let seen_valid_identity: u64 = 0u64
+    let seen_valid_gzip: u64 = 0u64
+    let seen_bad_proto: u64 = 0u64
+    let seen_mutated_proto: u64 = 0u64
+    let seen_oversized_ts: u64 = 0u64
+    let seen_empty: u64 = 0u64
+    let seen_unknown_method: u64 = 0u64
+    let seen_attr_bomb: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < 400u64 {
+        let req: GeneratedOtlpGrpcRequest =
+            generate_otlp_grpc_chaos_request(mut rng, 55u64, 8u64, 3u64)
+        match req.kind {
+            .ValidIdentity => {
+                assert !req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints > 0u64
+                let batch: bs_core.MetricBatch =
+                    bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
+                assert batch.rows == req.expected_datapoints
+                assert_metric_csr(batch)
+                seen_valid_identity += 1u64
+            },
+            .ValidGzip => {
+                assert !req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.use_gzip
+                assert req.expected_datapoints > 0u64
+                let batch: bs_core.MetricBatch =
+                    bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
+                assert batch.rows == req.expected_datapoints
+                assert_metric_csr(batch)
+                seen_valid_gzip += 1u64
+            },
+            .BadProtobuf => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() > 0u64
+                seen_bad_proto += 1u64
+            },
+            .MutatedProtobuf => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.expected_datapoints == 0u64
+                seen_mutated_proto += 1u64
+            },
+            .OversizedTimestamp => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                let res: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> =
+                    try bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)
+                assert res.is_err()
+                seen_oversized_ts += 1u64
+            },
+            .EmptyRequest => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() == 0u64
+                seen_empty += 1u64
+            },
+            .UnknownMethod => {
+                assert req.kind.is_fault()
+                assert req.path != OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                seen_unknown_method += 1u64
+            },
+            .AmplifiedAttrBomb => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() > 0u64
+                seen_attr_bomb += 1u64
+            },
+        }
+        i += 1u64
+    }
+
+    assert seen_valid_identity > 0u64
+    assert seen_valid_gzip > 0u64
+    assert seen_bad_proto > 0u64
+    assert seen_mutated_proto > 0u64
+    assert seen_oversized_ts > 0u64
+    assert seen_empty > 0u64
+    assert seen_unknown_method > 0u64
+    assert seen_attr_bomb > 0u64
+}
+
+test "test_record_grpc_code_mapping: maps expected and unexpected gRPC status codes accurately" {
+    let expected: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut expected, grpc.Code.Ok)
+    record_grpc_code(mut expected, grpc.Code.InvalidArgument)
+    record_grpc_code(mut expected, grpc.Code.ResourceExhausted)
+    record_grpc_code(mut expected, grpc.Code.Unavailable)
+    record_grpc_code(mut expected, grpc.Code.Unimplemented)
+    record_grpc_code(mut expected, grpc.Code.Unauthenticated)
+    record_grpc_code(mut expected, grpc.Code.PermissionDenied)
+    record_grpc_code(mut expected, grpc.Code.NotFound)
+
+    assert expected.status_200 == 1u64
+    assert expected.status_400 == 1u64
+    assert expected.status_429 == 1u64
+    assert expected.status_503 == 1u64
+    assert expected.status_other == 4u64
+    assert expected.status_5xx == 0u64
+    assert expected.ok()
+
+    let r_internal: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_internal, grpc.Code.Internal)
+    assert r_internal.status_5xx == 1u64
+    assert !r_internal.ok()
+
+    let r_unknown: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_unknown, grpc.Code.Unknown)
+    assert r_unknown.status_5xx == 1u64
+    assert !r_unknown.ok()
+
+    let r_deadline: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_deadline, grpc.Code.DeadlineExceeded)
+    assert r_deadline.status_5xx == 1u64
+    assert !r_deadline.ok()
+}
+
+test "test_cli_parse_otlp_grpc_mode: parses --mode otlp-grpc with default and explicit URLs" {
+    let base: ChaosConfig = ChaosConfig.default()
+
+    let args_default: [str] = ["--mode", "otlp-grpc", "--requests", "25"]
+    let parsed_default: ParsedCli = parse_chaos_args(args_default, base, false)
+    assert parsed_default.error.is_none()
+    assert !parsed_default.help
+    assert parsed_default.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_default.config.url == DEFAULT_OTLP_GRPC_URL
+    assert parsed_default.config.requests == 25u64
+
+    let args_custom: [str] = ["--mode", "otlp-grpc", "--url", "http://10.0.0.5:14317"]
+    let parsed_custom: ParsedCli = parse_chaos_args(args_custom, base, false)
+    assert parsed_custom.error.is_none()
+    assert parsed_custom.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_custom.config.url == "http://10.0.0.5:14317"
+
+    let otlp_base: ChaosConfig = ChaosConfig.default()
+    otlp_base.mode = ChaosMode.OtlpMetrics
+    otlp_base.url = DEFAULT_OTLP_URL.clone()
+    let args_override_mode: [str] = ["--mode", "otlp-grpc"]
+    let parsed_override: ParsedCli = parse_chaos_args(args_override_mode, otlp_base, false)
+    assert parsed_override.error.is_none()
+    assert parsed_override.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_override.config.url == DEFAULT_OTLP_GRPC_URL
+
+    let parsed_env_url: ParsedCli = parse_chaos_args(args_override_mode, otlp_base, true)
+    assert parsed_env_url.error.is_none()
+    assert parsed_env_url.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_env_url.config.url == DEFAULT_OTLP_URL
+
+    assert usage_text().contains("otlp-grpc")
 }

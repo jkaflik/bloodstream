@@ -64,6 +64,35 @@ CREATE TABLE IF NOT EXISTS default.otel_metrics_histogram
 ENGINE = MergeTree()
 ORDER BY (ServiceName, MetricName, TimeUnix);
 
+CREATE TABLE IF NOT EXISTS default.otel_metrics_exponential_histogram
+(
+    ResourceAttributes     Map(LowCardinality(String), String),
+    ScopeName              String,
+    ScopeVersion           String,
+    ServiceName            LowCardinality(String),
+    MetricName             String,
+    MetricDescription      String,
+    MetricUnit             String,
+    Attributes             Map(LowCardinality(String), String),
+    StartTimeUnix          DateTime64(9),
+    TimeUnix               DateTime64(9),
+    Count                  UInt64,
+    Sum                    Float64,
+    Scale                  Int32,
+    ZeroCount              UInt64,
+    PositiveOffset         Int32,
+    PositiveBucketCounts   Array(UInt64),
+    NegativeOffset         Int32,
+    NegativeBucketCounts   Array(UInt64),
+    Flags                  UInt32,
+    Min                    Float64,
+    Max                    Float64,
+    AggregationTemporality Int32,
+    ZeroThreshold          Float64
+)
+ENGINE = MergeTree()
+ORDER BY (ServiceName, MetricName, TimeUnix);
+
 CREATE TABLE IF NOT EXISTS default.otel_metrics_summary
 (
     ResourceAttributes Map(LowCardinality(String), String),

@@ -72,15 +72,17 @@ priv fn make_otel_targets(
     cfg: MetricsAppConfig,
     prefix: str,
 ) -> Vec<RouteTarget> fails { ConfigError } {
-    let out: Vec<RouteTarget> = Vec.with_capacity(4u64)
+    let out: Vec<RouteTarget> = Vec.with_capacity(5u64)
     let g_name: str = "${prefix}_gauge"
     let s_name: str = "${prefix}_sum"
     let h_name: str = "${prefix}_histogram"
+    let e_name: str = "${prefix}_exp_histogram"
     let q_name: str = "${prefix}_summary"
 
     let g_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_gauge_table)
     let s_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_sum_table)
     let h_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_histogram_table)
+    let e_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.ch_otel_exp_histogram_table)
     let q_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_summary_table)
 
     let pg: bs_clickhouse.PreparedInsert = try {
@@ -98,6 +100,11 @@ priv fn make_otel_targets(
     } catch {
         bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${h_name}`: ${msg}" },
     }
+    let pe: bs_clickhouse.PreparedInsert = try {
+        bs_clickhouse.PreparedInsert.for_otel_metrics_exp_histogram(e_cfg)?
+    } catch {
+        bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${e_name}`: ${msg}" },
+    }
     let pq: bs_clickhouse.PreparedInsert = try {
         bs_clickhouse.PreparedInsert.for_otel_metrics_summary(q_cfg)?
     } catch {
@@ -107,6 +114,7 @@ priv fn make_otel_targets(
     out.push(RouteTarget { route_name: g_name, prepared: pg })
     out.push(RouteTarget { route_name: s_name, prepared: ps })
     out.push(RouteTarget { route_name: h_name, prepared: ph })
+    out.push(RouteTarget { route_name: e_name, prepared: pe })
     out.push(RouteTarget { route_name: q_name, prepared: pq })
     out
 }
@@ -415,6 +423,10 @@ priv fn encode_typed_otel_segments(
     let (hn, h_payload) = bs_clickhouse.encode_and_compress_metric_histograms(ch_cfg, batch, mut sc)?
     if hn > 0u64 && !h_payload.is_empty() {
         out.push(StagedSegment { route: "${prefix}_histogram", records: hn, payload: h_payload })
+    }
+    let (en, e_payload) = bs_clickhouse.encode_and_compress_metric_exp_histograms(ch_cfg, batch, mut sc)?
+    if en > 0u64 && !e_payload.is_empty() {
+        out.push(StagedSegment { route: "${prefix}_exp_histogram", records: en, payload: e_payload })
     }
     let (qn, q_payload) = bs_clickhouse.encode_and_compress_metric_summaries(ch_cfg, batch, mut sc)?
     if qn > 0u64 && !q_payload.is_empty() {

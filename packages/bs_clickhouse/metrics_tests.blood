@@ -1,5 +1,6 @@
 /// Tests for Wave 2 `bs_clickhouse`: generic arbitrary-schema Native encoding/sending
-/// and typed OTLP metric table encoders (`gauge`, `sum`, `histogram`, `summary`).
+/// and typed OTLP metric table encoders (`gauge`, `sum`, `histogram`,
+/// `exponential_histogram`, `summary`).
 namespace bs_clickhouse
 
 // ---------------------------------------------------------------------------
@@ -239,6 +240,94 @@ priv fn mt_make_mixed_batch() -> bs_core.MetricBatch {
         },
         5u64,
         12.5,
+        [],
+        [],
+        [],
+        [],
+        0u64,
+        [],
+        [],
+        0u64,
+        [],
+        [],
+        0u64,
+    )
+
+    // Row 8: ExponentialHistogram (Delta) with negative scale/offsets, non-empty buckets, zero_threshold.
+    let eh_mn: u32 = b.strings.intern("grpc_latency_ms")
+    let eh_desc: u32 = b.strings.intern("gRPC latency exponential histogram")
+    let eh_unit: u32 = b.strings.intern("ms")
+    let eh_svc: u32 = b.strings.intern("edge")
+    let eh_sn: u32 = b.strings.intern("scope-d")
+    let eh_sv: u32 = b.strings.intern("4.0.0")
+    b.push_exp_histogram_ids(
+        bs_core.MetricRowMetaIds {
+            metric_name: eh_mn
+            description: eh_desc
+            unit: eh_unit
+            service_name: eh_svc
+            resource_schema_url: h_empty
+            scope_schema_url: h_empty
+            scope_name: eh_sn
+            scope_version: eh_sv
+            kind: bs_core.MetricKind.ExponentialHistogram
+            temporality: bs_core.Temporality.Delta
+            start_time_ns: 180i64
+            time_ns: 280i64
+            flags: 5u32
+        },
+        bs_core.ExpHistogramData {
+            count: 28u64
+            sum: .Some(42.25)
+            min_val: .Some(-10.5)
+            max_val: .Some(100.75)
+            scale: -2i32
+            zero_count: 7u64
+            zero_threshold: 0.001
+            pos_offset: -3i32
+            neg_offset: -1i32
+        },
+        [4u64, 1u64, 9u64],
+        [2u64, 5u64],
+        [h_rk],
+        [h_rv],
+        4u64,
+        [],
+        [],
+        0u64,
+        [h_ak],
+        [h_av],
+        7u64,
+    )
+
+    // Row 9: Second ExponentialHistogram (Cumulative) with empty pos/neg buckets and absent sum/min/max.
+    b.push_exp_histogram_ids(
+        bs_core.MetricRowMetaIds {
+            metric_name: eh_mn
+            description: eh_desc
+            unit: eh_unit
+            service_name: eh_svc
+            resource_schema_url: h_empty
+            scope_schema_url: h_empty
+            scope_name: eh_sn
+            scope_version: eh_sv
+            kind: bs_core.MetricKind.ExponentialHistogram
+            temporality: bs_core.Temporality.Cumulative
+            start_time_ns: 190i64
+            time_ns: 290i64
+            flags: 0u32
+        },
+        bs_core.ExpHistogramData {
+            count: 3u64
+            sum: .None
+            min_val: .None
+            max_val: .None
+            scale: 3i32
+            zero_count: 3u64
+            zero_threshold: 0.0
+            pos_offset: 0i32
+            neg_offset: 0i32
+        },
         [],
         [],
         [],
@@ -498,6 +587,82 @@ priv fn mt_ref_histograms_block(batch: bs_core.MetricBatch) -> bh_types.Block {
     bh_types.Block { columns: cols, rows: rows.len() }
 }
 
+priv fn mt_ref_exp_histograms_block(batch: bs_core.MetricBatch) -> bh_types.Block {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.ExponentialHistogram)
+    let rows: [u64] = matched.view_of()
+    let cols: Vec<bh_types.Column> = mt_common_ref_columns(batch, rows)
+    let counts: Vec<u64> = []
+    let sums: Vec<f64> = []
+    let scales: Vec<i32> = []
+    let zero_counts: Vec<u64> = []
+    let pos_offsets: Vec<i32> = []
+    let pos_bucket_offs: Vec<u64> = [0u64]
+    let pos_bucket_vals: Vec<u64> = []
+    let neg_offsets: Vec<i32> = []
+    let neg_bucket_offs: Vec<u64> = [0u64]
+    let neg_bucket_vals: Vec<u64> = []
+    let flags: Vec<u32> = []
+    let mins: Vec<f64> = []
+    let maxs: Vec<f64> = []
+    let temps: Vec<i32> = []
+    let zero_thresholds: Vec<f64> = []
+    for r in rows {
+        counts.push(batch.exp_hist_counts[r])
+        sums.push(batch.exp_hist_sums[r])
+        scales.push(batch.exp_hist_scales[r])
+        zero_counts.push(batch.exp_hist_zero_counts[r])
+        pos_offsets.push(batch.exp_hist_pos_offsets[r])
+        let (ps, pe) = row_csr_range(batch.exp_hist_pos_bucket_offsets.view_of(), r)
+        let pi: u64 = ps
+        while pi < pe {
+            pos_bucket_vals.push(batch.exp_hist_pos_bucket_counts[pi])
+            pi += 1u64
+        }
+        pos_bucket_offs.push(pos_bucket_vals.len())
+        neg_offsets.push(batch.exp_hist_neg_offsets[r])
+        let (ns, ne) = row_csr_range(batch.exp_hist_neg_bucket_offsets.view_of(), r)
+        let ni: u64 = ns
+        while ni < ne {
+            neg_bucket_vals.push(batch.exp_hist_neg_bucket_counts[ni])
+            ni += 1u64
+        }
+        neg_bucket_offs.push(neg_bucket_vals.len())
+        flags.push(batch.flags[r])
+        mins.push(batch.exp_hist_mins[r])
+        maxs.push(batch.exp_hist_maxs[r])
+        temps.push(temporality_to_i32(batch.temporalities[r]))
+        zero_thresholds.push(batch.exp_hist_zero_thresholds[r])
+    }
+    cols.push(bh_types.Column { name: "Count", dtype: bh_types.DataType.UInt64, data: bh_types.ColumnData.UInt64(counts) })
+    cols.push(bh_types.Column { name: "Sum", dtype: bh_types.DataType.Float64, data: bh_types.ColumnData.Float64(sums) })
+    cols.push(bh_types.Column { name: "Scale", dtype: bh_types.DataType.Int32, data: bh_types.ColumnData.Int32(scales) })
+    cols.push(bh_types.Column { name: "ZeroCount", dtype: bh_types.DataType.UInt64, data: bh_types.ColumnData.UInt64(zero_counts) })
+    cols.push(bh_types.Column { name: "PositiveOffset", dtype: bh_types.DataType.Int32, data: bh_types.ColumnData.Int32(pos_offsets) })
+    cols.push(bh_types.Column {
+        name: "PositiveBucketCounts"
+        dtype: bh_types.DataType.Array(std.Box.new(bh_types.DataType.UInt64))
+        data: bh_types.ColumnData.Array(bh_types.ArrayColumn {
+            offsets: pos_bucket_offs
+            elements: std.Box.new(bh_types.ColumnData.UInt64(pos_bucket_vals))
+        })
+    })
+    cols.push(bh_types.Column { name: "NegativeOffset", dtype: bh_types.DataType.Int32, data: bh_types.ColumnData.Int32(neg_offsets) })
+    cols.push(bh_types.Column {
+        name: "NegativeBucketCounts"
+        dtype: bh_types.DataType.Array(std.Box.new(bh_types.DataType.UInt64))
+        data: bh_types.ColumnData.Array(bh_types.ArrayColumn {
+            offsets: neg_bucket_offs
+            elements: std.Box.new(bh_types.ColumnData.UInt64(neg_bucket_vals))
+        })
+    })
+    cols.push(bh_types.Column { name: "Flags", dtype: bh_types.DataType.UInt32, data: bh_types.ColumnData.UInt32(flags) })
+    cols.push(bh_types.Column { name: "Min", dtype: bh_types.DataType.Float64, data: bh_types.ColumnData.Float64(mins) })
+    cols.push(bh_types.Column { name: "Max", dtype: bh_types.DataType.Float64, data: bh_types.ColumnData.Float64(maxs) })
+    cols.push(bh_types.Column { name: "AggregationTemporality", dtype: bh_types.DataType.Int32, data: bh_types.ColumnData.Int32(temps) })
+    cols.push(bh_types.Column { name: "ZeroThreshold", dtype: bh_types.DataType.Float64, data: bh_types.ColumnData.Float64(zero_thresholds) })
+    bh_types.Block { columns: cols, rows: rows.len() }
+}
+
 priv fn mt_ref_summaries_block(batch: bs_core.MetricBatch) -> bh_types.Block {
     let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.Summary)
     let rows: [u64] = matched.view_of()
@@ -635,6 +800,101 @@ test "encode_native_metric_histograms matches encode_native_block byte-for-byte"
     assert raw[1u64] == 2u8
 }
 
+test "encode_native_metric_exp_histograms matches encode_native_block byte-for-byte" {
+    let batch: bs_core.MetricBatch = mt_make_mixed_batch()
+    let sc: EncodeScratch = EncodeScratch.new()
+    let n: u64 = encode_native_metric_exp_histograms(batch, mut sc)
+    assert n == 2u64
+    let ref_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(mt_ref_exp_histograms_block(batch), mut ref_out)
+    assert sc.wire.view_of() == ref_out.view_of()
+    // Verify column count header byte is 23 and row count is 2.
+    let raw: [u8] = sc.wire.view_of()
+    assert raw[0u64] == 23u8
+    assert raw[1u64] == 2u8
+}
+
+test "encode_native_metric_exp_histograms writes valid 0-row header when zero rows match" {
+    let no_match: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    no_match.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: "cpu_usage"
+            service_name: "api"
+            kind: bs_core.MetricKind.Gauge
+            start_time_ns: 100i64
+            time_ns: 200i64
+        },
+        0.5,
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    let sc: EncodeScratch = EncodeScratch.new()
+    // Seed scratch with non-empty bytes to verify clearing.
+    let mixed: bs_core.MetricBatch = mt_make_mixed_batch()
+    assert encode_native_metric_exp_histograms(mixed, mut sc) == 2u64
+
+    let eh_ref: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(mt_ref_exp_histograms_block(no_match), mut eh_ref)
+    assert encode_native_metric_exp_histograms(no_match, mut sc) == 0u64
+    assert sc.wire.view_of() == eh_ref.view_of()
+    let raw: [u8] = sc.wire.view_of()
+    assert raw[0u64] == 23u8
+    assert raw[1u64] == 0u8
+}
+
+test "encode_and_compress_metric_exp_histograms supports Zstd, Lz4, None and validates identifiers" {
+    let sc: EncodeScratch = EncodeScratch.new()
+    let empty: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let cfg_zstd: ClickHouseConfig = ClickHouseConfig {
+        database: "otel"
+        table: "otel_metrics_exponential_histogram"
+        compression: Compression.Zstd
+    }
+    let (en0, ep0) = encode_and_compress_metric_exp_histograms(cfg_zstd, empty, mut sc)?
+    assert en0 == 0u64 && ep0.len() == 0u64
+
+    let mixed: bs_core.MetricBatch = mt_make_mixed_batch()
+    let ref_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(mt_ref_exp_histograms_block(mixed), mut ref_out)
+
+    let (nz, pz) = encode_and_compress_metric_exp_histograms(cfg_zstd, mixed, mut sc)?
+    assert nz == 2u64
+    let z_dec: Vec<u8> = std.compress.zstd.decompress(pz.view_of(), 1_048_576u64)?
+    assert z_dec.view_of() == ref_out.view_of()
+
+    let cfg_lz4: ClickHouseConfig = ClickHouseConfig {
+        database: "otel"
+        table: "otel_metrics_exponential_histogram"
+        compression: Compression.Lz4
+    }
+    let (nl, pl) = encode_and_compress_metric_exp_histograms(cfg_lz4, mixed, mut sc)?
+    assert nl == 2u64
+    let l_dec: Vec<u8> = lz4_decompress_blocks(pl.view_of())?
+    assert l_dec.view_of() == ref_out.view_of()
+
+    let cfg_none: ClickHouseConfig = ClickHouseConfig {
+        database: "otel"
+        table: "otel_metrics_exponential_histogram"
+        compression: Compression.None
+    }
+    let (nn, pn) = encode_and_compress_metric_exp_histograms(cfg_none, mixed, mut sc)?
+    assert nn == 2u64
+    assert pn.view_of() == ref_out.view_of()
+
+    let bad_cfg: ClickHouseConfig = ClickHouseConfig { database: "bad;db", table: "t" }
+    let rejected: bool = try {
+        let _ = encode_and_compress_metric_exp_histograms(bad_cfg, mixed, mut sc)?
+        false
+    } catch {
+        bs_core.SinkError { kind, .. } => kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert_permanent_err(rejected)
+}
+
 test "encode_native_metric_summaries matches encode_native_block byte-for-byte" {
     let batch: bs_core.MetricBatch = mt_make_mixed_batch()
     let sc: EncodeScratch = EncodeScratch.new()
@@ -671,6 +931,11 @@ test "metric native encoders match encode_native_block on empty batches and reus
     encode_native_block(mt_ref_histograms_block(empty), mut h_ref)
     assert encode_native_metric_histograms(empty, mut sc) == 0u64
     assert sc.wire.view_of() == h_ref.view_of()
+
+    let eh_ref: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_native_block(mt_ref_exp_histograms_block(empty), mut eh_ref)
+    assert encode_native_metric_exp_histograms(empty, mut sc) == 0u64
+    assert sc.wire.view_of() == eh_ref.view_of()
 
     let q_ref: std.bytes.Bytes = std.bytes.Bytes.new()
     encode_native_block(mt_ref_summaries_block(empty), mut q_ref)
@@ -858,6 +1123,19 @@ test "PreparedInsert OTLP metric constructors build exact SQL clauses and send v
 
     let ph: PreparedInsert = PreparedInsert.for_otel_metrics_histogram(cfg)?
     assert std.url.query_param(query_of(ph.url_plain), "query")? == "INSERT INTO otel.custom_tbl (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, BucketCounts, ExplicitBounds, Flags, Min, Max, AggregationTemporality) FORMAT Native"
+
+    let peh: PreparedInsert = PreparedInsert.for_otel_metrics_exp_histogram(cfg)?
+    assert std.url.query_param(query_of(peh.url_plain), "query")? == "INSERT INTO otel.custom_tbl (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, Scale, ZeroCount, PositiveOffset, PositiveBucketCounts, NegativeOffset, NegativeBucketCounts, Flags, Min, Max, AggregationTemporality, ZeroThreshold) FORMAT Native"
+    assert std.url.query_param(query_of(peh.url_lz4), "decompress")? == "1"
+
+    let bad_db: ClickHouseConfig = ClickHouseConfig { database: "a-b", table: "t" }
+    let eh_db_rejected: bool = try {
+        let _ = PreparedInsert.for_otel_metrics_exp_histogram(bad_db)?
+        false
+    } catch {
+        bs_core.SinkError { kind, .. } => kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert_permanent_err(eh_db_rejected)
 
     let pq: PreparedInsert = PreparedInsert.for_otel_metrics_summary(cfg)?
     assert std.url.query_param(query_of(pq.url_plain), "query")? == "INSERT INTO otel.custom_tbl (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, ValueAtQuantiles.Quantile, ValueAtQuantiles.Value, Flags) FORMAT Native"

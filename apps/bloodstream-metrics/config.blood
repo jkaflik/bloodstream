@@ -20,6 +20,9 @@ pub struct PipelineSpec {
 pub struct MetricsAppConfig {
     pub listen_addr: str = "0.0.0.0"
     pub listen_port: u16 = 4318u16
+    pub grpc_enabled: bool = true
+    pub grpc_port: u16 = 4317u16
+    pub grpc_max_conns: u64 = 128u64
     pub max_body_bytes: u64 = 16_777_216u64
     pub drain_ms: u64 = 10_000u64
 
@@ -41,6 +44,7 @@ pub struct MetricsAppConfig {
     pub otel_gauge_table: str = "otel_metrics_gauge"
     pub otel_sum_table: str = "otel_metrics_sum"
     pub otel_histogram_table: str = "otel_metrics_histogram"
+    pub ch_otel_exp_histogram_table: str = "otel_metrics_exponential_histogram"
     pub otel_summary_table: str = "otel_metrics_summary"
 
     pub pipelines: Vec<PipelineSpec> = []
@@ -145,6 +149,9 @@ priv fn cfg_apply_server(mut cfg: MetricsAppConfig, root: toml.Value) fails { Co
     if root.get_table("server") is .Some(t) {
         if cfg_toml_str(t, "addr")? is .Some(v) { cfg.listen_addr = v }
         if cfg_toml_u16(t, "port")? is .Some(v) { cfg.listen_port = v }
+        if cfg_toml_bool(t, "grpc_enabled")? is .Some(v) { cfg.grpc_enabled = v }
+        if cfg_toml_u16(t, "grpc_port")? is .Some(v) { cfg.grpc_port = v }
+        if cfg_toml_u64(t, "grpc_max_conns")? is .Some(v) { cfg.grpc_max_conns = v }
         if cfg_toml_u64(t, "max_body_bytes")? is .Some(v) { cfg.max_body_bytes = v }
         if cfg_toml_u64(t, "drain_ms")? is .Some(v) { cfg.drain_ms = v }
     } else if root.get("server") is .Some(_) {
@@ -177,6 +184,7 @@ priv fn cfg_apply_clickhouse(mut cfg: MetricsAppConfig, root: toml.Value) fails 
         if cfg_toml_str(t, "otel_gauge_table")? is .Some(v) { cfg.otel_gauge_table = v }
         if cfg_toml_str(t, "otel_sum_table")? is .Some(v) { cfg.otel_sum_table = v }
         if cfg_toml_str(t, "otel_histogram_table")? is .Some(v) { cfg.otel_histogram_table = v }
+        if cfg_toml_str(t, "otel_exp_histogram_table")? is .Some(v) { cfg.ch_otel_exp_histogram_table = v }
         if cfg_toml_str(t, "otel_summary_table")? is .Some(v) { cfg.otel_summary_table = v }
     } else if root.get("clickhouse") is .Some(_) {
         fail ConfigError { msg: "TOML section `clickhouse` must be a table" }
@@ -330,6 +338,15 @@ pub fn apply_env_overrides(cfg: MetricsAppConfig) -> MetricsAppConfig needs { st
     if std.sys.Env.var("BLOODSTREAM_LISTEN_ADDR") is .Some(v) { out.listen_addr = v }
     if std.sys.Env.var("BLOODSTREAM_LISTEN_PORT") is .Some(v) {
         out.listen_port = cfg_env_u16("BLOODSTREAM_LISTEN_PORT", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_GRPC_ENABLED") is .Some(v) {
+        out.grpc_enabled = cfg_env_bool("BLOODSTREAM_GRPC_ENABLED", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_GRPC_PORT") is .Some(v) {
+        out.grpc_port = cfg_env_u16("BLOODSTREAM_GRPC_PORT", v)?
+    }
+    if std.sys.Env.var("BLOODSTREAM_GRPC_MAX_CONNS") is .Some(v) {
+        out.grpc_max_conns = cfg_env_u64("BLOODSTREAM_GRPC_MAX_CONNS", v)?
     }
     if std.sys.Env.var("BLOODSTREAM_MAX_BODY_BYTES") is .Some(v) {
         out.max_body_bytes = cfg_env_u64("BLOODSTREAM_MAX_BODY_BYTES", v)?
@@ -547,6 +564,7 @@ priv fn cfg_validate_pipelines(pipelines: [PipelineSpec]) fails { ConfigError } 
                 record_unique_route(mut seen_routes, "${p.name}_gauge", ctx)?
                 record_unique_route(mut seen_routes, "${p.name}_sum", ctx)?
                 record_unique_route(mut seen_routes, "${p.name}_histogram", ctx)?
+                record_unique_route(mut seen_routes, "${p.name}_exp_histogram", ctx)?
                 record_unique_route(mut seen_routes, "${p.name}_summary", ctx)?
             },
         }
@@ -557,6 +575,17 @@ priv fn cfg_validate_pipelines(pipelines: [PipelineSpec]) fails { ConfigError } 
 priv fn cfg_validate(cfg: MetricsAppConfig) fails { ConfigError } {
     if cfg.listen_port < 1u16 {
         fail ConfigError { msg: "server.port must be at least 1" }
+    }
+    if cfg.grpc_enabled {
+        if cfg.grpc_port < 1u16 {
+            fail ConfigError { msg: "server.grpc_port must be at least 1" }
+        }
+        if cfg.grpc_port == cfg.listen_port {
+            fail ConfigError { msg: "server.grpc_port must differ from server.port" }
+        }
+        if cfg.grpc_max_conns < 1u64 || cfg.grpc_max_conns > 4_096u64 {
+            fail ConfigError { msg: "server.grpc_max_conns must be in 1..=4096" }
+        }
     }
     if cfg.max_body_bytes < 1_024u64 || cfg.max_body_bytes > MAX_BODY_BYTES_LIMIT {
         fail ConfigError { msg: "server.max_body_bytes must be in 1024..=67108864" }
@@ -580,6 +609,7 @@ priv fn cfg_validate(cfg: MetricsAppConfig) fails { ConfigError } {
     cfg_validate_sql_ident(cfg.otel_gauge_table, "clickhouse.otel_gauge_table")?
     cfg_validate_sql_ident(cfg.otel_sum_table, "clickhouse.otel_sum_table")?
     cfg_validate_sql_ident(cfg.otel_histogram_table, "clickhouse.otel_histogram_table")?
+    cfg_validate_sql_ident(cfg.ch_otel_exp_histogram_table, "clickhouse.otel_exp_histogram_table")?
     cfg_validate_sql_ident(cfg.otel_summary_table, "clickhouse.otel_summary_table")?
     cfg_validate_pipelines(cfg.pipelines.view_of())?
 }

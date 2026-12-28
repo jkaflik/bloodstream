@@ -1033,3 +1033,132 @@ test "u64 overflow to i64 and malformed DateTime suffixes are rejected cleanly" 
         _ => assert false
     }
 }
+
+test "CompiledProjection projects ExponentialHistogram via TOML match_kinds" {
+    let raw = """
+name = "exp-hist-metrics"
+database = "analytics"
+table = "exp_hist"
+match_kinds = ["exponential_histogram"]
+
+[[column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[column]]
+name = "mtype"
+type = "String"
+expr = "metric_type()"
+
+[[column]]
+name = "kind_short"
+type = "LowCardinality(String)"
+expr = "metric_kind_short()"
+
+[[column]]
+name = "metric_name"
+type = "String"
+expr = "metric_name()"
+
+[[column]]
+name = "env"
+type = "String"
+expr = "resource.env"
+
+[[column]]
+name = "route"
+type = "String"
+expr = "attr.route"
+"""
+    let doc = toml.parse(raw) catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let spec = parse_projection_toml(doc) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert spec.match_kinds == [.ExponentialHistogram]
+
+    let alias_doc = toml.parse("""
+name = "exp-hist-alias"
+database = "analytics"
+table = "exp_hist"
+match_kinds = ["exp_histogram"]
+
+[[column]]
+name = "mtype"
+type = "String"
+expr = "metric_type()"
+""") catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let alias_spec = parse_projection_toml(alias_doc) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert alias_spec.match_kinds == [.ExponentialHistogram]
+
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: "req.gauge"
+            kind: .Gauge
+            time_ns: 1_700_000_000_000_000_000i64
+        },
+        1.0, ["env"], ["prod"], [], [], ["route"], ["/skip"],
+    )
+    let meta = bs_core.MetricRowMetaIds {
+        metric_name: b.strings.intern("req.duration")
+        kind: .ExponentialHistogram
+        temporality: .Cumulative
+        time_ns: 1_700_000_042_500_000_000i64
+    }
+    let rk: [u32] = [b.strings.intern("env")]
+    let rv: [u32] = [b.strings.intern("prod")]
+    let dk: [u32] = [b.strings.intern("route")]
+    let dv: [u32] = [b.strings.intern("/items")]
+    let data = bs_core.ExpHistogramData {
+        count: 15u64
+        sum: .Some(88.5)
+        min_val: .Some(0.5)
+        max_val: .Some(20.0)
+        scale: 3i32
+        zero_count: 2u64
+        zero_threshold: 0.001
+        pos_offset: 1i32
+        neg_offset: 0i32
+    }
+    b.push_exp_histogram_ids(meta, data, [4u64, 9u64], [], rk, rv, 4u64, [], [], 0u64, dk, dv, 6u64)
+
+    let (block, stats) = proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 1u64, projected_rows: 1u64, dropped_error_rows: 0u64 }
+    assert block.rows == 1u64
+
+    match read_block_col(block, "event_time") {
+        .DateTime(vs) => assert vs[0u64] == 1_700_000_042u32
+        _ => assert false
+    }
+    assert read_str_col(read_block_col(block, "mtype"), 0u64) == "exponential_histogram"
+    assert read_lc_str_col(read_block_col(block, "kind_short"), 0u64) == "exponential_histogram"
+    assert read_str_col(read_block_col(block, "metric_name"), 0u64) == "req.duration"
+    assert read_str_col(read_block_col(block, "env"), 0u64) == "prod"
+    assert read_str_col(read_block_col(block, "route"), 0u64) == "/items"
+}

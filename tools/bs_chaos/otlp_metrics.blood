@@ -313,6 +313,94 @@ priv fn encode_histogram_metric(
     mw.finish()
 }
 
+priv fn build_exp_histogram_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    envs: [str],
+) -> Vec<u8> {
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "http.server.exp_duration_${series_idx}")
+    mw.present_string(2u32, "Generated chaos exponential histogram")
+    mw.present_string(3u32, "ms")
+
+    let ehw = proto.Writer.new()
+    let start_ns: u64 = base_ts_ns - 30_000_000_000u64
+    let env_val: str = envs[rng.next_bound(envs.len())].clone()
+    let scales: [i32] = [-2i32, -1i32, 0i32, 1i32, 2i32, 3i32]
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64
+        let scale: i32 = scales[rng.next_bound(scales.len())]
+        let zero_count: u64 = rng.next_bound(10u64)
+
+        let pos_count: u64 = 1u64 + rng.next_bound(5u64)
+        let pos_buckets: Vec<u64> = Vec.with_capacity(pos_count)
+        let total: u64 = zero_count
+        let pi: u64 = 0u64
+        while pi < pos_count {
+            let c: u64 = rng.next_bound(40u64)
+            pos_buckets.push(c)
+            total += c
+            pi += 1u64
+        }
+        let pos_offset: i32 = rng.next_bound(7u64).to_i32() - 3i32
+
+        let neg_count: u64 = rng.next_bound(4u64)
+        let neg_buckets: Vec<u64> = Vec.with_capacity(neg_count)
+        let ni: u64 = 0u64
+        while ni < neg_count {
+            let c: u64 = rng.next_bound(20u64)
+            neg_buckets.push(c)
+            total += c
+            ni += 1u64
+        }
+        let neg_offset: i32 = rng.next_bound(5u64).to_i32() - 2i32
+
+        push_kv_string(mut dp, 1u32, "env", env_val)
+        dp.fixed64(2u32, start_ns)
+        dp.fixed64(3u32, ts_ns)
+        dp.fixed64(4u32, total)
+        if rng.next_bool(85u64) {
+            dp.double(5u32, total.to_f64() * 8.25)
+        }
+        dp.sint32(6u32, scale)
+        dp.fixed64(7u32, zero_count)
+
+        let pos_w = proto.Writer.new()
+        pos_w.sint32(1u32, pos_offset)
+        pos_w.packed_uint64(2u32, pos_buckets.view_of())
+        dp.message(8u32, pos_w.finish())
+
+        if neg_count > 0u64 {
+            let neg_w = proto.Writer.new()
+            neg_w.sint32(1u32, neg_offset)
+            neg_w.packed_uint64(2u32, neg_buckets.view_of())
+            dp.message(9u32, neg_w.finish())
+        }
+
+        if rng.next_bool(12u64) {
+            dp.uint32(10u32, bs_core.FLAG_NO_RECORDED_VALUE)
+        }
+        if rng.next_bool(70u64) {
+            dp.double(12u32, 0.5 + rng.next_bound(4u64).to_f64())
+        }
+        if rng.next_bool(70u64) {
+            dp.double(13u32, 150.0 + rng.next_bound(600u64).to_f64())
+        }
+        dp.double(14u32, 0.001)
+        ehw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    let temporality: i32 = if rng.next_bool(20u64) { 1i32 } else { 2i32 }
+    ehw.enum_i32(2u32, temporality)
+    mw.message(10u32, ehw.finish())
+    mw.finish()
+}
+
 priv fn encode_summary_metric(
     mut rng: Rng,
     series_idx: u64,
@@ -361,7 +449,7 @@ priv fn encode_summary_metric(
 
 /// Builds an uncompressed OTLP `ExportMetricsServiceRequest` protobuf payload
 /// covering Gauges (Float64/Int64 + FLAG_NO_RECORDED_VALUE), monotonic and
-/// non-monotonic cumulative Int64 Sums, Histograms, and Summaries.
+/// non-monotonic cumulative Int64 Sums, Histograms, ExponentialHistograms, and Summaries.
 pub fn build_otlp_metrics_wire(
     mut rng: Rng,
     series_count: u64,
@@ -396,7 +484,7 @@ pub fn build_otlp_metrics_wire(
     let s: u64 = 0u64
     while s < series_count {
         let series_ts: u64 = base_ts_ns + s * 10_000_000_000u64
-        let kind_idx: u64 = s % 5u64
+        let kind_idx: u64 = s % 6u64
         let metric_bytes: Vec<u8> = if kind_idx == 0u64 {
             encode_gauge_metric(mut rng, s, points_per_series, series_ts, envs, regions)
         } else if kind_idx == 1u64 {
@@ -405,6 +493,8 @@ pub fn build_otlp_metrics_wire(
             encode_non_monotonic_sum_metric(mut rng, s, points_per_series, series_ts, regions)
         } else if kind_idx == 3u64 {
             encode_histogram_metric(mut rng, s, points_per_series, series_ts, envs)
+        } else if kind_idx == 4u64 {
+            build_exp_histogram_metric(mut rng, s, points_per_series, series_ts, envs)
         } else {
             encode_summary_metric(mut rng, s, points_per_series, series_ts, regions)
         }

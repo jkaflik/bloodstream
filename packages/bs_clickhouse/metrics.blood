@@ -1,11 +1,13 @@
 /// Generic arbitrary-schema ClickHouse `Native` encoding/sending and typed
 /// OTLP metric table encoders (`otel_metrics_gauge`, `otel_metrics_sum`,
-/// `otel_metrics_histogram`, `otel_metrics_summary`) from `bs_core.MetricBatch`.
+/// `otel_metrics_histogram`, `otel_metrics_exponential_histogram`,
+/// `otel_metrics_summary`) from `bs_core.MetricBatch`.
 namespace bs_clickhouse
 
 const OTEL_METRICS_GAUGE_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags)"
 const OTEL_METRICS_SUM_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags, AggregationTemporality, IsMonotonic)"
 const OTEL_METRICS_HISTOGRAM_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, BucketCounts, ExplicitBounds, Flags, Min, Max, AggregationTemporality)"
+const OTEL_METRICS_EXP_HISTOGRAM_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, Scale, ZeroCount, PositiveOffset, PositiveBucketCounts, NegativeOffset, NegativeBucketCounts, Flags, Min, Max, AggregationTemporality, ZeroThreshold)"
 const OTEL_METRICS_SUMMARY_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, ValueAtQuantiles.Quantile, ValueAtQuantiles.Value, Flags)"
 
 // ---------------------------------------------------------------------------
@@ -382,6 +384,21 @@ priv fn write_native_filtered_f64_col(
     }
 }
 
+priv fn write_native_filtered_i32_col(
+    name: str,
+    rows: [u64],
+    values: [i32],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Int32", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push_u32_le(values[rows[r]].to_u32())
+        r += 1u64
+    }
+}
+
 priv fn write_native_filtered_temporality_col(
     rows: [u64],
     temporalities: [bs_core.Temporality],
@@ -745,6 +762,84 @@ pub fn PreparedInsert.for_otel_metrics_histogram(
     cfg: ClickHouseConfig,
 ) -> PreparedInsert fails { bs_core.SinkError } {
     make_prepared_insert_for_cols(cfg, OTEL_METRICS_HISTOGRAM_COLS)?
+}
+
+/// Encodes all `MetricKind.ExponentialHistogram` rows in `batch` directly into
+/// `sc.wire` using the 23-column `otel_metrics_exponential_histogram` schema.
+/// Returns the encoded row count.
+pub fn encode_native_metric_exp_histograms(
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> u64 {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.ExponentialHistogram)
+    let rows_view: [u64] = matched.view_of()
+    let nrows: u64 = rows_view.len()
+    prepare_metric_wire(batch, nrows, mut sc)
+
+    bh_types.write_varuint(23u64, mut sc.wire)
+    bh_types.write_varuint(nrows, mut sc.wire)
+    write_native_metric_common_cols(batch, rows_view, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    // 11. Count: UInt64
+    write_native_filtered_u64_col("Count", rows_view, batch.exp_hist_counts.view_of(), mut sc.wire)
+    // 12. Sum: Float64
+    write_native_filtered_f64_col("Sum", rows_view, batch.exp_hist_sums.view_of(), mut sc.wire)
+    // 13. Scale: Int32
+    write_native_filtered_i32_col("Scale", rows_view, batch.exp_hist_scales.view_of(), mut sc.wire)
+    // 14. ZeroCount: UInt64
+    write_native_filtered_u64_col("ZeroCount", rows_view, batch.exp_hist_zero_counts.view_of(), mut sc.wire)
+    // 15. PositiveOffset: Int32
+    write_native_filtered_i32_col("PositiveOffset", rows_view, batch.exp_hist_pos_offsets.view_of(), mut sc.wire)
+    // 16. PositiveBucketCounts: Array(UInt64)
+    write_native_filtered_u64_array_col(
+        "PositiveBucketCounts",
+        rows_view,
+        batch.exp_hist_pos_bucket_offsets.view_of(),
+        batch.exp_hist_pos_bucket_counts.view_of(),
+        mut sc.wire,
+    )
+    // 17. NegativeOffset: Int32
+    write_native_filtered_i32_col("NegativeOffset", rows_view, batch.exp_hist_neg_offsets.view_of(), mut sc.wire)
+    // 18. NegativeBucketCounts: Array(UInt64)
+    write_native_filtered_u64_array_col(
+        "NegativeBucketCounts",
+        rows_view,
+        batch.exp_hist_neg_bucket_offsets.view_of(),
+        batch.exp_hist_neg_bucket_counts.view_of(),
+        mut sc.wire,
+    )
+    // 19. Flags: UInt32
+    write_native_filtered_u32_col("Flags", rows_view, batch.flags.view_of(), mut sc.wire)
+    // 20. Min: Float64
+    write_native_filtered_f64_col("Min", rows_view, batch.exp_hist_mins.view_of(), mut sc.wire)
+    // 21. Max: Float64
+    write_native_filtered_f64_col("Max", rows_view, batch.exp_hist_maxs.view_of(), mut sc.wire)
+    // 22. AggregationTemporality: Int32
+    write_native_filtered_temporality_col(rows_view, batch.temporalities.view_of(), mut sc.wire)
+    // 23. ZeroThreshold: Float64
+    write_native_filtered_f64_col("ZeroThreshold", rows_view, batch.exp_hist_zero_thresholds.view_of(), mut sc.wire)
+    nrows
+}
+
+/// Encodes and compresses all `MetricKind.ExponentialHistogram` rows in `batch`.
+pub fn encode_and_compress_metric_exp_histograms(
+    cfg: ClickHouseConfig,
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> (u64, Vec<u8>) fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let nrows: u64 = encode_native_metric_exp_histograms(batch, mut sc)
+    if nrows == 0u64 {
+        return (0u64, [])
+    }
+    let payload: Vec<u8> = compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+    (nrows, payload)
+}
+
+/// Pre-builds a `PreparedInsert` for the 23-column `otel_metrics_exponential_histogram` schema.
+pub fn PreparedInsert.for_otel_metrics_exp_histogram(
+    cfg: ClickHouseConfig,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    make_prepared_insert_for_cols(cfg, OTEL_METRICS_EXP_HISTOGRAM_COLS)?
 }
 
 /// Encodes all `MetricKind.Summary` rows in `batch` directly into `sc.wire` using

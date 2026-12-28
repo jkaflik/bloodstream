@@ -908,3 +908,191 @@ test "replace_regex caps chained expansion output to 65536 bytes" {
     }
     assert val.len() == 65_536u64
 }
+
+priv fn make_exp_hist_row(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    data: bs_core.ExpHistogramData,
+    pos_buckets: [u64],
+    neg_buckets: [u64],
+    res_keys: [str],
+    res_vals: [str],
+    dp_keys: [str],
+    dp_vals: [str],
+) {
+    let meta: bs_core.MetricRowMetaIds = bs_core.MetricRowMetaIds {
+        metric_name: b.strings.intern(name)
+        kind: .ExponentialHistogram
+        temporality: .Cumulative
+        start_time_ns: 100i64
+        time_ns: 2_000i64
+    }
+    let rk_ids: Vec<u32> = Vec.with_capacity(res_keys.len())
+    let rv_ids: Vec<u32> = Vec.with_capacity(res_vals.len())
+    let r_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < res_keys.len() {
+        rk_ids.push(b.strings.intern(res_keys[i]))
+        rv_ids.push(b.strings.intern(res_vals[i]))
+        r_bytes += res_vals[i].len()
+        i += 1u64
+    }
+    let dk_ids: Vec<u32> = Vec.with_capacity(dp_keys.len())
+    let dv_ids: Vec<u32> = Vec.with_capacity(dp_vals.len())
+    let d_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < dp_keys.len() {
+        dk_ids.push(b.strings.intern(dp_keys[j]))
+        dv_ids.push(b.strings.intern(dp_vals[j]))
+        d_bytes += dp_vals[j].len()
+        j += 1u64
+    }
+    b.push_exp_histogram_ids(
+        meta,
+        data,
+        pos_buckets,
+        neg_buckets,
+        rk_ids.view_of(), rv_ids.view_of(), r_bytes,
+        [], [], 0u64,
+        dk_ids.view_of(), dv_ids.view_of(), d_bytes,
+    )
+}
+
+priv fn assert_exp_hist_row_eq(
+    b: bs_core.MetricBatch,
+    row: u64,
+    expected_name: str,
+    want: bs_core.ExpHistogramData,
+    want_pos: [u64],
+    want_neg: [u64],
+) {
+    assert b.metric_name(row) == expected_name
+    assert b.kinds[row] == bs_core.MetricKind.ExponentialHistogram
+    assert b.temporalities[row] == bs_core.Temporality.Cumulative
+    assert b.exp_hist_counts[row] == want.count
+    match want.sum {
+        .Some(v) => {
+            assert b.exp_hist_has_sum[row] == 1u8
+            assert b.exp_hist_sums[row] == v
+        }
+        .None => assert b.exp_hist_has_sum[row] == 0u8
+    }
+    match want.min_val {
+        .Some(v) => {
+            assert b.exp_hist_has_min[row] == 1u8
+            assert b.exp_hist_mins[row] == v
+        }
+        .None => assert b.exp_hist_has_min[row] == 0u8
+    }
+    match want.max_val {
+        .Some(v) => {
+            assert b.exp_hist_has_max[row] == 1u8
+            assert b.exp_hist_maxs[row] == v
+        }
+        .None => assert b.exp_hist_has_max[row] == 0u8
+    }
+    assert b.exp_hist_scales[row] == want.scale
+    assert b.exp_hist_zero_counts[row] == want.zero_count
+    assert b.exp_hist_zero_thresholds[row] == want.zero_threshold
+    assert b.exp_hist_pos_offsets[row] == want.pos_offset
+    let (ps, pe) = b.exp_hist_pos_bucket_range(row)
+    assert (pe - ps) == want_pos.len()
+    let pi: u64 = 0u64
+    while pi < want_pos.len() {
+        assert b.exp_hist_pos_bucket_counts[ps + pi] == want_pos[pi]
+        pi += 1u64
+    }
+    assert b.exp_hist_neg_offsets[row] == want.neg_offset
+    let (ns, ne) = b.exp_hist_neg_bucket_range(row)
+    assert (ne - ns) == want_neg.len()
+    let ni: u64 = 0u64
+    while ni < want_neg.len() {
+        assert b.exp_hist_neg_bucket_counts[ns + ni] == want_neg[ni]
+        ni += 1u64
+    }
+}
+
+test "filter, rename, and attribute-transform preserve ExponentialHistogram payload" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let d0: bs_core.ExpHistogramData = bs_core.ExpHistogramData {
+        count: 10u64
+        sum: .Some(5.5)
+        min_val: .None
+        max_val: .Some(3.0)
+        scale: 2i32
+        zero_count: 1u64
+        zero_threshold: 0.01
+        pos_offset: 1i32
+        neg_offset: 0i32
+    }
+    let d1: bs_core.ExpHistogramData = bs_core.ExpHistogramData {
+        count: 42u64
+        sum: .Some(123.75)
+        min_val: .Some(-4.5)
+        max_val: .Some(19.25)
+        scale: 3i32
+        zero_count: 5u64
+        zero_threshold: 0.001
+        pos_offset: -2i32
+        neg_offset: 4i32
+    }
+    make_gauge_f64(mut src, "req.gauge", 1.0, ["env"], ["prod"], [], [], [], [])
+    make_exp_hist_row(mut src, "req.drop_me", d0, [9u64], [8u64, 7u64], ["env"], ["dev"], ["route"], ["/skip"])
+    make_exp_hist_row(mut src, "req.latency", d1, [1u64, 3u64, 11u64], [2u64, 6u64], ["env"], ["PROD"], ["route"], ["/v1/items/9"])
+
+    // 1. TOML filter with include_kinds = ["exponential_histogram"] (exercises copy_row_into)
+    let filter_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exponential_histogram"]
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "PROD" }]
+""")?
+    let filter_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(filter_toml)?)?
+    let filtered: bs_core.MetricBatch = filter_plan.apply(src)
+    assert filtered.len() == 1u64
+    assert_exp_hist_row_eq(filtered, 0u64, "req.latency", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+
+    // 2. Rename without attr_rules (exercises copy_row_with_metric_name -> copy_row_scalars_and_dists)
+    let rename_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exp_histogram"]
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "PROD" }]
+
+[[rename]]
+from = "req.latency"
+to = "http.server.duration"
+""")?
+    let rename_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(rename_toml)?)?
+    let renamed: bs_core.MetricBatch = rename_plan.apply(src)
+    assert renamed.len() == 1u64
+    assert_exp_hist_row_eq(renamed, 0u64, "http.server.duration", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+
+    // 3. Filter + rename + attr_rules (exercises copy_row_with_attrs -> copy_row_scalars_and_dists)
+    let full_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exponential_histogram"]
+
+[[rename]]
+from = "req.latency"
+to = "http.server.duration"
+
+[[attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[[attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+""")?
+    let full_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(full_toml)?)?
+    let transformed: bs_core.MetricBatch = full_plan.apply(src)
+    assert transformed.len() == 2u64
+    assert_exp_hist_row_eq(transformed, 0u64, "req.drop_me", d0, [9u64], [8u64, 7u64])
+    assert transformed.find_res_attr(0u64, "env") == .Some("dev")
+    assert_exp_hist_row_eq(transformed, 1u64, "http.server.duration", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+    assert transformed.find_res_attr(1u64, "env") == .Some("prod")
+    assert transformed.find_attr(1u64, "route") == .Some("/v1/items/:id")
+}

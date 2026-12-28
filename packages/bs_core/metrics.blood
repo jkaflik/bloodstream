@@ -1,13 +1,15 @@
 /// Flat, interned columnar representation of OpenTelemetry metrics for Bloodstream.
 ///
-/// Preserves typed OTLP semantics (Gauge, Sum, Histogram, Summary; temporality;
-/// monotonicity; exact `i64` vs `f64` values; histogram buckets/bounds and optional
+/// Preserves typed OTLP semantics (Gauge, Sum, Histogram, ExponentialHistogram,
+/// Summary; temporality; monotonicity; exact `i64` vs `f64` values; histogram
+/// buckets/bounds, exponential histogram scale/zero/pos/neg buckets, and optional
 /// sum/min/max; summary quantiles; and resource/scope/datapoint attributes).
 ///
 /// All string columns store deduplicated `u32` IDs into `strings`. Variable-length
-/// attributes, histogram buckets/bounds, and summary quantiles use cumulative
-/// end-offset CSR encoding (`row i` owns `[prev_end .. offsets[i]]`). Non-histogram
-/// and non-summary rows append zero array elements to the respective CSR value arrays.
+/// attributes, histogram buckets/bounds, exponential histogram buckets, and summary
+/// quantiles use cumulative end-offset CSR encoding (`row i` owns
+/// `[prev_end .. offsets[i]]`). Non-histogram, non-exponential-histogram, and
+/// non-summary rows append zero array elements to the respective CSR value arrays.
 namespace bs_core
 
 /// Maximum number of elements allowed in a `u32`-indexed CSR column.
@@ -19,6 +21,7 @@ pub enum MetricKind {
     Gauge
     Sum
     Histogram
+    ExponentialHistogram
     Summary
 }
 
@@ -75,6 +78,20 @@ pub struct MetricRowMetaIds {
     pub meta_expanded_bytes: u64 = 0u64
 }
 
+/// Scalar fields for one OTLP exponential histogram datapoint row.
+@derive(Eq)
+pub struct ExpHistogramData {
+    pub count: u64 = 0u64
+    pub sum: Option<f64> = .None
+    pub min_val: Option<f64> = .None
+    pub max_val: Option<f64> = .None
+    pub scale: i32 = 0i32
+    pub zero_count: u64 = 0u64
+    pub zero_threshold: f64 = 0.0
+    pub pos_offset: i32 = 0i32
+    pub neg_offset: i32 = 0i32
+}
+
 /// Flat, interned columnar batch of generic OTLP metric datapoints.
 @derive(Eq)
 pub struct MetricBatch {
@@ -108,6 +125,22 @@ pub struct MetricBatch {
     pub hist_bucket_counts: Vec<u64>
     pub hist_bound_offsets: Vec<u32>
     pub hist_explicit_bounds: Vec<f64>
+    pub exp_hist_counts: Vec<u64>
+    pub exp_hist_sums: Vec<f64>
+    pub exp_hist_has_sum: Vec<u8>
+    pub exp_hist_mins: Vec<f64>
+    pub exp_hist_has_min: Vec<u8>
+    pub exp_hist_maxs: Vec<f64>
+    pub exp_hist_has_max: Vec<u8>
+    pub exp_hist_scales: Vec<i32>
+    pub exp_hist_zero_counts: Vec<u64>
+    pub exp_hist_zero_thresholds: Vec<f64>
+    pub exp_hist_pos_offsets: Vec<i32>
+    pub exp_hist_pos_bucket_offsets: Vec<u32>
+    pub exp_hist_pos_bucket_counts: Vec<u64>
+    pub exp_hist_neg_offsets: Vec<i32>
+    pub exp_hist_neg_bucket_offsets: Vec<u32>
+    pub exp_hist_neg_bucket_counts: Vec<u64>
     pub summary_counts: Vec<u64>
     pub summary_sums: Vec<f64>
     pub summary_quantile_offsets: Vec<u32>
@@ -231,6 +264,48 @@ priv fn push_empty_histogram(mut b: MetricBatch) {
     b.hist_has_max.push(0u8)
     b.hist_bucket_offsets.push(b.hist_bucket_counts.len().to_u32())
     b.hist_bound_offsets.push(b.hist_explicit_bounds.len().to_u32())
+}
+
+priv fn push_empty_exp_histogram(mut b: MetricBatch) {
+    b.exp_hist_counts.push(0u64)
+    b.exp_hist_sums.push(0.0)
+    b.exp_hist_has_sum.push(0u8)
+    b.exp_hist_mins.push(0.0)
+    b.exp_hist_has_min.push(0u8)
+    b.exp_hist_maxs.push(0.0)
+    b.exp_hist_has_max.push(0u8)
+    b.exp_hist_scales.push(0i32)
+    b.exp_hist_zero_counts.push(0u64)
+    b.exp_hist_zero_thresholds.push(0.0)
+    b.exp_hist_pos_offsets.push(0i32)
+    b.exp_hist_pos_bucket_offsets.push(b.exp_hist_pos_bucket_counts.len().to_u32())
+    b.exp_hist_neg_offsets.push(0i32)
+    b.exp_hist_neg_bucket_offsets.push(b.exp_hist_neg_bucket_counts.len().to_u32())
+}
+
+priv fn push_u64_slice(mut dst: Vec<u64>, src: [u64]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i += 1u64
+    }
+}
+
+priv fn copy_u64_csr_range(
+    src_offsets: [u32],
+    src_vals: [u64],
+    row: u64,
+    mut dst_offsets: Vec<u32>,
+    mut dst_vals: Vec<u64>,
+) {
+    let (start, end) = csr_range(src_offsets, row)
+    assert (end - start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst_vals.len())
+    let i: u64 = start
+    while i < end {
+        dst_vals.push(src_vals[i])
+        i += 1u64
+    }
+    dst_offsets.push(dst_vals.len().to_u32())
 }
 
 priv fn push_empty_summary(mut b: MetricBatch) {
@@ -426,6 +501,22 @@ pub fn MetricBatch.new() -> MetricBatch {
         hist_bucket_counts: []
         hist_bound_offsets: []
         hist_explicit_bounds: []
+        exp_hist_counts: []
+        exp_hist_sums: []
+        exp_hist_has_sum: []
+        exp_hist_mins: []
+        exp_hist_has_min: []
+        exp_hist_maxs: []
+        exp_hist_has_max: []
+        exp_hist_scales: []
+        exp_hist_zero_counts: []
+        exp_hist_zero_thresholds: []
+        exp_hist_pos_offsets: []
+        exp_hist_pos_bucket_offsets: []
+        exp_hist_pos_bucket_counts: []
+        exp_hist_neg_offsets: []
+        exp_hist_neg_bucket_offsets: []
+        exp_hist_neg_bucket_counts: []
         summary_counts: []
         summary_sums: []
         summary_quantile_offsets: []
@@ -478,6 +569,22 @@ pub fn MetricBatch.with_capacity(cap: u64) -> MetricBatch {
         hist_bucket_counts: []
         hist_bound_offsets: Vec.with_capacity(cap)
         hist_explicit_bounds: []
+        exp_hist_counts: Vec.with_capacity(cap)
+        exp_hist_sums: Vec.with_capacity(cap)
+        exp_hist_has_sum: Vec.with_capacity_u8(cap)
+        exp_hist_mins: Vec.with_capacity(cap)
+        exp_hist_has_min: Vec.with_capacity_u8(cap)
+        exp_hist_maxs: Vec.with_capacity(cap)
+        exp_hist_has_max: Vec.with_capacity_u8(cap)
+        exp_hist_scales: Vec.with_capacity(cap)
+        exp_hist_zero_counts: Vec.with_capacity(cap)
+        exp_hist_zero_thresholds: Vec.with_capacity(cap)
+        exp_hist_pos_offsets: Vec.with_capacity(cap)
+        exp_hist_pos_bucket_offsets: Vec.with_capacity(cap)
+        exp_hist_pos_bucket_counts: []
+        exp_hist_neg_offsets: Vec.with_capacity(cap)
+        exp_hist_neg_bucket_offsets: Vec.with_capacity(cap)
+        exp_hist_neg_bucket_counts: []
         summary_counts: Vec.with_capacity(cap)
         summary_sums: Vec.with_capacity(cap)
         summary_quantile_offsets: Vec.with_capacity(cap)
@@ -543,6 +650,22 @@ pub fn MetricBatch.clear(mut b: MetricBatch) {
     b.hist_bucket_counts.clear()
     b.hist_bound_offsets.clear()
     b.hist_explicit_bounds.clear()
+    b.exp_hist_counts.clear()
+    b.exp_hist_sums.clear()
+    b.exp_hist_has_sum.clear()
+    b.exp_hist_mins.clear()
+    b.exp_hist_has_min.clear()
+    b.exp_hist_maxs.clear()
+    b.exp_hist_has_max.clear()
+    b.exp_hist_scales.clear()
+    b.exp_hist_zero_counts.clear()
+    b.exp_hist_zero_thresholds.clear()
+    b.exp_hist_pos_offsets.clear()
+    b.exp_hist_pos_bucket_offsets.clear()
+    b.exp_hist_pos_bucket_counts.clear()
+    b.exp_hist_neg_offsets.clear()
+    b.exp_hist_neg_bucket_offsets.clear()
+    b.exp_hist_neg_bucket_counts.clear()
     b.summary_counts.clear()
     b.summary_sums.clear()
     b.summary_quantile_offsets.clear()
@@ -564,17 +687,25 @@ pub fn MetricBatch.clear(mut b: MetricBatch) {
 pub fn MetricBatch.approx_bytes(b: MetricBatch) -> u64 {
     // Per row: 8x u32 string IDs (32) + 3x enum/bool tags (3) + is_monotonic u8 (1)
     //        + 2x i64 timestamps (16) + u32 flags (4) + f64 + i64 values (16)
-    //        + histogram scalars (3x u64/f64 = 24 + 3x u8 = 3 -> 27 + 8 count = 35)
-    //        + summary scalars (u64 + f64 = 16) + 6x u32 CSR offsets (24) = 147 bytes.
-    let fixed: u64 = std.u64.saturating_mul(b.rows, 147u64)
-    let id_count: u64 = b.res_attr_key_ids.len() + b.res_attr_val_ids.len()
-        + b.scope_attr_key_ids.len() + b.scope_attr_val_ids.len()
-        + b.attr_key_ids.len() + b.attr_val_ids.len()
+    //        + histogram scalars (3x u64/f64 = 24 + 3x u8 = 3 + 8 count = 35)
+    //        + exp_hist scalars (6x u64/f64 = 48 + 3x u8 = 3 + 3x i32 = 12 -> 63)
+    //        + summary scalars (u64 + f64 = 16) + 8x u32 CSR offsets (32) = 218 bytes.
+    let fixed: u64 = std.u64.saturating_mul(b.rows, 218u64)
+    let id_count: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(b.res_attr_key_ids.len(), b.res_attr_val_ids.len()),
+            std.u64.saturating_add(b.scope_attr_key_ids.len(), b.scope_attr_val_ids.len()),
+        ),
+        std.u64.saturating_add(b.attr_key_ids.len(), b.attr_val_ids.len()),
+    )
     let id_bytes: u64 = std.u64.saturating_mul(id_count, 4u64)
-    let wide_count: u64 = b.hist_bucket_counts.len()
-        + b.hist_explicit_bounds.len()
-        + b.summary_quantiles.len()
-        + b.summary_quantile_values.len()
+    let wide_count: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_add(b.hist_bucket_counts.len(), b.hist_explicit_bounds.len()),
+            std.u64.saturating_add(b.exp_hist_pos_bucket_counts.len(), b.exp_hist_neg_bucket_counts.len()),
+        ),
+        std.u64.saturating_add(b.summary_quantiles.len(), b.summary_quantile_values.len()),
+    )
     let wide_bytes: u64 = std.u64.saturating_mul(wide_count, 8u64)
     let pool_bytes: u64 = std.u64.saturating_add(
         b.strings.bytes.len(),
@@ -591,50 +722,82 @@ pub fn MetricBatch.expanded_bytes(b: MetricBatch) -> u64 {
     std.u64.saturating_add(b.approx_bytes(), b.expanded_str_bytes)
 }
 
+priv fn sat_sum_u64(vals: [u64]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < vals.len() {
+        total = std.u64.saturating_add(total, vals[i])
+        i += 1u64
+    }
+    total
+}
+
 /// Estimated retained heap capacity (including vector spare capacity and interning index).
 pub fn MetricBatch.allocated_bytes(b: MetricBatch) -> u64 {
-    let u32_caps: u64 = b.metric_name_ids.cap()
-        + b.description_ids.cap()
-        + b.unit_ids.cap()
-        + b.service_name_ids.cap()
-        + b.resource_schema_url_ids.cap()
-        + b.scope_schema_url_ids.cap()
-        + b.scope_name_ids.cap()
-        + b.scope_version_ids.cap()
-        + b.flags.cap()
-        + b.hist_bucket_offsets.cap()
-        + b.hist_bound_offsets.cap()
-        + b.summary_quantile_offsets.cap()
-        + b.res_attr_offsets.cap()
-        + b.res_attr_key_ids.cap()
-        + b.res_attr_val_ids.cap()
-        + b.scope_attr_offsets.cap()
-        + b.scope_attr_key_ids.cap()
-        + b.scope_attr_val_ids.cap()
-        + b.attr_offsets.cap()
-        + b.attr_key_ids.cap()
-        + b.attr_val_ids.cap()
-    let u64_caps: u64 = b.start_time_ns.cap()
-        + b.time_ns.cap()
-        + b.values_f64.cap()
-        + b.values_i64.cap()
-        + b.hist_counts.cap()
-        + b.hist_sums.cap()
-        + b.hist_mins.cap()
-        + b.hist_maxs.cap()
-        + b.hist_bucket_counts.cap()
-        + b.hist_explicit_bounds.cap()
-        + b.summary_counts.cap()
-        + b.summary_sums.cap()
-        + b.summary_quantiles.cap()
-        + b.summary_quantile_values.cap()
-    let byte_caps: u64 = b.kinds.cap()
-        + b.temporalities.cap()
-        + b.is_monotonic.cap()
-        + b.value_kinds.cap()
-        + b.hist_has_sum.cap()
-        + b.hist_has_min.cap()
-        + b.hist_has_max.cap()
+    let u32_caps: u64 = sat_sum_u64([
+        b.metric_name_ids.cap(),
+        b.description_ids.cap(),
+        b.unit_ids.cap(),
+        b.service_name_ids.cap(),
+        b.resource_schema_url_ids.cap(),
+        b.scope_schema_url_ids.cap(),
+        b.scope_name_ids.cap(),
+        b.scope_version_ids.cap(),
+        b.flags.cap(),
+        b.hist_bucket_offsets.cap(),
+        b.hist_bound_offsets.cap(),
+        b.exp_hist_scales.cap(),
+        b.exp_hist_pos_offsets.cap(),
+        b.exp_hist_pos_bucket_offsets.cap(),
+        b.exp_hist_neg_offsets.cap(),
+        b.exp_hist_neg_bucket_offsets.cap(),
+        b.summary_quantile_offsets.cap(),
+        b.res_attr_offsets.cap(),
+        b.res_attr_key_ids.cap(),
+        b.res_attr_val_ids.cap(),
+        b.scope_attr_offsets.cap(),
+        b.scope_attr_key_ids.cap(),
+        b.scope_attr_val_ids.cap(),
+        b.attr_offsets.cap(),
+        b.attr_key_ids.cap(),
+        b.attr_val_ids.cap(),
+    ])
+    let u64_caps: u64 = sat_sum_u64([
+        b.start_time_ns.cap(),
+        b.time_ns.cap(),
+        b.values_f64.cap(),
+        b.values_i64.cap(),
+        b.hist_counts.cap(),
+        b.hist_sums.cap(),
+        b.hist_mins.cap(),
+        b.hist_maxs.cap(),
+        b.hist_bucket_counts.cap(),
+        b.hist_explicit_bounds.cap(),
+        b.exp_hist_counts.cap(),
+        b.exp_hist_sums.cap(),
+        b.exp_hist_mins.cap(),
+        b.exp_hist_maxs.cap(),
+        b.exp_hist_zero_counts.cap(),
+        b.exp_hist_zero_thresholds.cap(),
+        b.exp_hist_pos_bucket_counts.cap(),
+        b.exp_hist_neg_bucket_counts.cap(),
+        b.summary_counts.cap(),
+        b.summary_sums.cap(),
+        b.summary_quantiles.cap(),
+        b.summary_quantile_values.cap(),
+    ])
+    let byte_caps: u64 = sat_sum_u64([
+        b.kinds.cap(),
+        b.temporalities.cap(),
+        b.is_monotonic.cap(),
+        b.value_kinds.cap(),
+        b.hist_has_sum.cap(),
+        b.hist_has_min.cap(),
+        b.hist_has_max.cap(),
+        b.exp_hist_has_sum.cap(),
+        b.exp_hist_has_min.cap(),
+        b.exp_hist_has_max.cap(),
+    ])
     let col_bytes: u64 = std.u64.saturating_add(
         std.u64.saturating_mul(u32_caps, 4u64),
         std.u64.saturating_add(std.u64.saturating_mul(u64_caps, 8u64), byte_caps),
@@ -662,6 +825,7 @@ pub fn MetricBatch.push_number_f64_ids(
     b.values_f64.push(value)
     b.values_i64.push(0i64)
     push_empty_histogram(mut b)
+    push_empty_exp_histogram(mut b)
     push_empty_summary(mut b)
     push_all_attr_ids(
         mut b,
@@ -692,6 +856,7 @@ pub fn MetricBatch.push_number_i64_ids(
     b.values_f64.push(value.to_f64())
     b.values_i64.push(value)
     push_empty_histogram(mut b)
+    push_empty_exp_histogram(mut b)
     push_empty_summary(mut b)
     push_all_attr_ids(
         mut b,
@@ -720,6 +885,7 @@ pub fn MetricBatch.push_number_f64(
     b.values_f64.push(value)
     b.values_i64.push(0i64)
     push_empty_histogram(mut b)
+    push_empty_exp_histogram(mut b)
     push_empty_summary(mut b)
     push_all_attr_strs(
         mut b,
@@ -748,6 +914,7 @@ pub fn MetricBatch.push_number_i64(
     b.values_f64.push(value.to_f64())
     b.values_i64.push(value)
     push_empty_histogram(mut b)
+    push_empty_exp_histogram(mut b)
     push_empty_summary(mut b)
     push_all_attr_strs(
         mut b,
@@ -820,6 +987,57 @@ pub fn MetricBatch.push_histogram_ids(
     }
     b.hist_bound_offsets.push(b.hist_explicit_bounds.len().to_u32())
 
+    push_empty_exp_histogram(mut b)
+    push_empty_summary(mut b)
+    push_all_attr_ids(
+        mut b,
+        res_key_ids, res_val_ids, res_val_bytes,
+        scope_key_ids, scope_val_ids, scope_val_bytes,
+        attr_key_ids, attr_val_ids, attr_val_bytes,
+        meta.meta_expanded_bytes,
+    )
+}
+
+/// Appends one exponential histogram datapoint row using pre-interned string pool IDs.
+pub fn MetricBatch.push_exp_histogram_ids(
+    mut b: MetricBatch,
+    meta: MetricRowMetaIds,
+    data: ExpHistogramData,
+    pos_bucket_counts: [u64],
+    neg_bucket_counts: [u64],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    res_val_bytes: u64,
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    scope_val_bytes: u64,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    attr_val_bytes: u64,
+) {
+    assert pos_bucket_counts.len() <= std.u64.saturating_sub(MAX_CSR_LEN, b.exp_hist_pos_bucket_counts.len())
+    assert neg_bucket_counts.len() <= std.u64.saturating_sub(MAX_CSR_LEN, b.exp_hist_neg_bucket_counts.len())
+
+    push_row_meta_ids(mut b, meta)
+    push_empty_number_value(mut b)
+    push_empty_histogram(mut b)
+
+    b.exp_hist_counts.push(data.count)
+    push_optional_f64(mut b.exp_hist_sums, mut b.exp_hist_has_sum, data.sum)
+    push_optional_f64(mut b.exp_hist_mins, mut b.exp_hist_has_min, data.min_val)
+    push_optional_f64(mut b.exp_hist_maxs, mut b.exp_hist_has_max, data.max_val)
+    b.exp_hist_scales.push(data.scale)
+    b.exp_hist_zero_counts.push(data.zero_count)
+    b.exp_hist_zero_thresholds.push(data.zero_threshold)
+
+    b.exp_hist_pos_offsets.push(data.pos_offset)
+    push_u64_slice(mut b.exp_hist_pos_bucket_counts, pos_bucket_counts)
+    b.exp_hist_pos_bucket_offsets.push(b.exp_hist_pos_bucket_counts.len().to_u32())
+
+    b.exp_hist_neg_offsets.push(data.neg_offset)
+    push_u64_slice(mut b.exp_hist_neg_bucket_counts, neg_bucket_counts)
+    b.exp_hist_neg_bucket_offsets.push(b.exp_hist_neg_bucket_counts.len().to_u32())
+
     push_empty_summary(mut b)
     push_all_attr_ids(
         mut b,
@@ -854,6 +1072,7 @@ pub fn MetricBatch.push_summary_ids(
     push_row_meta_ids(mut b, meta)
     push_empty_number_value(mut b)
     push_empty_histogram(mut b)
+    push_empty_exp_histogram(mut b)
 
     b.summary_counts.push(count)
     b.summary_sums.push(sum)
@@ -875,13 +1094,15 @@ pub fn MetricBatch.push_summary_ids(
 }
 
 /// Appends all rows from `src` into `dst`, using an empty-`dst` bulk copy fast path
-/// or remapping `src.strings` once and rebasing all 6 CSR offset columns.
+/// or remapping `src.strings` once and rebasing all 8 CSR offset columns.
 pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
     if src.rows == 0u64 {
         return
     }
     assert src.hist_bucket_counts.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.hist_bucket_counts.len())
     assert src.hist_explicit_bounds.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.hist_explicit_bounds.len())
+    assert src.exp_hist_pos_bucket_counts.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.exp_hist_pos_bucket_counts.len())
+    assert src.exp_hist_neg_bucket_counts.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.exp_hist_neg_bucket_counts.len())
     assert src.summary_quantiles.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.summary_quantiles.len())
     assert src.res_attr_key_ids.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.res_attr_key_ids.len())
     assert src.scope_attr_key_ids.len() <= std.u64.saturating_sub(MAX_CSR_LEN, dst.scope_attr_key_ids.len())
@@ -927,6 +1148,20 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
             dst.hist_has_max.push(src.hist_has_max[i])
             dst.hist_bucket_offsets.push(src.hist_bucket_offsets[i])
             dst.hist_bound_offsets.push(src.hist_bound_offsets[i])
+            dst.exp_hist_counts.push(src.exp_hist_counts[i])
+            dst.exp_hist_sums.push(src.exp_hist_sums[i])
+            dst.exp_hist_has_sum.push(src.exp_hist_has_sum[i])
+            dst.exp_hist_mins.push(src.exp_hist_mins[i])
+            dst.exp_hist_has_min.push(src.exp_hist_has_min[i])
+            dst.exp_hist_maxs.push(src.exp_hist_maxs[i])
+            dst.exp_hist_has_max.push(src.exp_hist_has_max[i])
+            dst.exp_hist_scales.push(src.exp_hist_scales[i])
+            dst.exp_hist_zero_counts.push(src.exp_hist_zero_counts[i])
+            dst.exp_hist_zero_thresholds.push(src.exp_hist_zero_thresholds[i])
+            dst.exp_hist_pos_offsets.push(src.exp_hist_pos_offsets[i])
+            dst.exp_hist_pos_bucket_offsets.push(src.exp_hist_pos_bucket_offsets[i])
+            dst.exp_hist_neg_offsets.push(src.exp_hist_neg_offsets[i])
+            dst.exp_hist_neg_bucket_offsets.push(src.exp_hist_neg_bucket_offsets[i])
             dst.summary_counts.push(src.summary_counts[i])
             dst.summary_sums.push(src.summary_sums[i])
             dst.summary_quantile_offsets.push(src.summary_quantile_offsets[i])
@@ -946,6 +1181,8 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
             dst.hist_explicit_bounds.push(src.hist_explicit_bounds[ei])
             ei += 1u64
         }
+        push_u64_slice(mut dst.exp_hist_pos_bucket_counts, src.exp_hist_pos_bucket_counts.view_of())
+        push_u64_slice(mut dst.exp_hist_neg_bucket_counts, src.exp_hist_neg_bucket_counts.view_of())
         let qi: u64 = 0u64
         while qi < src.summary_quantiles.len() {
             dst.summary_quantiles.push(src.summary_quantiles[qi])
@@ -974,6 +1211,8 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
 
     let hist_bucket_base: u32 = dst.hist_bucket_counts.len().to_u32()
     let hist_bound_base: u32 = dst.hist_explicit_bounds.len().to_u32()
+    let exp_hist_pos_base: u32 = dst.exp_hist_pos_bucket_counts.len().to_u32()
+    let exp_hist_neg_base: u32 = dst.exp_hist_neg_bucket_counts.len().to_u32()
     let summary_q_base: u32 = dst.summary_quantiles.len().to_u32()
     let res_base: u32 = dst.res_attr_key_ids.len().to_u32()
     let scope_base: u32 = dst.scope_attr_key_ids.len().to_u32()
@@ -1007,6 +1246,20 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
         dst.hist_has_max.push(src.hist_has_max[i])
         dst.hist_bucket_offsets.push(hist_bucket_base + src.hist_bucket_offsets[i])
         dst.hist_bound_offsets.push(hist_bound_base + src.hist_bound_offsets[i])
+        dst.exp_hist_counts.push(src.exp_hist_counts[i])
+        dst.exp_hist_sums.push(src.exp_hist_sums[i])
+        dst.exp_hist_has_sum.push(src.exp_hist_has_sum[i])
+        dst.exp_hist_mins.push(src.exp_hist_mins[i])
+        dst.exp_hist_has_min.push(src.exp_hist_has_min[i])
+        dst.exp_hist_maxs.push(src.exp_hist_maxs[i])
+        dst.exp_hist_has_max.push(src.exp_hist_has_max[i])
+        dst.exp_hist_scales.push(src.exp_hist_scales[i])
+        dst.exp_hist_zero_counts.push(src.exp_hist_zero_counts[i])
+        dst.exp_hist_zero_thresholds.push(src.exp_hist_zero_thresholds[i])
+        dst.exp_hist_pos_offsets.push(src.exp_hist_pos_offsets[i])
+        dst.exp_hist_pos_bucket_offsets.push(exp_hist_pos_base + src.exp_hist_pos_bucket_offsets[i])
+        dst.exp_hist_neg_offsets.push(src.exp_hist_neg_offsets[i])
+        dst.exp_hist_neg_bucket_offsets.push(exp_hist_neg_base + src.exp_hist_neg_bucket_offsets[i])
         dst.summary_counts.push(src.summary_counts[i])
         dst.summary_sums.push(src.summary_sums[i])
         dst.summary_quantile_offsets.push(summary_q_base + src.summary_quantile_offsets[i])
@@ -1026,6 +1279,8 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
         dst.hist_explicit_bounds.push(src.hist_explicit_bounds[ei])
         ei += 1u64
     }
+    push_u64_slice(mut dst.exp_hist_pos_bucket_counts, src.exp_hist_pos_bucket_counts.view_of())
+    push_u64_slice(mut dst.exp_hist_neg_bucket_counts, src.exp_hist_neg_bucket_counts.view_of())
     let qi: u64 = 0u64
     while qi < src.summary_quantiles.len() {
         dst.summary_quantiles.push(src.summary_quantiles[qi])
@@ -1099,6 +1354,33 @@ pub fn MetricBatch.copy_row_into(src: MetricBatch, row: u64, mut dst: MetricBatc
         ei += 1u64
     }
     dst.hist_bound_offsets.push(dst.hist_explicit_bounds.len().to_u32())
+
+    dst.exp_hist_counts.push(src.exp_hist_counts[row])
+    dst.exp_hist_sums.push(src.exp_hist_sums[row])
+    dst.exp_hist_has_sum.push(src.exp_hist_has_sum[row])
+    dst.exp_hist_mins.push(src.exp_hist_mins[row])
+    dst.exp_hist_has_min.push(src.exp_hist_has_min[row])
+    dst.exp_hist_maxs.push(src.exp_hist_maxs[row])
+    dst.exp_hist_has_max.push(src.exp_hist_has_max[row])
+    dst.exp_hist_scales.push(src.exp_hist_scales[row])
+    dst.exp_hist_zero_counts.push(src.exp_hist_zero_counts[row])
+    dst.exp_hist_zero_thresholds.push(src.exp_hist_zero_thresholds[row])
+    dst.exp_hist_pos_offsets.push(src.exp_hist_pos_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_pos_bucket_offsets.view_of(),
+        src.exp_hist_pos_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_pos_bucket_offsets,
+        mut dst.exp_hist_pos_bucket_counts,
+    )
+    dst.exp_hist_neg_offsets.push(src.exp_hist_neg_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_neg_bucket_offsets.view_of(),
+        src.exp_hist_neg_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_neg_bucket_offsets,
+        mut dst.exp_hist_neg_bucket_counts,
+    )
 
     dst.summary_counts.push(src.summary_counts[row])
     dst.summary_sums.push(src.summary_sums[row])
@@ -1194,6 +1476,16 @@ pub fn MetricBatch.hist_bucket_range(b: MetricBatch, row: u64) -> (u64, u64) {
 /// Returns the `[start, end)` index range of histogram explicit bounds for `row`.
 pub fn MetricBatch.hist_bound_range(b: MetricBatch, row: u64) -> (u64, u64) {
     csr_range(b.hist_bound_offsets.view_of(), row)
+}
+
+/// Returns the `[start, end)` index range of exponential histogram positive bucket counts for `row`.
+pub fn MetricBatch.exp_hist_pos_bucket_range(b: MetricBatch, row: u64) -> (u64, u64) {
+    csr_range(b.exp_hist_pos_bucket_offsets.view_of(), row)
+}
+
+/// Returns the `[start, end)` index range of exponential histogram negative bucket counts for `row`.
+pub fn MetricBatch.exp_hist_neg_bucket_range(b: MetricBatch, row: u64) -> (u64, u64) {
+    csr_range(b.exp_hist_neg_bucket_offsets.view_of(), row)
 }
 
 /// Returns the `[start, end)` index range of summary quantiles for `row`.
