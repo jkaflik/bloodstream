@@ -1,0 +1,1098 @@
+/// Unit tests for declarative metric transforms, TOML config parsing, and `DeltaConverter`.
+namespace bs_transform
+
+priv fn make_gauge_f64(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    val: f64,
+    res_keys: [str],
+    res_vals: [str],
+    scope_keys: [str],
+    scope_vals: [str],
+    dp_keys: [str],
+    dp_vals: [str],
+) {
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: name.clone()
+            kind: .Gauge
+            temporality: .Unspecified
+            time_ns: 1_000i64
+        },
+        val,
+        res_keys, res_vals,
+        scope_keys, scope_vals,
+        dp_keys, dp_vals,
+    )
+}
+
+priv fn make_sum_i64(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    temp: bs_core.Temporality,
+    start_ns: i64,
+    time_ns: i64,
+    val: i64,
+    res_keys: [str],
+    res_vals: [str],
+    dp_keys: [str],
+    dp_vals: [str],
+) {
+    b.push_number_i64(
+        bs_core.MetricRowMeta {
+            metric_name: name.clone()
+            kind: .Sum
+            temporality: temp
+            is_monotonic: true
+            start_time_ns: start_ns
+            time_ns: time_ns
+        },
+        val,
+        res_keys, res_vals,
+        [], [],
+        dp_keys, dp_vals,
+    )
+}
+
+priv fn make_sum_f64(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    temp: bs_core.Temporality,
+    start_ns: i64,
+    time_ns: i64,
+    val: f64,
+    res_keys: [str],
+    res_vals: [str],
+    dp_keys: [str],
+    dp_vals: [str],
+) {
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: name.clone()
+            kind: .Sum
+            temporality: temp
+            is_monotonic: true
+            start_time_ns: start_ns
+            time_ns: time_ns
+        },
+        val,
+        res_keys, res_vals,
+        [], [],
+        dp_keys, dp_vals,
+    )
+}
+
+test "filter by metric names, prefix wildcards, and kinds" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_gauge_f64(mut src, "http.latency", 1.5, [], [], [], [], [], [])
+    make_sum_i64(mut src, "http.requests", .Cumulative, 0i64, 1_000i64, 10i64, [], [], [], [])
+    make_gauge_f64(mut src, "http.debug.internal", 2.0, [], [], [], [], [], [])
+    make_gauge_f64(mut src, "cpu.utilization", 0.5, [], [], [], [], [], [])
+    make_sum_i64(mut src, "cpu.seconds", .Cumulative, 0i64, 1_000i64, 5i64, [], [], [], [])
+
+    let cfg: TransformConfig = TransformConfig {
+        filter: FilterConfig {
+            include_metrics: ["http.*", "cpu.utilization"]
+            exclude_metrics: ["http.debug.*"]
+            include_kinds: [.Gauge]
+        }
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let (out, stats) = plan.apply_with_stats(src)
+    assert stats.input_rows == 5u64
+    assert stats.kept_rows == 2u64
+    assert stats.dropped_rows == 3u64
+    assert out.len() == 2u64
+    assert out.metric_name(0u64) == "http.latency"
+    assert out.metric_name(1u64) == "cpu.utilization"
+}
+
+test "filter by require_attrs, drop_if_attrs, and drop_zero_values" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Keep: env=prod, non-zero, not internal+health
+    make_gauge_f64(mut src, "req.rate", 3.5, ["env"], ["prod"], [], [], ["route"], ["/api/v1"])
+    // Drop: zero float
+    make_gauge_f64(mut src, "req.rate", 0.0, ["env"], ["prod"], [], [], ["route"], ["/api/v2"])
+    // Drop: zero int
+    make_sum_i64(mut src, "req.count", .Cumulative, 0i64, 1_000i64, 0i64, ["env"], ["prod"], ["route"], ["/api/v3"])
+    // Drop: missing required env=prod
+    make_gauge_f64(mut src, "req.rate", 2.0, ["env"], ["dev"], [], [], ["route"], ["/api/v4"])
+    // Drop: matches ALL drop_if_attrs (internal=true AND route starts with /health)
+    make_gauge_f64(mut src, "req.rate", 1.0, ["env"], ["prod"], [], [], ["internal", "route"], ["true", "/healthz"])
+    // Keep: matches only ONE of drop_if_attrs (internal=true, route=/ready)
+    make_gauge_f64(mut src, "req.rate", 4.0, ["env"], ["prod"], [], [], ["internal", "route"], ["true", "/ready"])
+
+    // Also include a Histogram with zero numeric slot to ensure drop_zero_values ignores non-numeric rows
+    let hm: bs_core.MetricRowMetaIds = bs_core.MetricRowMetaIds {
+        metric_name: src.strings.intern("req.duration")
+        kind: .Histogram
+        temporality: .Cumulative
+        time_ns: 1_000i64
+    }
+    let rk: [u32] = [src.strings.intern("env")]
+    let rv: [u32] = [src.strings.intern("prod")]
+    src.push_histogram_ids(hm, 10u64, .Some(25.0), .None, .None, [3u64, 7u64], [1.0], rk, rv, 4u64, [], [], 0u64, [], [], 0u64)
+
+    let cfg: TransformConfig = TransformConfig {
+        filter: FilterConfig {
+            require_attrs: [
+                AttrCondition { scope: .Resource, key: "env", op: .Equals, value: "prod" }
+                AttrCondition { scope: .Resource, key: "env", op: .Exists }
+            ]
+            drop_if_attrs: [
+                AttrCondition { scope: .Datapoint, key: "internal", op: .Equals, value: "true" }
+                AttrCondition { scope: .Datapoint, key: "route", op: .Regex, value: "^/health" }
+            ]
+            drop_zero_values: true
+        }
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let (out, stats) = plan.apply_with_stats(src)
+    assert stats.input_rows == 7u64
+    assert stats.kept_rows == 3u64
+    assert stats.dropped_rows == 4u64
+    assert out.metric_name(0u64) == "req.rate"
+    assert out.find_attr(0u64, "route") == .Some("/api/v1")
+    assert out.metric_name(1u64) == "req.rate"
+    assert out.find_attr(1u64, "route") == .Some("/ready")
+    assert out.metric_name(2u64) == "req.duration"
+    assert out.kinds[2u64] == bs_core.MetricKind.Histogram
+}
+
+test "rename exact and prefix rules" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_gauge_f64(mut src, "legacy.hits", 1.0, [], [], [], [], [], [])
+    make_gauge_f64(mut src, "legacy.errors", 2.0, [], [], [], [], [], [])
+    make_gauge_f64(mut src, "system.load", 3.0, [], [], [], [], [], [])
+
+    let cfg: TransformConfig = TransformConfig {
+        renames: [
+            RenameRule { from: "legacy.hits", to: "app.requests.total" }
+            RenameRule { prefix_from: "legacy.", prefix_to: "app." }
+        ]
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let out: bs_core.MetricBatch = plan.apply(src)
+    assert out.len() == 3u64
+    assert out.metric_name(0u64) == "app.requests.total"
+    assert out.metric_name(1u64) == "app.errors"
+    assert out.metric_name(2u64) == "system.load"
+}
+
+test "all attribute actions and conditional when guards" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Row 0: matches when guard for conditional Set
+    make_gauge_f64(
+        mut src,
+        "svc.calls",
+        10.0,
+        ["service.name", "host.region"],
+        ["API-Gateway", "us-east-1"],
+        ["scope.tag"],
+        ["RAW"],
+        ["path", "secret", "existing"],
+        ["/users/42/orders/99", "tok=abc123", "keep-me"],
+    )
+    // Row 1: does NOT match when guard
+    make_gauge_f64(
+        mut src,
+        "svc.calls",
+        5.0,
+        ["service.name", "host.region"],
+        ["Worker", "eu-west-1"],
+        ["scope.tag"],
+        ["RAW"],
+        ["path", "secret"],
+        ["/jobs", "tok=xyz789"],
+    )
+
+    let cfg: TransformConfig = TransformConfig {
+        attr_rules: [
+            AttrRule {
+                when: [
+                    AttrCondition { scope: .Resource, key: "host.region", op: .Regex, value: "^us-" }
+                    AttrCondition { scope: .Datapoint, key: "existing", op: .Exists }
+                ]
+                action: .Set { scope: .Datapoint, key: "tier", value: "primary" }
+            }
+            AttrRule {
+                action: .Copy {
+                    from_scope: .Resource
+                    from_key: "host.region"
+                    to_scope: .Datapoint
+                    to_key: "region"
+                    only_if_absent: true
+                }
+            }
+            AttrRule {
+                action: .Copy {
+                    from_scope: .Resource
+                    from_key: "host.region"
+                    to_scope: .Datapoint
+                    to_key: "existing"
+                    only_if_absent: true
+                }
+            }
+            AttrRule {
+                action: .Delete { scope: .Datapoint, key: "secret" }
+            }
+            AttrRule {
+                action: .ReplaceRegex {
+                    scope: .Datapoint
+                    key: "path"
+                    pattern: "/[0-9]+"
+                    replacement: "/:id"
+                }
+            }
+            AttrRule {
+                action: .ExtractRegex {
+                    from_scope: .Resource
+                    from_key: "host.region"
+                    pattern: "^([a-z]+)-([a-z]+-[0-9]+)$"
+                    group: 1u64
+                    to_scope: .Datapoint
+                    to_key: "geo"
+                }
+            }
+            AttrRule {
+                action: .Lowercase { scope: .Resource, key: "service.name" }
+            }
+            AttrRule {
+                action: .Uppercase { scope: .Datapoint, key: "geo" }
+            }
+            AttrRule {
+                action: .Lowercase { scope: .Scope, key: "scope.tag" }
+            }
+        ]
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let out: bs_core.MetricBatch = plan.apply(src)
+    assert out.len() == 2u64
+
+    // Row 0 assertions
+    assert out.find_attr(0u64, "tier") == .Some("primary")
+    assert out.find_attr(0u64, "region") == .Some("us-east-1")
+    assert out.find_attr(0u64, "existing") == .Some("keep-me")
+    assert out.find_attr(0u64, "secret") == .None
+    assert out.find_attr(0u64, "path") == .Some("/users/:id/orders/:id")
+    assert out.find_attr(0u64, "geo") == .Some("US")
+    assert out.find_res_attr(0u64, "service.name") == .Some("api-gateway")
+    assert out.find_scope_attr(0u64, "scope.tag") == .Some("raw")
+
+    // Row 1 assertions
+    assert out.find_attr(1u64, "tier") == .None
+    assert out.find_attr(1u64, "region") == .Some("eu-west-1")
+    assert out.find_attr(1u64, "secret") == .None
+    assert out.find_attr(1u64, "path") == .Some("/jobs")
+    assert out.find_attr(1u64, "geo") == .Some("EU")
+    assert out.find_res_attr(1u64, "service.name") == .Some("worker")
+}
+
+test "replace_regex expands capture templates" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_gauge_f64(mut src, "net.rx", 1.0, [], [], [], [], ["endpoint"], ["node-12:8080"])
+    let cfg: TransformConfig = TransformConfig {
+        attr_rules: [
+            AttrRule {
+                action: .ReplaceRegex {
+                    scope: .Datapoint
+                    key: "endpoint"
+                    pattern: "([a-z]+)-([0-9]+):[0-9]+"
+                    replacement: "$1#$2"
+                }
+            }
+        ]
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let out: bs_core.MetricBatch = plan.apply(src)
+    assert out.find_attr(0u64, "endpoint") == .Some("node#12")
+}
+
+test "compile rejects invalid regex" {
+    let cfg: TransformConfig = TransformConfig {
+        filter: FilterConfig {
+            require_attrs: [
+                AttrCondition { scope: .Datapoint, key: "k", op: .Regex, value: "[unclosed" }
+            ]
+        }
+    }
+    let res: Result<CompiledTransform, TransformError> = try { CompiledTransform.compile(cfg)? }
+    assert res.is_err()
+}
+
+test "delta converter initial value modes" {
+    // Drop mode: first point dropped, second point emits delta
+    let dc_drop: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b1, "hits", .Cumulative, 100i64, 200i64, 50i64, ["svc"], ["a"], [], [])
+    let o1: bs_core.MetricBatch = dc_drop.convert_batch(b1)
+    assert o1.len() == 0u64
+    assert dc_drop.series_count() == 1u64
+
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b2, "hits", .Cumulative, 100i64, 300i64, 80i64, ["svc"], ["a"], [], [])
+    let o2: bs_core.MetricBatch = dc_drop.convert_batch(b2)
+    assert o2.len() == 1u64
+    assert o2.temporalities[0u64] == bs_core.Temporality.Delta
+    assert o2.start_time_ns[0u64] == 200i64
+    assert o2.time_ns[0u64] == 300i64
+    assert o2.value_as_i64(0u64) == 30i64
+
+    // Keep mode: first point emitted as Delta even when start_time_ns == 0
+    let dc_keep: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Keep
+    })
+    let bk: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut bk, "hits", .Cumulative, 0i64, 200i64, 50i64, ["svc"], ["a"], [], [])
+    let ok: bs_core.MetricBatch = dc_keep.convert_batch(bk)
+    assert ok.len() == 1u64
+    assert ok.temporalities[0u64] == bs_core.Temporality.Delta
+    assert ok.value_as_i64(0u64) == 50i64
+
+    // Auto mode: emits when 0 != start_time_ns < time_ns, drops when start_time_ns == 0
+    let dc_auto: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Auto
+    })
+    let ba: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut ba, "hits", .Cumulative, 0i64, 200i64, 15i64, ["svc"], ["no-start"], [], [])
+    make_sum_i64(mut ba, "hits", .Cumulative, 100i64, 200i64, 25i64, ["svc"], ["with-start"], [], [])
+    let oa: bs_core.MetricBatch = dc_auto.convert_batch(ba)
+    assert oa.len() == 1u64
+    assert oa.find_res_attr(0u64, "svc") == .Some("with-start")
+    assert oa.temporalities[0u64] == bs_core.Temporality.Delta
+    assert oa.value_as_i64(0u64) == 25i64
+}
+
+test "delta converter exact i64 above 2^53, resets, and out-of-order protection" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        metrics: ["bytes.total"]
+        initial_value: .Drop
+    })
+    let base: i64 = 9_007_199_254_740_993i64
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Non-matching metric and Gauge pass through untouched
+    make_gauge_f64(mut b1, "bytes.gauge", 7.5, [], [], [], [], [], [])
+    make_sum_i64(mut b1, "other.total", .Cumulative, 0i64, 1_000i64, 99i64, [], [], [], [])
+    make_sum_i64(mut b1, "bytes.total", .Delta, 0i64, 1_000i64, 12i64, [], [], [], [])
+    // First observation of cumulative series (dropped in Drop mode)
+    make_sum_i64(mut b1, "bytes.total", .Cumulative, 100i64, 1_000i64, base, ["a", "b"], ["1", "2"], ["x"], ["y"])
+    let o1: bs_core.MetricBatch = dc.convert_batch(b1)
+    assert o1.len() == 3u64
+    assert o1.metric_name(0u64) == "bytes.gauge"
+    assert o1.metric_name(1u64) == "other.total"
+    assert o1.temporalities[1u64] == bs_core.Temporality.Cumulative
+    assert o1.metric_name(2u64) == "bytes.total"
+    assert o1.temporalities[2u64] == bs_core.Temporality.Delta
+
+    // Same attrs in different order still match the canonical series key!
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Exact Int64 delta of +1 at > 2^53
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 100i64, 2_000i64, base + 1i64, ["b", "a"], ["2", "1"], ["x"], ["y"])
+    // Out-of-order / duplicate timestamp -> dropped, state unchanged
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 100i64, 2_000i64, base + 500i64, ["a", "b"], ["1", "2"], ["x"], ["y"])
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 100i64, 1_500i64, base + 900i64, ["a", "b"], ["1", "2"], ["x"], ["y"])
+    // Next valid delta must still subtract from (base + 1)
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 100i64, 3_000i64, base + 4i64, ["a", "b"], ["1", "2"], ["x"], ["y"])
+    // Reset by value drop
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 100i64, 4_000i64, 17i64, ["a", "b"], ["1", "2"], ["x"], ["y"])
+    // Reset by start_time_ns advancing even though value increased
+    make_sum_i64(mut b2, "bytes.total", .Cumulative, 3_500i64, 5_000i64, 29i64, ["a", "b"], ["1", "2"], ["x"], ["y"])
+
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert o2.len() == 4u64
+    assert o2.value_kinds[0u64] == bs_core.NumberValueKind.Int64
+    assert o2.value_as_i64(0u64) == 1i64
+    assert o2.start_time_ns[0u64] == 1_000i64
+
+    assert o2.value_as_i64(1u64) == 3i64
+    assert o2.start_time_ns[1u64] == 2_000i64
+
+    assert o2.value_as_i64(2u64) == 17i64
+    assert o2.start_time_ns[2u64] == 100i64
+
+    assert o2.value_as_i64(3u64) == 29i64
+    assert o2.start_time_ns[3u64] == 3_500i64
+}
+
+test "delta converter enforces bounded max_series eviction" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+        max_series: 2u64
+        stale_ttl_ns: 1_000u64
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b1, "m", .Cumulative, 0i64, 100i64, 1i64, [], [], ["id"], ["s1"])
+    make_sum_i64(mut b1, "m", .Cumulative, 0i64, 200i64, 1i64, [], [], ["id"], ["s2"])
+    let _ = dc.convert_batch(b1)
+    assert dc.series_count() == 2u64
+
+    // Inserting s3 at t=250 evicts oldest-order s1 (neither is stale yet)
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b2, "m", .Cumulative, 0i64, 250i64, 1i64, [], [], ["id"], ["s3"])
+    let _ = dc.convert_batch(b2)
+    assert dc.series_count() == 2u64
+
+    // Inserting s4 at t=5000 triggers stale eviction (s2 and s3 both older than TTL 1000)
+    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b3, "m", .Cumulative, 0i64, 5_000i64, 1i64, [], [], ["id"], ["s4"])
+    let _ = dc.convert_batch(b3)
+    assert dc.series_count() == 1u64
+}
+
+test "delta converter snapshot_state and restore_state round-trip" {
+    let dc1: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let big_i64: i64 = 9_007_199_254_740_993i64
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b1, "int.counter", .Cumulative, 10i64, 100i64, big_i64, ["svc"], ["api"], [], [])
+    make_sum_f64(mut b1, "flt.counter", .Cumulative, 10i64, 100i64, 12.25, ["svc"], ["api"], [], [])
+    let _ = dc1.convert_batch(b1)
+    assert dc1.series_count() == 2u64
+
+    let snap: str = dc1.snapshot_state()
+    // Append a malformed line to verify restore ignores bad rows gracefully
+    let corrupted: str = snap.clone()
+    corrupted.push("not-a-valid-line\n")
+    corrupted.push("zz\t1\t2\ti\t3\t4\n")
+
+    let dc2: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let restored: u64 = dc2.restore_state(corrupted)
+    assert restored == 2u64
+    assert dc2.series_count() == 2u64
+
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b2, "int.counter", .Cumulative, 10i64, 200i64, big_i64 + 7i64, ["svc"], ["api"], [], [])
+    make_sum_f64(mut b2, "flt.counter", .Cumulative, 10i64, 200i64, 15.75, ["svc"], ["api"], [], [])
+    let out: bs_core.MetricBatch = dc2.convert_batch(b2)
+    assert out.len() == 2u64
+    assert out.value_kinds[0u64] == bs_core.NumberValueKind.Int64
+    assert out.value_as_i64(0u64) == 7i64
+    assert out.value_kinds[1u64] == bs_core.NumberValueKind.Float64
+    assert out.value_as_f64(1u64) == 3.5
+}
+
+test "parse_transform_toml parses all sections and compiles end-to-end" {
+    let raw: str = """
+[filter]
+include_metrics = ["app.*"]
+exclude_metrics = ["app.internal.*"]
+include_kinds = ["sum", "gauge"]
+drop_zero_values = true
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "prod" }]
+drop_if_attrs = [{ scope = "datapoint", key = "debug", op = "exists" }]
+
+[[rename]]
+from = "app.reqs"
+to = "http.requests"
+
+[[rename]]
+prefix_from = "app."
+prefix_to = "service."
+
+[[attr_rule]]
+op = "set"
+scope = "datapoint"
+key = "source"
+value = "edge"
+when = [{ scope = "resource", key = "region", op = "regex", value = "^us-" }]
+
+[[attr_rule]]
+op = "copy"
+from_scope = "resource"
+from_key = "region"
+to_scope = "datapoint"
+to_key = "zone"
+only_if_absent = true
+
+[[attr_rule]]
+op = "delete"
+scope = "datapoint"
+key = "tmp"
+
+[[attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+
+[[attr_rule]]
+op = "extract_regex"
+from_scope = "resource"
+from_key = "region"
+pattern = "^([a-z]+)-"
+group = 1
+to_scope = "datapoint"
+to_key = "area"
+
+[[attr_rule]]
+op = "uppercase"
+scope = "datapoint"
+key = "area"
+
+[[attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[delta]
+enabled = true
+metrics = ["http.requests"]
+initial_value = "drop"
+max_series = 5000
+stale_ttl_ns = 60000000000
+"""
+    let parsed: toml.Value = toml.parse(raw)?
+    let cfg: TransformConfig = parse_transform_toml(parsed)?
+    let .Some(dcfg) = cfg.delta else {
+        assert false
+        return
+    }
+    assert dcfg.enabled
+    assert dcfg.initial_value == InitialValueMode.Drop
+    assert dcfg.max_series == 5_000u64
+    assert dcfg.stale_ttl_ns == 60_000_000_000u64
+
+    let plan: CompiledTransform = CompiledTransform.compile(cfg)?
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut src, "app.reqs", .Cumulative, 10i64, 100i64, 42i64, ["env", "region"], ["prod", "us-west-2"], ["route", "tmp"], ["/items/123", "dropme"])
+    make_gauge_f64(mut src, "app.internal.mem", 1.0, ["env", "region"], ["prod", "us-west-2"], [], [], [], [])
+
+    let out: bs_core.MetricBatch = plan.apply(src)
+    assert out.len() == 1u64
+    assert out.metric_name(0u64) == "http.requests"
+    assert out.find_attr(0u64, "source") == .Some("edge")
+    assert out.find_attr(0u64, "zone") == .Some("us-west-2")
+    assert out.find_attr(0u64, "tmp") == .None
+    assert out.find_attr(0u64, "route") == .Some("/items/:id")
+    assert out.find_attr(0u64, "area") == .Some("US")
+    assert out.find_res_attr(0u64, "env") == .Some("prod")
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for adversarial review findings
+// ---------------------------------------------------------------------------
+
+priv fn make_sum_i64_full(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    svc: str,
+    scope_name: str,
+    scope_ver: str,
+    is_mono: bool,
+    start_ns: i64,
+    time_ns: i64,
+    flags: u32,
+    val: i64,
+    scope_keys: [str],
+    scope_vals: [str],
+) {
+    b.push_number_i64(
+        bs_core.MetricRowMeta {
+            metric_name: name.clone()
+            service_name: svc.clone()
+            scope_name: scope_name.clone()
+            scope_version: scope_ver.clone()
+            kind: .Sum
+            temporality: .Cumulative
+            is_monotonic: is_mono
+            start_time_ns: start_ns
+            time_ns: time_ns
+            flags: flags
+        },
+        val,
+        [], [],
+        scope_keys, scope_vals,
+        [], [],
+    )
+}
+
+priv fn make_sum_f64_flags(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    is_mono: bool,
+    start_ns: i64,
+    time_ns: i64,
+    flags: u32,
+    val: f64,
+) {
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: name.clone()
+            kind: .Sum
+            temporality: .Cumulative
+            is_monotonic: is_mono
+            start_time_ns: start_ns
+            time_ns: time_ns
+            flags: flags
+        },
+        val,
+        [], [],
+        [], [],
+        [], [],
+    )
+}
+
+test "delta converter non-monotonic sum emits signed deltas and resets only on start_time advance" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64_full(mut b1, "queue.depth", "svc", "s", "1", false, 100i64, 1_000i64, 0u32, 10i64, [], [])
+    let o1: bs_core.MetricBatch = dc.convert_batch(b1)
+    assert o1.len() == 0u64
+
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Drop 10 -> 7 on non-monotonic sum emits -3, NOT reset to 7
+    make_sum_i64_full(mut b2, "queue.depth", "svc", "s", "1", false, 100i64, 2_000i64, 0u32, 7i64, [], [])
+    // start_time_ns advancing (100 -> 1_500) DOES reset on non-monotonic sum
+    make_sum_i64_full(mut b2, "queue.depth", "svc", "s", "1", false, 1_500i64, 3_000i64, 0u32, 4i64, [], [])
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert o2.len() == 2u64
+    assert o2.value_kinds[0u64] == bs_core.NumberValueKind.Int64
+    assert o2.value_as_i64(0u64) == -3i64
+    assert o2.start_time_ns[0u64] == 1_000i64
+    assert o2.value_as_i64(1u64) == 4i64
+    assert o2.start_time_ns[1u64] == 1_500i64
+}
+
+test "delta converter i64 subtraction overflow falls back to f64" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let prev_val: i64 = -1_000_000_000_000i64
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64_full(mut b1, "balance", "svc", "s", "1", false, 100i64, 1_000i64, 0u32, prev_val, [], [])
+    let _ = dc.convert_batch(b1)
+
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64_full(mut b2, "balance", "svc", "s", "1", false, 100i64, 2_000i64, 0u32, std.i64.MAX, [], [])
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert o2.len() == 1u64
+    assert o2.value_kinds[0u64] == bs_core.NumberValueKind.Float64
+    assert o2.value_as_f64(0u64) == std.i64.MAX.to_f64() - prev_val.to_f64()
+    assert o2.value_as_f64(0u64) > std.i64.MAX.to_f64()
+}
+
+test "delta converter ignores FLAG_NO_RECORDED_VALUE and non-finite floats without poisoning state" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let nan: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let pos_inf: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Initial NaN and NO_RECORDED_VALUE must not create series state
+    make_sum_f64_flags(mut b1, "temp", true, 10i64, 100i64, bs_core.FLAG_NO_RECORDED_VALUE, 999.0)
+    make_sum_f64_flags(mut b1, "temp", true, 10i64, 150i64, 0u32, nan)
+    let o1: bs_core.MetricBatch = dc.convert_batch(b1)
+    assert o1.len() == 0u64
+    assert dc.series_count() == 0u64
+
+    // First valid observation seeds state at 10.0
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_f64_flags(mut b2, "temp", true, 10i64, 200i64, 0u32, 10.0)
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert o2.len() == 0u64
+    assert dc.series_count() == 1u64
+
+    // Mid-stream NO_RECORDED_VALUE, NaN, and +Inf must not overwrite 10.0 or emit fake reset
+    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_f64_flags(mut b3, "temp", true, 10i64, 250i64, bs_core.FLAG_NO_RECORDED_VALUE, 0.0)
+    make_sum_f64_flags(mut b3, "temp", true, 10i64, 260i64, 0u32, nan)
+    make_sum_f64_flags(mut b3, "temp", true, 10i64, 270i64, 0u32, pos_inf)
+    make_sum_f64_flags(mut b3, "temp", true, 10i64, 300i64, 0u32, 17.5)
+    let o3: bs_core.MetricBatch = dc.convert_batch(b3)
+    assert o3.len() == 1u64
+    assert o3.value_as_f64(0u64) == 7.5
+    assert o3.start_time_ns[0u64] == 200i64
+}
+
+test "delta converter series key includes service, scope metadata, and sorted scope attrs" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64_full(mut b1, "req", "svc-a", "scope-a", "1.0", true, 10i64, 100i64, 0u32, 1i64, ["k1", "k2"], ["v1", "v2"])
+    make_sum_i64_full(mut b1, "req", "svc-b", "scope-a", "1.0", true, 10i64, 100i64, 0u32, 1i64, ["k1", "k2"], ["v1", "v2"])
+    make_sum_i64_full(mut b1, "req", "svc-a", "scope-b", "1.0", true, 10i64, 100i64, 0u32, 1i64, ["k1", "k2"], ["v1", "v2"])
+    make_sum_i64_full(mut b1, "req", "svc-a", "scope-a", "2.0", true, 10i64, 100i64, 0u32, 1i64, ["k1", "k2"], ["v1", "v2"])
+    make_sum_i64_full(mut b1, "req", "svc-a", "scope-a", "1.0", true, 10i64, 100i64, 0u32, 1i64, ["k1", "k2"], ["v1", "v3"])
+    let _ = dc.convert_batch(b1)
+    assert dc.series_count() == 5u64
+
+    // Same scope attrs in reversed order must match existing series (series_count stays 5)
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64_full(mut b2, "req", "svc-a", "scope-a", "1.0", true, 10i64, 200i64, 0u32, 6i64, ["k2", "k1"], ["v2", "v1"])
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert dc.series_count() == 5u64
+    assert o2.len() == 1u64
+    assert o2.value_as_i64(0u64) == 5i64
+}
+
+test "delta converter batch eviction drops ~10% oldest series when full" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Drop
+        max_series: 20u64
+        stale_ttl_ns: 1_000_000u64
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let i: i64 = 0i64
+    while i < 20i64 {
+        make_sum_i64(mut b1, "m", .Cumulative, 0i64, 100i64 + i, 1i64, [], [], ["id"], ["s$i"])
+        i += 1i64
+    }
+    let _ = dc.convert_batch(b1)
+    assert dc.series_count() == 20u64
+
+    // Inserting the 21st series triggers batch eviction of max(1, 20/10) = 2 entries -> 18 + 1 = 19
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_sum_i64(mut b2, "m", .Cumulative, 0i64, 200i64, 1i64, [], [], ["id"], ["s20"])
+    let _ = dc.convert_batch(b2)
+    assert dc.series_count() == 19u64
+}
+
+test "delta converter restore_state validates header, bounds, non-finite floats, and max_series" {
+    let valid_key_hex: str = std.text.to_hex(std.bytes.of_str("k1"))
+    let k2_hex: str = std.text.to_hex(std.bytes.of_str("k2"))
+    let k3_hex: str = std.text.to_hex(std.bytes.of_str("k3"))
+    let k4_hex: str = std.text.to_hex(std.bytes.of_str("k4"))
+    let k5_hex: str = std.text.to_hex(std.bytes.of_str("k5"))
+    let nan_bits: u64 = 0x7ff8_0000_0000_0000u64
+
+    // Missing BSD1 header must return 0
+    let dc_no_hdr: DeltaConverter = DeltaConverter.new(DeltaConfig { enabled: true })
+    let no_hdr: str = "$valid_key_hex\t100\t10\ti\t5\t1\n"
+    assert dc_no_hdr.restore_state(no_hdr) == 0u64
+    assert dc_no_hdr.series_count() == 0u64
+
+    // Invalid timestamp (<=0, >= i64::MAX/2), huge order (>= 2^60), and NaN float must be rejected
+    let bad_snap: str = "BSD1\n"
+    bad_snap.push("$valid_key_hex\t0\t10\ti\t5\t1\n")
+    bad_snap.push("$k2_hex\t4611686018427387903\t10\ti\t5\t1\n")
+    bad_snap.push("$k3_hex\t100\t10\ti\t5\t1152921504606846976\n")
+    bad_snap.push("$k4_hex\t100\t10\tf\t$nan_bits\t1\n")
+    bad_snap.push("$k5_hex\t100\t10\ti\t5\t42\n")
+    let dc_bad: DeltaConverter = DeltaConverter.new(DeltaConfig { enabled: true, max_series: 10u64 })
+    assert dc_bad.restore_state(bad_snap) == 1u64
+    assert dc_bad.series_count() == 1u64
+
+    // Clamp restored count to max_series
+    let many_snap: str = "BSD1\n"
+    many_snap.push("$valid_key_hex\t100\t10\ti\t1\t1\n")
+    many_snap.push("$k2_hex\t100\t10\ti\t2\t2\n")
+    many_snap.push("$k3_hex\t100\t10\ti\t3\t3\n")
+    let dc_clamp: DeltaConverter = DeltaConverter.new(DeltaConfig { enabled: true, max_series: 2u64 })
+    assert dc_clamp.restore_state(many_snap) == 2u64
+    assert dc_clamp.series_count() == 2u64
+}
+
+test "delta converter ignores start_time 0 -> >0 reset and negative start_time in Auto mode" {
+    let dc: DeltaConverter = DeltaConverter.new(DeltaConfig {
+        enabled: true
+        initial_value: .Auto
+    })
+    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Negative start_time_ns must NOT emit initial value in Auto mode
+    make_sum_i64(mut b1, "neg.start", .Cumulative, -50i64, 100i64, 99i64, [], [], [], [])
+    // start_time_ns == 0 also dropped in Auto mode
+    make_sum_i64(mut b1, "zero.start", .Cumulative, 0i64, 100i64, 10i64, [], [], [], [])
+    let o1: bs_core.MetricBatch = dc.convert_batch(b1)
+    assert o1.len() == 0u64
+
+    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    // Transition 0 -> 150 must NOT trigger a false reset; emits delta 5 (15 - 10) starting at prev.last_time_ns (100)
+    make_sum_i64(mut b2, "zero.start", .Cumulative, 150i64, 200i64, 15i64, [], [], [], [])
+    let o2: bs_core.MetricBatch = dc.convert_batch(b2)
+    assert o2.len() == 1u64
+    assert o2.value_as_i64(0u64) == 5i64
+    assert o2.start_time_ns[0u64] == 100i64
+}
+
+test "rename without attr_rules does not leave orphaned old metric name in string pool" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_gauge_f64(mut src, "old.very.long.metric.name", 1.0, ["env"], ["prod"], [], [], [], [])
+
+    let plan: CompiledTransform = CompiledTransform.compile(TransformConfig {
+        renames: [RenameRule { from: "old.very.long.metric.name", to: "new.name" }]
+    })?
+    let out: bs_core.MetricBatch = plan.apply(src)
+    assert out.len() == 1u64
+    assert out.metric_name(0u64) == "new.name"
+    let pool_str: str = out.strings.bytes.to_str() ?? ""
+    assert !pool_str.contains("old.very.long.metric.name")
+}
+
+test "compile validates RenameRule and rejects mid-string metric wildcards" {
+    let bad_empty_rename: Result<CompiledTransform, TransformError> = try {
+        CompiledTransform.compile(TransformConfig {
+            renames: [RenameRule {}]
+        })?
+    }
+    assert bad_empty_rename.is_err()
+
+    let bad_no_to: Result<CompiledTransform, TransformError> = try {
+        CompiledTransform.compile(TransformConfig {
+            renames: [RenameRule { from: "a" }]
+        })?
+    }
+    assert bad_no_to.is_err()
+
+    let bad_ambiguous: Result<CompiledTransform, TransformError> = try {
+        CompiledTransform.compile(TransformConfig {
+            renames: [RenameRule { from: "a", to: "b", prefix_from: "p.", prefix_to: "q." }]
+        })?
+    }
+    assert bad_ambiguous.is_err()
+
+    let bad_mid_wildcard: Result<CompiledTransform, TransformError> = try {
+        CompiledTransform.compile(TransformConfig {
+            filter: FilterConfig {
+                include_metrics: ["http.*.latency"]
+            }
+        })?
+    }
+    assert bad_mid_wildcard.is_err()
+
+    let bad_excl_wildcard: Result<CompiledTransform, TransformError> = try {
+        CompiledTransform.compile(TransformConfig {
+            filter: FilterConfig {
+                exclude_metrics: ["*foo"]
+            }
+        })?
+    }
+    assert bad_excl_wildcard.is_err()
+}
+
+test "replace_regex caps chained expansion output to 65536 bytes" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    make_gauge_f64(mut src, "blowup", 1.0, [], [], [], [], ["v"], ["a"])
+
+    let rules: Vec<AttrRule> = []
+    let i: u64 = 0u64
+    while i < 20u64 {
+        rules.push(AttrRule {
+            action: .ReplaceRegex {
+                scope: .Datapoint
+                key: "v"
+                pattern: "a"
+                replacement: "aa"
+            }
+        })
+        i += 1u64
+    }
+    let plan: CompiledTransform = CompiledTransform.compile(TransformConfig {
+        attr_rules: move rules
+    })?
+    let out: bs_core.MetricBatch = plan.apply(src)
+    let .Some(val) = out.find_attr(0u64, "v") else {
+        assert false
+        return
+    }
+    assert val.len() == 65_536u64
+}
+
+priv fn make_exp_hist_row(
+    mut b: bs_core.MetricBatch,
+    name: str,
+    data: bs_core.ExpHistogramData,
+    pos_buckets: [u64],
+    neg_buckets: [u64],
+    res_keys: [str],
+    res_vals: [str],
+    dp_keys: [str],
+    dp_vals: [str],
+) {
+    let meta: bs_core.MetricRowMetaIds = bs_core.MetricRowMetaIds {
+        metric_name: b.strings.intern(name)
+        kind: .ExponentialHistogram
+        temporality: .Cumulative
+        start_time_ns: 100i64
+        time_ns: 2_000i64
+    }
+    let rk_ids: Vec<u32> = Vec.with_capacity(res_keys.len())
+    let rv_ids: Vec<u32> = Vec.with_capacity(res_vals.len())
+    let r_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < res_keys.len() {
+        rk_ids.push(b.strings.intern(res_keys[i]))
+        rv_ids.push(b.strings.intern(res_vals[i]))
+        r_bytes += res_vals[i].len()
+        i += 1u64
+    }
+    let dk_ids: Vec<u32> = Vec.with_capacity(dp_keys.len())
+    let dv_ids: Vec<u32> = Vec.with_capacity(dp_vals.len())
+    let d_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < dp_keys.len() {
+        dk_ids.push(b.strings.intern(dp_keys[j]))
+        dv_ids.push(b.strings.intern(dp_vals[j]))
+        d_bytes += dp_vals[j].len()
+        j += 1u64
+    }
+    b.push_exp_histogram_ids(
+        meta,
+        data,
+        pos_buckets,
+        neg_buckets,
+        rk_ids.view_of(), rv_ids.view_of(), r_bytes,
+        [], [], 0u64,
+        dk_ids.view_of(), dv_ids.view_of(), d_bytes,
+    )
+}
+
+priv fn assert_exp_hist_row_eq(
+    b: bs_core.MetricBatch,
+    row: u64,
+    expected_name: str,
+    want: bs_core.ExpHistogramData,
+    want_pos: [u64],
+    want_neg: [u64],
+) {
+    assert b.metric_name(row) == expected_name
+    assert b.kinds[row] == bs_core.MetricKind.ExponentialHistogram
+    assert b.temporalities[row] == bs_core.Temporality.Cumulative
+    assert b.exp_hist_counts[row] == want.count
+    match want.sum {
+        .Some(v) => {
+            assert b.exp_hist_has_sum[row] == 1u8
+            assert b.exp_hist_sums[row] == v
+        }
+        .None => assert b.exp_hist_has_sum[row] == 0u8
+    }
+    match want.min_val {
+        .Some(v) => {
+            assert b.exp_hist_has_min[row] == 1u8
+            assert b.exp_hist_mins[row] == v
+        }
+        .None => assert b.exp_hist_has_min[row] == 0u8
+    }
+    match want.max_val {
+        .Some(v) => {
+            assert b.exp_hist_has_max[row] == 1u8
+            assert b.exp_hist_maxs[row] == v
+        }
+        .None => assert b.exp_hist_has_max[row] == 0u8
+    }
+    assert b.exp_hist_scales[row] == want.scale
+    assert b.exp_hist_zero_counts[row] == want.zero_count
+    assert b.exp_hist_zero_thresholds[row] == want.zero_threshold
+    assert b.exp_hist_pos_offsets[row] == want.pos_offset
+    let (ps, pe) = b.exp_hist_pos_bucket_range(row)
+    assert (pe - ps) == want_pos.len()
+    let pi: u64 = 0u64
+    while pi < want_pos.len() {
+        assert b.exp_hist_pos_bucket_counts[ps + pi] == want_pos[pi]
+        pi += 1u64
+    }
+    assert b.exp_hist_neg_offsets[row] == want.neg_offset
+    let (ns, ne) = b.exp_hist_neg_bucket_range(row)
+    assert (ne - ns) == want_neg.len()
+    let ni: u64 = 0u64
+    while ni < want_neg.len() {
+        assert b.exp_hist_neg_bucket_counts[ns + ni] == want_neg[ni]
+        ni += 1u64
+    }
+}
+
+test "filter, rename, and attribute-transform preserve ExponentialHistogram payload" {
+    let src: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let d0: bs_core.ExpHistogramData = bs_core.ExpHistogramData {
+        count: 10u64
+        sum: .Some(5.5)
+        min_val: .None
+        max_val: .Some(3.0)
+        scale: 2i32
+        zero_count: 1u64
+        zero_threshold: 0.01
+        pos_offset: 1i32
+        neg_offset: 0i32
+    }
+    let d1: bs_core.ExpHistogramData = bs_core.ExpHistogramData {
+        count: 42u64
+        sum: .Some(123.75)
+        min_val: .Some(-4.5)
+        max_val: .Some(19.25)
+        scale: 3i32
+        zero_count: 5u64
+        zero_threshold: 0.001
+        pos_offset: -2i32
+        neg_offset: 4i32
+    }
+    make_gauge_f64(mut src, "req.gauge", 1.0, ["env"], ["prod"], [], [], [], [])
+    make_exp_hist_row(mut src, "req.drop_me", d0, [9u64], [8u64, 7u64], ["env"], ["dev"], ["route"], ["/skip"])
+    make_exp_hist_row(mut src, "req.latency", d1, [1u64, 3u64, 11u64], [2u64, 6u64], ["env"], ["PROD"], ["route"], ["/v1/items/9"])
+
+    // 1. TOML filter with include_kinds = ["exponential_histogram"] (exercises copy_row_into)
+    let filter_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exponential_histogram"]
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "PROD" }]
+""")?
+    let filter_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(filter_toml)?)?
+    let filtered: bs_core.MetricBatch = filter_plan.apply(src)
+    assert filtered.len() == 1u64
+    assert_exp_hist_row_eq(filtered, 0u64, "req.latency", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+
+    // 2. Rename without attr_rules (exercises copy_row_with_metric_name -> copy_row_scalars_and_dists)
+    let rename_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exp_histogram"]
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "PROD" }]
+
+[[rename]]
+from = "req.latency"
+to = "http.server.duration"
+""")?
+    let rename_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(rename_toml)?)?
+    let renamed: bs_core.MetricBatch = rename_plan.apply(src)
+    assert renamed.len() == 1u64
+    assert_exp_hist_row_eq(renamed, 0u64, "http.server.duration", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+
+    // 3. Filter + rename + attr_rules (exercises copy_row_with_attrs -> copy_row_scalars_and_dists)
+    let full_toml: toml.Value = toml.parse("""
+[filter]
+include_kinds = ["exponential_histogram"]
+
+[[rename]]
+from = "req.latency"
+to = "http.server.duration"
+
+[[attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[[attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+""")?
+    let full_plan: CompiledTransform = CompiledTransform.compile(parse_transform_toml(full_toml)?)?
+    let transformed: bs_core.MetricBatch = full_plan.apply(src)
+    assert transformed.len() == 2u64
+    assert_exp_hist_row_eq(transformed, 0u64, "req.drop_me", d0, [9u64], [8u64, 7u64])
+    assert transformed.find_res_attr(0u64, "env") == .Some("dev")
+    assert_exp_hist_row_eq(transformed, 1u64, "http.server.duration", d1, [1u64, 3u64, 11u64], [2u64, 6u64])
+    assert transformed.find_res_attr(1u64, "env") == .Some("prod")
+    assert transformed.find_attr(1u64, "route") == .Some("/v1/items/:id")
+}

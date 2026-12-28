@@ -1,0 +1,1026 @@
+/// Deterministic fuzz, property, DeltaConverter chaos, MultiSpool crash-recovery,
+/// and live OTLP HTTP driver tests for `bs_chaos`.
+namespace bs_chaos
+
+priv fn assert_str_ids_in_bounds(ids: [u32], pool_len: u64) {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        assert ids[i].to_u64() < pool_len
+        i += 1u64
+    }
+}
+
+priv fn assert_csr_offsets(offsets: [u32], rows: u64, values_len: u64) {
+    assert offsets.len() == rows
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows {
+        let cur: u64 = offsets[i].to_u64()
+        assert cur >= prev
+        prev = cur
+        i += 1u64
+    }
+    assert prev == values_len
+}
+
+priv fn assert_metric_csr(batch: bs_core.MetricBatch) {
+    let rows: u64 = batch.rows
+    assert batch.len() == rows
+
+    // StringPool structural invariants.
+    let pool_len: u64 = batch.strings.len()
+    assert pool_len >= 1u64
+    assert batch.strings.offsets.len() == pool_len + 1u64
+    let sp_prev: u64 = 0u64
+    let si: u64 = 0u64
+    while si < batch.strings.offsets.len() {
+        let sp_cur: u64 = batch.strings.offsets[si].to_u64()
+        assert sp_cur >= sp_prev
+        sp_prev = sp_cur
+        si += 1u64
+    }
+    assert sp_prev == batch.strings.bytes.len()
+
+    // Scalar columns length checks.
+    assert batch.metric_name_ids.len() == rows
+    assert batch.description_ids.len() == rows
+    assert batch.unit_ids.len() == rows
+    assert batch.service_name_ids.len() == rows
+    assert batch.resource_schema_url_ids.len() == rows
+    assert batch.scope_schema_url_ids.len() == rows
+    assert batch.scope_name_ids.len() == rows
+    assert batch.scope_version_ids.len() == rows
+    assert batch.kinds.len() == rows
+    assert batch.temporalities.len() == rows
+    assert batch.is_monotonic.len() == rows
+    assert batch.start_time_ns.len() == rows
+    assert batch.time_ns.len() == rows
+    assert batch.flags.len() == rows
+    assert batch.value_kinds.len() == rows
+    assert batch.values_f64.len() == rows
+    assert batch.values_i64.len() == rows
+    assert batch.hist_counts.len() == rows
+    assert batch.hist_sums.len() == rows
+    assert batch.hist_has_sum.len() == rows
+    assert batch.hist_mins.len() == rows
+    assert batch.hist_has_min.len() == rows
+    assert batch.hist_maxs.len() == rows
+    assert batch.hist_has_max.len() == rows
+    assert batch.exp_hist_counts.len() == rows
+    assert batch.exp_hist_sums.len() == rows
+    assert batch.exp_hist_has_sum.len() == rows
+    assert batch.exp_hist_mins.len() == rows
+    assert batch.exp_hist_has_min.len() == rows
+    assert batch.exp_hist_maxs.len() == rows
+    assert batch.exp_hist_has_max.len() == rows
+    assert batch.exp_hist_scales.len() == rows
+    assert batch.exp_hist_zero_counts.len() == rows
+    assert batch.exp_hist_zero_thresholds.len() == rows
+    assert batch.exp_hist_pos_offsets.len() == rows
+    assert batch.exp_hist_neg_offsets.len() == rows
+    assert batch.summary_counts.len() == rows
+    assert batch.summary_sums.len() == rows
+
+    // All 8 CSR offset/value pairs.
+    assert_csr_offsets(batch.hist_bucket_offsets.view_of(), rows, batch.hist_bucket_counts.len())
+    assert_csr_offsets(batch.hist_bound_offsets.view_of(), rows, batch.hist_explicit_bounds.len())
+    assert_csr_offsets(batch.exp_hist_pos_bucket_offsets.view_of(), rows, batch.exp_hist_pos_bucket_counts.len())
+    assert_csr_offsets(batch.exp_hist_neg_bucket_offsets.view_of(), rows, batch.exp_hist_neg_bucket_counts.len())
+    assert_csr_offsets(batch.summary_quantile_offsets.view_of(), rows, batch.summary_quantiles.len())
+    assert batch.summary_quantiles.len() == batch.summary_quantile_values.len()
+    assert_csr_offsets(batch.res_attr_offsets.view_of(), rows, batch.res_attr_key_ids.len())
+    assert batch.res_attr_key_ids.len() == batch.res_attr_val_ids.len()
+    assert_csr_offsets(batch.scope_attr_offsets.view_of(), rows, batch.scope_attr_key_ids.len())
+    assert batch.scope_attr_key_ids.len() == batch.scope_attr_val_ids.len()
+    assert_csr_offsets(batch.attr_offsets.view_of(), rows, batch.attr_key_ids.len())
+    assert batch.attr_key_ids.len() == batch.attr_val_ids.len()
+
+    // StringPool ID bounds across every string column and CSR attribute array.
+    assert_str_ids_in_bounds(batch.metric_name_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.description_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.unit_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.service_name_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.resource_schema_url_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.scope_schema_url_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.scope_name_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.scope_version_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.res_attr_key_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.res_attr_val_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.scope_attr_key_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.scope_attr_val_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.attr_key_ids.view_of(), pool_len)
+    assert_str_ids_in_bounds(batch.attr_val_ids.view_of(), pool_len)
+}
+
+test "test_otlp_metrics_fuzz_random_garbage: random bytes never trap decode_otlp_metrics_protobuf" {
+    let rng: Rng = Rng.new(0x0719_f00d_1111_2222u64)
+    let fallback_ns: i64 = 1_700_000_000_000_000_000i64
+    let max_records: u64 = 10_000u64
+    let max_bytes: u64 = 4_194_304u64
+    let iter: u64 = 0u64
+    while iter < 250u64 {
+        let len: u64 = rng.next_bound(2049u64)
+        let buf: Vec<u8> = random_bytes(mut rng, len)
+        let res: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> =
+            try bs_otel.decode_otlp_metrics_protobuf(buf.view_of(), max_records, max_bytes, fallback_ns)
+        match res {
+            .Ok(batch) => assert_metric_csr(batch),
+            .Err(err) => assert err.status_code == 400u16 || err.status_code == 413u16,
+        }
+        iter += 1u64
+    }
+    assert iter == 250u64
+}
+
+test "test_otlp_metrics_fuzz_mutated_valid_payloads: mutated OTLP metrics payloads never trap" {
+    let rng: Rng = Rng.new(0x0719_beef_3333_4444u64)
+    let fallback_ns: i64 = 1_700_000_000_000_000_000i64
+    let max_records: u64 = 10_000u64
+    let max_bytes: u64 = 4_194_304u64
+
+    let bases: Vec<Vec<u8>> = []
+    let b: u64 = 0u64
+    while b < 5u64 {
+        let (wire, _count): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 2u64 + b, 1u64 + (b % 3u64))
+        bases.push(wire)
+        b += 1u64
+    }
+
+    let iter: u64 = 0u64
+    while iter < 200u64 {
+        let idx: u64 = rng.next_bound(bases.len())
+        let rounds: u64 = 1u64 + rng.next_bound(6u64)
+        let mutated: Vec<u8> = apply_mutation_rounds(mut rng, bases[idx].view_of(), rounds)
+        let res: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> =
+            try bs_otel.decode_otlp_metrics_protobuf(mutated.view_of(), max_records, max_bytes, fallback_ns)
+        match res {
+            .Ok(batch) => assert_metric_csr(batch),
+            .Err(err) => assert err.status_code == 400u16 || err.status_code == 413u16,
+        }
+        iter += 1u64
+    }
+    assert iter == 200u64
+}
+
+priv fn mutate_str_lossy(mut rng: Rng, src: str, rounds: u64) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(src)
+    let mutated: Vec<u8> = apply_mutation_rounds(mut rng, raw.view_of(), rounds)
+    std.text.from_utf8_lossy(mutated.view_of())
+}
+
+test "test_otlp_metrics_expr_and_toml_fuzz: expression and TOML parsers survive random mutations" {
+    let rng: Rng = Rng.new(0x0719_cafe_5555_6666u64)
+    let seed_exprs: [str] = [
+        "metric_name()",
+        "timestamp_sec()",
+        "uuid(coalesce(attr.entity_id, resource.entity_id, '00000000-0000-0000-0000-000000000000'))",
+        "coalesce(attr.env, resource.env, scope.tier, 'unknown')",
+        "labels_map()",
+        "label_keys()",
+        "label_values()",
+        "value()",
+        "value_int()",
+        "123.45",
+        "'hello world'",
+    ]
+    let seed_transform_toml: str = """
+[filter]
+include_metrics = ["app.*"]
+exclude_metrics = ["app.internal.*"]
+include_kinds = ["sum", "gauge"]
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "prod" }]
+
+[[rename]]
+prefix_from = "app."
+prefix_to = "svc."
+
+[[attr_rule]]
+op = "set"
+scope = "datapoint"
+key = "source"
+value = "chaos"
+
+[delta]
+enabled = true
+initial_value = "keep"
+max_series = 64
+"""
+    let seed_projection_toml: str = """
+name = "chaos-proj"
+database = "default"
+table = "chaos_metrics"
+on_error = "drop_row"
+match_metrics = ["app.*", "svc.*"]
+match_kinds = ["sum"]
+
+[[column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[column]]
+name = "entity_id"
+type = "UUID"
+expr = "uuid(attr.entity_id)"
+
+[[column]]
+name = "metric"
+type = "LowCardinality(String)"
+expr = "metric_name()"
+
+[[column]]
+name = "val"
+type = "Float64"
+expr = "value()"
+"""
+
+    let iter: u64 = 0u64
+    let ok_exprs: u64 = 0u64
+    while iter < 100u64 {
+        let base_expr: str = seed_exprs[rng.next_bound(seed_exprs.len())].clone()
+        let fuzzed_expr: str = if iter % 3u64 == 0u64 {
+            let garbage: Vec<u8> = random_bytes(mut rng, rng.next_bound(64u64))
+            std.text.from_utf8_lossy(garbage.view_of())
+        } else {
+            mutate_str_lossy(mut rng, base_expr, 1u64 + rng.next_bound(4u64))
+        }
+        let expr_res: Result<bs_projection.ColumnExpr, bs_projection.ProjectionError> =
+            try bs_projection.parse_column_expr(fuzzed_expr)
+        if expr_res is .Ok(_) {
+            ok_exprs += 1u64
+        }
+
+        let fuzzed_t: str = mutate_str_lossy(mut rng, seed_transform_toml, 1u64 + rng.next_bound(5u64))
+        let t_doc: Result<toml.Value, toml.Error> = try toml.parse(fuzzed_t)
+        if t_doc is .Ok(doc) {
+            let _ = try bs_transform.parse_transform_toml(doc)
+        }
+
+        let fuzzed_p: str = mutate_str_lossy(mut rng, seed_projection_toml, 1u64 + rng.next_bound(5u64))
+        let p_doc: Result<toml.Value, toml.Error> = try toml.parse(fuzzed_p)
+        if p_doc is .Ok(doc) {
+            let _ = try bs_projection.parse_projection_toml(doc)
+        }
+        iter += 1u64
+    }
+    assert iter == 100u64
+    assert ok_exprs <= 100u64
+}
+
+priv fn assert_block_columns(block: bh_types.Block, expected_rows: u64) {
+    assert block.rows == expected_rows
+    let i: u64 = 0u64
+    while i < block.columns.len() {
+        assert block.columns[i].data.len() == expected_rows
+        i += 1u64
+    }
+}
+
+test "test_otlp_metrics_property_full_pipeline: full decode->transform->delta->projection->encode pipeline" {
+    let rng: Rng = Rng.new(0x0719_7777_8888_9999u64)
+    let fallback_ns: i64 = 1_700_000_000_000_000_000i64
+
+    let tcfg: bs_transform.TransformConfig = bs_transform.TransformConfig {
+        filter: bs_transform.FilterConfig {},
+        renames: [
+            bs_transform.RenameRule {
+                from: "app.requests.total",
+                to: "svc.requests.total",
+            },
+        ],
+        attr_rules: [
+            bs_transform.AttrRule {
+                when: [],
+                action: bs_transform.AttrAction.Set {
+                    scope: bs_transform.AttrScope.Datapoint,
+                    key: "pipeline",
+                    value: "chaos",
+                },
+            },
+        ],
+        delta: .None,
+    }
+    let transform: bs_transform.CompiledTransform = bs_transform.CompiledTransform.compile(tcfg)?
+    let dc: bs_transform.DeltaConverter = bs_transform.DeltaConverter.new(bs_transform.DeltaConfig {
+        enabled: true,
+        metrics: [],
+        initial_value: bs_transform.InitialValueMode.Keep,
+        max_series: 256u64,
+        stale_ttl_ns: 3_600_000_000_000u64,
+    })
+
+    let pspec: bs_projection.ProjectionSpec = bs_projection.ProjectionSpec {
+        name: "chaos-sum-proj",
+        database: "default",
+        table: "chaos_events",
+        match_metrics: ["svc.requests.total", "app.bytes.sent", "http.server.request.count"],
+        match_kinds: [bs_core.MetricKind.Sum],
+        on_error: bs_projection.RowErrorPolicy.DropRow,
+        columns: [
+            bs_projection.ColumnSpec { name: "ts", ch_type: "DateTime", expr: "timestamp_sec()" },
+            bs_projection.ColumnSpec { name: "entity_id", ch_type: "UUID", expr: "uuid(attr.entity_id)" },
+            bs_projection.ColumnSpec { name: "metric", ch_type: "LowCardinality(String)", expr: "metric_name()" },
+            bs_projection.ColumnSpec { name: "val", ch_type: "Float64", expr: "value()" },
+            bs_projection.ColumnSpec { name: "label_keys", ch_type: "Array(LowCardinality(String))", expr: "label_keys()" },
+            bs_projection.ColumnSpec { name: "labels", ch_type: "Map(LowCardinality(String), String)", expr: "labels_map()" },
+        ],
+    }
+    let proj: bs_projection.CompiledProjection = bs_projection.CompiledProjection.compile(pspec)?
+
+    let ch_zstd: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        compression: bs_clickhouse.Compression.Zstd,
+    }
+    let ch_lz4: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        compression: bs_clickhouse.Compression.Lz4,
+    }
+    let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
+
+    let total_projected: u64 = 0u64
+    let total_dropped_uuid: u64 = 0u64
+    let total_gauges: u64 = 0u64
+    let total_sums: u64 = 0u64
+    let total_hists: u64 = 0u64
+    let total_exp_hist_kind: u64 = 0u64
+    let total_exp_hists: u64 = 0u64
+    let total_summaries: u64 = 0u64
+
+    let iter: u64 = 0u64
+    while iter < 40u64 {
+        let series_count: u64 = 6u64 + rng.next_bound(8u64)
+        let points_per_series: u64 = 2u64 + rng.next_bound(4u64)
+        let (wire, expected): (Vec<u8>, u64) =
+            build_otlp_metrics_wire(mut rng, series_count, points_per_series)
+
+        let decoded: bs_core.MetricBatch =
+            bs_otel.decode_otlp_metrics_protobuf(wire.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
+        assert decoded.rows == expected
+        assert decoded.count_kind(.ExponentialHistogram) > 0u64
+        total_exp_hist_kind += decoded.count_kind(.ExponentialHistogram)
+        assert_metric_csr(decoded)
+
+        let (transformed, tstats): (bs_core.MetricBatch, bs_transform.TransformStats) =
+            transform.apply_with_stats(decoded)
+        assert tstats.input_rows == expected
+        assert tstats.kept_rows + tstats.dropped_rows == expected
+        assert_metric_csr(transformed)
+
+        let delta_batch: bs_core.MetricBatch = dc.convert_batch(transformed)
+        assert_metric_csr(delta_batch)
+
+        // Custom projection -> Zstd and LZ4 block encoding.
+        let (block, pstats): (bh_types.Block, bs_projection.ProjectionStats) = proj.project(delta_batch)
+        assert pstats.projected_rows + pstats.dropped_error_rows == pstats.matched_rows
+        assert_block_columns(block, pstats.projected_rows)
+        total_projected += pstats.projected_rows
+        total_dropped_uuid += pstats.dropped_error_rows
+
+        let zstd_payload: Vec<u8> =
+            bs_clickhouse.encode_and_compress_block_with_scratch(ch_zstd, block, mut scratch)?
+        let lz4_payload: Vec<u8> =
+            bs_clickhouse.encode_and_compress_block_with_scratch(ch_lz4, block, mut scratch)?
+        if block.rows > 0u64 {
+            assert zstd_payload.len() > 0u64
+            assert lz4_payload.len() > 0u64
+        }
+
+        // Standard typed OTel encoders.
+        let (g_rows, g_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_gauges(ch_zstd, delta_batch, mut scratch)?
+        if g_rows > 0u64 { assert g_bytes.len() > 0u64 }
+        total_gauges += g_rows
+
+        let (s_rows, s_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_sums(ch_zstd, delta_batch, mut scratch)?
+        if s_rows > 0u64 { assert s_bytes.len() > 0u64 }
+        total_sums += s_rows
+
+        let (h_rows, h_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_histograms(ch_lz4, delta_batch, mut scratch)?
+        if h_rows > 0u64 { assert h_bytes.len() > 0u64 }
+        total_hists += h_rows
+
+        let (eh_rows, eh_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_exp_histograms(ch_zstd, delta_batch, mut scratch)?
+        if eh_rows > 0u64 { assert eh_bytes.len() > 0u64 }
+        total_exp_hists += eh_rows
+
+        let (su_rows, su_bytes): (u64, Vec<u8>) =
+            bs_clickhouse.encode_and_compress_metric_summaries(ch_lz4, delta_batch, mut scratch)?
+        if su_rows > 0u64 { assert su_bytes.len() > 0u64 }
+        total_summaries += su_rows
+
+        iter += 1u64
+    }
+    assert total_projected > 0u64
+    assert total_dropped_uuid > 0u64
+    assert total_gauges > 0u64
+    assert total_sums > 0u64
+    assert total_hists > 0u64
+    assert total_exp_hist_kind > 0u64
+    assert total_exp_hists > 0u64
+    assert total_summaries > 0u64
+}
+
+test "test_delta_converter_chaos_storm: bounded series cap, hostile points, snapshot/restore, and canary sum" {
+    let rng: Rng = Rng.new(0x0719_de17_a000_0001u64)
+    let cfg: bs_transform.DeltaConfig = bs_transform.DeltaConfig {
+        enabled: true,
+        metrics: [],
+        initial_value: bs_transform.InitialValueMode.Keep,
+        max_series: 16u64,
+        stale_ttl_ns: 60_000_000_000u64,
+    }
+    let dc: bs_transform.DeltaConverter = bs_transform.DeltaConverter.new(cfg)
+
+    let canary_val: i64 = 0i64
+    let canary_expected_sum: i64 = 0i64
+    let canary_emitted_sum: i64 = 0i64
+    let series_vals: Vec<i64> = Vec.filled<i64>(40u64, 0i64)
+    let series_ts: Vec<i64> = Vec.filled<i64>(40u64, 1_000_000_000_000i64)
+    let base_start_ns: i64 = 900_000_000_000i64
+    let canary_time_ns: i64 = 1_000_000_000_000i64
+
+    let step: u64 = 0u64
+    while step < 120u64 {
+        let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+
+        // Always update canary series last so it stays hottest and is never evicted.
+        let batch_items: u64 = 1u64 + rng.next_bound(4u64)
+        let k: u64 = 0u64
+        while k < batch_items {
+            let sid: u64 = rng.next_bound(40u64)
+            let is_mono: bool = sid % 2u64 == 0u64
+            let mode: u64 = rng.next_bound(6u64)
+            let prev_v: i64 = series_vals[sid]
+            let prev_t: i64 = series_ts[sid]
+
+            if mode == 0u64 {
+                // Monotonic increment.
+                let next_v: i64 = prev_v + 1i64 + rng.next_bound(200u64).to_i64()
+                let next_t: i64 = prev_t + 1_000_000_000i64
+                series_vals[sid] = next_v
+                series_ts[sid] = next_t
+                batch.push_number_i64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: is_mono,
+                        start_time_ns: base_start_ns,
+                        time_ns: next_t,
+                    },
+                    next_v, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            } else if mode == 1u64 {
+                // Counter reset.
+                let next_v: i64 = rng.next_bound(15u64).to_i64()
+                let next_t: i64 = prev_t + 1_000_000_000i64
+                series_vals[sid] = next_v
+                series_ts[sid] = next_t
+                batch.push_number_i64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: is_mono,
+                        start_time_ns: next_t - 100_000i64,
+                        time_ns: next_t,
+                    },
+                    next_v, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            } else if mode == 2u64 {
+                // Non-monotonic up/down swing.
+                let swing: i64 = rng.next_bound(100u64).to_i64() - 50i64
+                let next_v: i64 = prev_v + swing
+                let next_t: i64 = prev_t + 1_000_000_000i64
+                series_vals[sid] = next_v
+                series_ts[sid] = next_t
+                batch.push_number_i64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: false,
+                        start_time_ns: base_start_ns,
+                        time_ns: next_t,
+                    },
+                    next_v, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            } else if mode == 3u64 {
+                // Out-of-order or duplicate timestamp.
+                let delta_t: i64 = if rng.next_bool(50u64) { 0i64 } else { -500_000_000i64 }
+                batch.push_number_i64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: is_mono,
+                        start_time_ns: base_start_ns,
+                        time_ns: prev_t + delta_t,
+                    },
+                    prev_v + 7i64, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            } else if mode == 4u64 {
+                // NaN float datapoint.
+                let nan_val: f64 = std.f64.from_bits(0x7ff8_0000_0000_0001u64)
+                batch.push_number_f64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: is_mono,
+                        start_time_ns: base_start_ns,
+                        time_ns: prev_t + 1_000_000_000i64,
+                    },
+                    nan_val, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            } else {
+                // FLAG_NO_RECORDED_VALUE datapoint.
+                batch.push_number_i64(
+                    bs_core.MetricRowMeta {
+                        metric_name: "chaos.series_${sid}",
+                        kind: .Sum,
+                        temporality: .Cumulative,
+                        is_monotonic: is_mono,
+                        start_time_ns: base_start_ns,
+                        time_ns: prev_t + 1_000_000_000i64,
+                        flags: bs_core.FLAG_NO_RECORDED_VALUE,
+                    },
+                    prev_v + 99i64, [], [], [], [], ["sid"], ["${sid}"],
+                )
+            }
+            k += 1u64
+        }
+
+        // Advance canary monotonically.
+        let canary_inc: i64 = 1i64 + rng.next_bound(50u64).to_i64()
+        canary_val += canary_inc
+        canary_expected_sum += canary_inc
+        canary_time_ns += 1_000_000_000i64
+        batch.push_number_i64(
+            bs_core.MetricRowMeta {
+                metric_name: "chaos.canary",
+                kind: .Sum,
+                temporality: .Cumulative,
+                is_monotonic: true,
+                start_time_ns: base_start_ns,
+                time_ns: canary_time_ns,
+            },
+            canary_val, [], [], [], [], ["role"], ["canary"],
+        )
+
+        let out: bs_core.MetricBatch = dc.convert_batch(batch)
+        assert_metric_csr(out)
+        assert dc.series_count() <= 16u64
+
+        let r: u64 = 0u64
+        while r < out.rows {
+            if out.metric_name(r) == "chaos.canary" {
+                assert out.temporalities[r] == bs_core.Temporality.Delta
+                canary_emitted_sum += out.values_i64[r]
+            }
+            r += 1u64
+        }
+
+        // Periodic simulated restart via snapshot_state + restore_state.
+        if (step + 1u64) % 20u64 == 0u64 {
+            let snap: str = dc.snapshot_state()
+            let fresh: bs_transform.DeltaConverter = bs_transform.DeltaConverter.new(cfg)
+            let restored: u64 = fresh.restore_state(snap)
+            assert restored <= 16u64
+            assert fresh.series_count() == restored
+            dc = fresh
+        }
+
+        step += 1u64
+    }
+    assert dc.series_count() <= 16u64
+    assert canary_expected_sum > 0i64
+    assert canary_emitted_sum == canary_expected_sum
+}
+
+priv struct TrackedSeg {
+    route_idx: u64,
+    seg: bs_spool.SpoolSegment,
+    deferred: bool,
+}
+
+priv fn check_spool_quotas(ms: bs_spool.MultiSpool, routes: [str], global_cap: u64, route_cap: u64) {
+    let gs: bs_spool.SpoolStats = ms.stats()
+    assert gs.total_bytes <= global_cap
+    let sum_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let .Some(rs) = ms.route_stats(routes[i]) else { assert false }
+        assert rs.total_bytes <= route_cap
+        sum_bytes += rs.total_bytes
+        i += 1u64
+    }
+    assert sum_bytes == gs.total_bytes
+}
+
+test "test_multi_spool_chaos_and_crash_recovery: MultiSpool enforces quotas and recovers cleanly" {
+    let routes: [str] = ["gauges", "sums", "histograms", "summaries"]
+    let global_cap: u64 = 8192u64
+    let route_cap: u64 = 3072u64
+    let base_dir: str = "/chaos_multi_spool"
+    let rng: Rng = Rng.new(0x0719_5001_c0de_babeu64)
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: bs_spool.MultiSpool =
+            bs_spool.MultiSpool.open(base_dir, routes, global_cap, route_cap)?
+
+        let in_flight: Vec<TrackedSeg> = []
+        let expected_live_bytes: u64 = 0u64
+        let expected_live_segs: u64 = 0u64
+
+        let step: u64 = 0u64
+        while step < 150u64 {
+            let ridx: u64 = rng.next_bound(routes.len())
+            let route: str = routes[ridx]
+            let op: u64 = rng.next_bound(6u64)
+
+            if op == 0u64 || op == 1u64 {
+                // reserve + write_segment_file + commit (or oversized/full check).
+                let sz: u64 = 128u64 + rng.next_bound(1024u64)
+                let outcome: bs_spool.ReserveOutcome = ms.reserve(route, 10u64, sz, "zstd")?
+                match outcome {
+                    .Reserved { seg } => {
+                        let payload: Vec<u8> = random_bytes(mut rng, sz)
+                        bs_spool.write_segment_file(seg, payload)?
+                        ms.commit(route, seg)
+                        expected_live_bytes += sz
+                        expected_live_segs += 1u64
+                    },
+                    .Full => (),
+                    .Oversized => assert sz > route_cap,
+                }
+            } else if op == 2u64 {
+                // reserve + abort (must not retain quota or write segment).
+                let sz: u64 = 256u64 + rng.next_bound(512u64)
+                let outcome: bs_spool.ReserveOutcome = ms.reserve(route, 5u64, sz, "lz4")?
+                match outcome {
+                    .Reserved { seg } => {
+                        ms.abort(route, seg)
+                    },
+                    .Full => (),
+                    .Oversized => assert sz > route_cap,
+                }
+            } else if op == 3u64 {
+                // claim_next -> either ack_unlinked, defer_unlink, or nack.
+                if ms.claim_next(route) is .Some(seg) {
+                    let action: u64 = rng.next_bound(3u64)
+                    if action == 0u64 {
+                        bs_spool.unlink_segment_file(seg)?
+                        ms.ack_unlinked(route, seg.seq)
+                        expected_live_bytes -= seg.bytes
+                        expected_live_segs -= 1u64
+                    } else if action == 1u64 {
+                        ms.defer_unlink(route, seg.seq)
+                        in_flight.push(TrackedSeg {
+                            route_idx: ridx,
+                            seg: seg,
+                            deferred: true,
+                        })
+                    } else {
+                        ms.nack(route, seg.seq)
+                    }
+                }
+            } else if op == 4u64 {
+                // Drain one deferred unlink if available.
+                if ms.take_pending_unlink(route) is .Some(seg) {
+                    bs_spool.unlink_segment_file(seg)?
+                    ms.release_deferred_unlink(route, seg.bytes)
+                    expected_live_bytes -= seg.bytes
+                    expected_live_segs -= 1u64
+                }
+            } else {
+                // Simulate crash-reopen periodically.
+                let reopened: bs_spool.MultiSpool =
+                    bs_spool.MultiSpool.open(base_dir, routes, global_cap, route_cap)?
+                let rst: bs_spool.SpoolStats = reopened.stats()
+                assert rst.total_bytes == expected_live_bytes
+                assert rst.pending_segments == expected_live_segs
+                assert rst.in_flight_segments == 0u64
+                in_flight.clear()
+                ms = reopened
+            }
+
+            check_spool_quotas(ms, routes, global_cap, route_cap)
+            step += 1u64
+        }
+
+        // Final full drain across all routes (pending unlinks + pending segments).
+        let ri: u64 = 0u64
+        while ri < routes.len() {
+            let route: str = routes[ri]
+            loop {
+                match ms.take_pending_unlink(route) {
+                    .Some(seg) => {
+                        bs_spool.unlink_segment_file(seg)?
+                        ms.release_deferred_unlink(route, seg.bytes)
+                        expected_live_bytes -= seg.bytes
+                        expected_live_segs -= 1u64
+                    },
+                    .None => break,
+                }
+            }
+            loop {
+                match ms.claim_next(route) {
+                    .Some(seg) => {
+                        bs_spool.unlink_segment_file(seg)?
+                        ms.ack_unlinked(route, seg.seq)
+                        expected_live_bytes -= seg.bytes
+                        expected_live_segs -= 1u64
+                    },
+                    .None => break,
+                }
+            }
+            ri += 1u64
+        }
+
+        let final_st: bs_spool.SpoolStats = ms.stats()
+        assert expected_live_bytes == 0u64
+        assert expected_live_segs == 0u64
+        assert final_st.total_bytes == 0u64
+        assert final_st.pending_segments == 0u64
+        assert final_st.in_flight_segments == 0u64
+        let _ = in_flight.len()
+    }
+}
+
+priv fn assert_otlp_report_base(
+    report: ChaosReport,
+    cfg: ChaosConfig,
+    expected_valid: u64,
+    expected_faults: u64,
+    expected_points: u64,
+    expected_bytes: u64,
+) {
+    assert report.requests_sent == cfg.requests
+    assert report.valid_sent == expected_valid
+    assert report.faults_sent == expected_faults
+    assert report.samples_sent == expected_points
+    assert report.bytes_sent == expected_bytes
+    assert report.transport_errors == 0u64
+    let accounted: u64 = report.status_200
+        + report.status_204
+        + report.status_400
+        + report.status_413
+        + report.status_415
+        + report.status_429
+        + report.status_503
+        + report.status_5xx
+        + report.status_other
+        + report.transport_errors
+    assert accounted == report.requests_sent
+}
+
+test "test_otlp_live_driver_against_stub: OTLP live chaos driver accounts 200/400/413/415 accurately" {
+    let cfg: ChaosConfig = ChaosConfig {
+        mode: ChaosMode.OtlpMetrics,
+        url: DEFAULT_OTLP_URL,
+        workers: 4u64,
+        requests: 48u64,
+        fault_pct: 60u64,
+        seed: 0x0719_c4a0_55aa_1122u64,
+        series: 5u64,
+        samples: 3u64,
+        timeout_ms: 5000u64,
+    }
+
+    let expected_valid: u64 = 0u64
+    let expected_faults: u64 = 0u64
+    let expected_points: u64 = 0u64
+    let expected_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cfg.requests {
+        let generated: GeneratedOtlpRequest = generate_indexed_otlp_request(cfg, i)
+        if generated.kind.is_fault() {
+            expected_faults += 1u64
+        } else {
+            expected_valid += 1u64
+        }
+        expected_points += generated.expected_datapoints
+        expected_bytes += generated.body.len()
+        i += 1u64
+    }
+    assert expected_valid > 0u64
+    assert expected_faults > 0u64
+
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed } {
+        let stub200: http.ClientStubConfig = stub_config_reply(200u16, Option.None)?
+        let r200: ChaosReport = provide { http.Client.Stub(stub200) } {
+            let report: ChaosReport = run_otlp_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_otlp_report_base(r200, cfg, expected_valid, expected_faults, expected_points, expected_bytes)
+        assert r200.status_200 == cfg.requests
+        assert r200.ok()
+
+        let stub400: http.ClientStubConfig = stub_config_reply(400u16, Option.None)?
+        let r400: ChaosReport = provide { http.Client.Stub(stub400) } {
+            let report: ChaosReport = run_otlp_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_otlp_report_base(r400, cfg, expected_valid, expected_faults, expected_points, expected_bytes)
+        assert r400.status_400 == cfg.requests
+        assert r400.ok()
+
+        let stub413: http.ClientStubConfig = stub_config_reply(413u16, Option.None)?
+        let r413: ChaosReport = provide { http.Client.Stub(stub413) } {
+            let report: ChaosReport = run_otlp_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_otlp_report_base(r413, cfg, expected_valid, expected_faults, expected_points, expected_bytes)
+        assert r413.status_413 == cfg.requests
+        assert r413.ok()
+
+        let stub415: http.ClientStubConfig = stub_config_reply(415u16, Option.None)?
+        let r415: ChaosReport = provide { http.Client.Stub(stub415) } {
+            let report: ChaosReport = run_otlp_chaos_against_client(cfg)
+            assert http.ClientStubCtrl.request_count() == cfg.requests
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+            report
+        }
+        assert_otlp_report_base(r415, cfg, expected_valid, expected_faults, expected_points, expected_bytes)
+        assert r415.status_415 == cfg.requests
+        assert r415.ok()
+    }
+}
+
+test "test_otlp_grpc_generator_covers_all_fault_kinds: valid and hostile OTLP/gRPC requests" {
+    let rng: Rng = Rng.new(0x0719_689c_cafe_1001u64)
+    let fallback_ns: i64 = 1_700_000_000_000_000_000i64
+
+    let seen_valid_identity: u64 = 0u64
+    let seen_valid_gzip: u64 = 0u64
+    let seen_bad_proto: u64 = 0u64
+    let seen_mutated_proto: u64 = 0u64
+    let seen_oversized_ts: u64 = 0u64
+    let seen_empty: u64 = 0u64
+    let seen_unknown_method: u64 = 0u64
+    let seen_attr_bomb: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < 400u64 {
+        let req: GeneratedOtlpGrpcRequest =
+            generate_otlp_grpc_chaos_request(mut rng, 55u64, 8u64, 3u64)
+        match req.kind {
+            .ValidIdentity => {
+                assert !req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints > 0u64
+                let batch: bs_core.MetricBatch =
+                    bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
+                assert batch.rows == req.expected_datapoints
+                assert_metric_csr(batch)
+                seen_valid_identity += 1u64
+            },
+            .ValidGzip => {
+                assert !req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.use_gzip
+                assert req.expected_datapoints > 0u64
+                let batch: bs_core.MetricBatch =
+                    bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)?
+                assert batch.rows == req.expected_datapoints
+                assert_metric_csr(batch)
+                seen_valid_gzip += 1u64
+            },
+            .BadProtobuf => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() > 0u64
+                seen_bad_proto += 1u64
+            },
+            .MutatedProtobuf => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.expected_datapoints == 0u64
+                seen_mutated_proto += 1u64
+            },
+            .OversizedTimestamp => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                let res: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> =
+                    try bs_otel.decode_otlp_metrics_protobuf(req.body.view_of(), 10_000u64, 8_388_608u64, fallback_ns)
+                assert res.is_err()
+                seen_oversized_ts += 1u64
+            },
+            .EmptyRequest => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() == 0u64
+                seen_empty += 1u64
+            },
+            .UnknownMethod => {
+                assert req.kind.is_fault()
+                assert req.path != OTLP_GRPC_METRICS_PATH
+                assert !req.use_gzip
+                assert req.expected_datapoints == 0u64
+                seen_unknown_method += 1u64
+            },
+            .AmplifiedAttrBomb => {
+                assert req.kind.is_fault()
+                assert req.path == OTLP_GRPC_METRICS_PATH
+                assert req.use_gzip
+                assert req.expected_datapoints == 0u64
+                assert req.body.len() > 0u64
+                seen_attr_bomb += 1u64
+            },
+        }
+        i += 1u64
+    }
+
+    assert seen_valid_identity > 0u64
+    assert seen_valid_gzip > 0u64
+    assert seen_bad_proto > 0u64
+    assert seen_mutated_proto > 0u64
+    assert seen_oversized_ts > 0u64
+    assert seen_empty > 0u64
+    assert seen_unknown_method > 0u64
+    assert seen_attr_bomb > 0u64
+}
+
+test "test_record_grpc_code_mapping: maps expected and unexpected gRPC status codes accurately" {
+    let expected: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut expected, grpc.Code.Ok)
+    record_grpc_code(mut expected, grpc.Code.InvalidArgument)
+    record_grpc_code(mut expected, grpc.Code.ResourceExhausted)
+    record_grpc_code(mut expected, grpc.Code.Unavailable)
+    record_grpc_code(mut expected, grpc.Code.Unimplemented)
+    record_grpc_code(mut expected, grpc.Code.Unauthenticated)
+    record_grpc_code(mut expected, grpc.Code.PermissionDenied)
+    record_grpc_code(mut expected, grpc.Code.NotFound)
+
+    assert expected.status_200 == 1u64
+    assert expected.status_400 == 1u64
+    assert expected.status_429 == 1u64
+    assert expected.status_503 == 1u64
+    assert expected.status_other == 4u64
+    assert expected.status_5xx == 0u64
+    assert expected.ok()
+
+    let r_internal: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_internal, grpc.Code.Internal)
+    assert r_internal.status_5xx == 1u64
+    assert !r_internal.ok()
+
+    let r_unknown: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_unknown, grpc.Code.Unknown)
+    assert r_unknown.status_5xx == 1u64
+    assert !r_unknown.ok()
+
+    let r_deadline: ChaosReport = ChaosReport.empty()
+    record_grpc_code(mut r_deadline, grpc.Code.DeadlineExceeded)
+    assert r_deadline.status_5xx == 1u64
+    assert !r_deadline.ok()
+}
+
+test "test_cli_parse_otlp_grpc_mode: parses --mode otlp-grpc with default and explicit URLs" {
+    let base: ChaosConfig = ChaosConfig.default()
+
+    let args_default: [str] = ["--mode", "otlp-grpc", "--requests", "25"]
+    let parsed_default: ParsedCli = parse_chaos_args(args_default, base, false)
+    assert parsed_default.error.is_none()
+    assert !parsed_default.help
+    assert parsed_default.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_default.config.url == DEFAULT_OTLP_GRPC_URL
+    assert parsed_default.config.requests == 25u64
+
+    let args_custom: [str] = ["--mode", "otlp-grpc", "--url", "http://10.0.0.5:14317"]
+    let parsed_custom: ParsedCli = parse_chaos_args(args_custom, base, false)
+    assert parsed_custom.error.is_none()
+    assert parsed_custom.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_custom.config.url == "http://10.0.0.5:14317"
+
+    let otlp_base: ChaosConfig = ChaosConfig.default()
+    otlp_base.mode = ChaosMode.OtlpMetrics
+    otlp_base.url = DEFAULT_OTLP_URL.clone()
+    let args_override_mode: [str] = ["--mode", "otlp-grpc"]
+    let parsed_override: ParsedCli = parse_chaos_args(args_override_mode, otlp_base, false)
+    assert parsed_override.error.is_none()
+    assert parsed_override.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_override.config.url == DEFAULT_OTLP_GRPC_URL
+
+    let parsed_env_url: ParsedCli = parse_chaos_args(args_override_mode, otlp_base, true)
+    assert parsed_env_url.error.is_none()
+    assert parsed_env_url.config.mode == ChaosMode.OtlpGrpc
+    assert parsed_env_url.config.url == DEFAULT_OTLP_URL
+
+    assert usage_text().contains("otlp-grpc")
+}

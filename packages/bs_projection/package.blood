@@ -1,0 +1,18 @@
+/// `bs_projection`: Schema-driven projection of typed `MetricBatch` rows into arbitrary ClickHouse `bh_types.Block` tables.
+Package {
+    name: "bs_projection"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bs_core" }
+        Dep {
+            name: "bh_types"
+            source: .Git {
+                url: "https://github.com/sdairs/bloodhouse.git"
+                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                path: "packages/bh_types"
+            }
+        }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

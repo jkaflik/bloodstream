@@ -1,0 +1,255 @@
+namespace bs_spool
+
+priv fn make_repeated_route_name(len: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < len {
+        out.push("a")
+        i += 1u64
+    }
+    out
+}
+
+test "is_valid_route_name and MultiSpool.open reject invalid and duplicate routes" {
+    assert is_valid_route_name("a")
+    assert is_valid_route_name("events_2026-01")
+    assert is_valid_route_name("UPPER_lower-09")
+    assert is_valid_route_name(make_repeated_route_name(64u64))
+
+    assert !is_valid_route_name("")
+    assert !is_valid_route_name(".")
+    assert !is_valid_route_name("..")
+    assert !is_valid_route_name("../x")
+    assert !is_valid_route_name("a/b")
+    assert !is_valid_route_name("/a")
+    assert !is_valid_route_name("a/")
+    assert !is_valid_route_name("a b")
+    assert !is_valid_route_name("a.b")
+    assert !is_valid_route_name(make_repeated_route_name(65u64))
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert ((try MultiSpool.open("/ms_invalid", ["../x"], 100u64, 50u64)) is .Err(_))
+        assert ((try MultiSpool.open("/ms_invalid", ["a/b"], 100u64, 50u64)) is .Err(_))
+        assert ((try MultiSpool.open("/ms_invalid", [""], 100u64, 50u64)) is .Err(_))
+        assert ((try MultiSpool.open("/ms_invalid", ["alpha", "alpha"], 100u64, 50u64)) is .Err(_))
+
+        let empty_ms: MultiSpool = MultiSpool.open("/ms_empty", [], 100u64, 0u64)?
+        assert empty_ms.route_count() == 0u64
+        assert empty_ms.stats().total_bytes == 0u64
+        assert empty_ms.stats().max_bytes == 100u64
+    }
+}
+
+test "MultiSpool keeps independent FIFO order and nack handling per route" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: MultiSpool = MultiSpool.open("/ms_fifo", ["alpha", "beta"], 100u64, 0u64)?
+        assert ms.route_count() == 2u64
+        assert ms.route_name(0u64) == "alpha"
+        assert ms.route_name(1u64) == "beta"
+
+        assert ms.enqueue("alpha", 10u64, "zstd", [1u8, 1u8])?
+        assert ms.enqueue("beta", 20u64, "lz4", [2u8, 2u8, 2u8])?
+        assert ms.enqueue("alpha", 30u64, "none", [3u8, 3u8])?
+        assert ms.enqueue("beta", 40u64, "zstd", [4u8, 4u8, 4u8])?
+
+        let global_st: SpoolStats = ms.stats()
+        assert global_st.total_bytes == 10u64
+        assert global_st.max_bytes == 100u64
+        assert global_st.pending_segments == 4u64
+        assert global_st.in_flight_segments == 0u64
+
+        let .Some(alpha_st) = ms.route_stats("alpha") else { assert false }
+        assert alpha_st.total_bytes == 4u64
+        assert alpha_st.max_bytes == 100u64
+        assert alpha_st.pending_segments == 2u64
+
+        let .Some(beta_st) = ms.route_stats("beta") else { assert false }
+        assert beta_st.total_bytes == 6u64
+        assert beta_st.pending_segments == 2u64
+        assert (ms.route_stats("missing") is .None)
+
+        // Claim and nack alpha's first segment; beta remains unaffected.
+        let .Some(a1) = ms.claim_next("alpha") else { assert false }
+        assert a1.seq == 1u64
+        assert a1.records == 10u64
+        ms.nack("alpha", a1.seq)
+
+        let .Some(b1) = ms.claim_next("beta") else { assert false }
+        assert b1.seq == 1u64
+        assert b1.records == 20u64
+        let b1_data: Vec<u8> = read_segment(b1)?
+        assert b1_data[0u64] == 2u8
+        ms.ack("beta", b1.seq)?
+
+        let .Some(a1_retry) = ms.claim_next("alpha") else { assert false }
+        assert a1_retry.seq == 1u64
+        let a1_data: Vec<u8> = read_segment(a1_retry)?
+        assert a1_data[0u64] == 1u8
+        ms.ack("alpha", a1_retry.seq)?
+
+        let .Some(a2) = ms.claim_next("alpha") else { assert false }
+        assert a2.seq == 2u64
+        let a2_data: Vec<u8> = read_segment(a2)?
+        assert a2_data[0u64] == 3u8
+        ms.ack("alpha", a2.seq)?
+        assert (ms.claim_next("alpha") is .None)
+
+        let .Some(b2) = ms.claim_next("beta") else { assert false }
+        assert b2.seq == 2u64
+        let b2_data: Vec<u8> = read_segment(b2)?
+        assert b2_data[0u64] == 4u8
+        ms.ack("beta", b2.seq)?
+        assert (ms.claim_next("beta") is .None)
+
+        assert ms.stats().total_bytes == 0u64
+    }
+}
+
+test "MultiSpool enforces shared global quota and rejects unknown routes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: MultiSpool = MultiSpool.open("/ms_global", ["a", "b"], 10u64, 0u64)?
+        assert ms.enqueue("a", 1u64, "zstd", [1u8, 2u8, 3u8, 4u8])?
+        assert ms.enqueue("a", 2u64, "zstd", [5u8, 6u8, 7u8, 8u8])?
+
+        assert !ms.has_capacity("b", 4u64)
+        assert ms.has_capacity("b", 2u64)
+        assert !ms.has_capacity("unknown", 1u64)
+
+        assert !ms.enqueue("b", 3u64, "zstd", [9u8, 10u8, 11u8, 12u8])?
+        assert ((ms.reserve("b", 3u64, 4u64, "zstd")?) is .Full)
+        assert ((ms.reserve("b", 3u64, 11u64, "zstd")?) is .Oversized)
+        assert ((try ms.reserve("unknown", 1u64, 1u64, "zstd")) is .Err(_))
+        assert ((try ms.enqueue("unknown", 1u64, "zstd", [1u8])) is .Err(_))
+
+        let .Some(a1) = ms.claim_next("a") else { assert false }
+        ms.ack("a", a1.seq)?
+
+        assert ms.has_capacity("b", 4u64)
+        assert ms.enqueue("b", 3u64, "zstd", [9u8, 10u8, 11u8, 12u8])?
+        assert ms.stats().total_bytes == 8u64
+    }
+}
+
+test "MultiSpool enforces per-route sub-quota and clamps per_route_max_bytes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: MultiSpool = MultiSpool.open("/ms_sub", ["a", "b", "c"], 12u64, 6u64)?
+        assert ms.enqueue("a", 1u64, "zstd", [1u8, 2u8, 3u8, 4u8])?
+        // Route a has 4/6 bytes: another 4 bytes fails per-route quota even though global is 4/12.
+        assert !ms.has_capacity("a", 4u64)
+        assert !ms.enqueue("a", 2u64, "zstd", [5u8, 6u8, 7u8, 8u8])?
+        assert ((ms.reserve("a", 1u64, 7u64, "zstd")?) is .Oversized)
+
+        // Routes b and c can still use the remaining global quota.
+        assert ms.has_capacity("b", 4u64)
+        assert ms.enqueue("b", 1u64, "zstd", [5u8, 6u8, 7u8, 8u8])?
+        assert ms.enqueue("c", 1u64, "zstd", [9u8, 10u8, 11u8, 12u8])?
+        assert ms.stats().total_bytes == 12u64
+
+        // per_route_max_bytes > global_max_bytes is clamped to global_max_bytes.
+        let clamped: MultiSpool = MultiSpool.open("/ms_clamp", ["x"], 10u64, 99u64)?
+        let .Some(x_st) = clamped.route_stats("x") else { assert false }
+        assert x_st.max_bytes == 10u64
+        assert ((clamped.reserve("x", 1u64, 11u64, "zstd")?) is .Oversized)
+    }
+}
+
+test "MultiSpool recovers segments in FIFO order with accurate stats on reopen" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: MultiSpool = MultiSpool.open("/ms_recover", ["orders", "logs"], 64u64, 32u64)?
+        assert ms.enqueue("orders", 10u64, "zstd", [1u8, 2u8, 3u8])?
+        assert ms.enqueue("orders", 20u64, "lz4", [4u8, 5u8, 6u8, 7u8])?
+        assert ms.enqueue("logs", 30u64, "none", [8u8, 9u8])?
+
+        let .Some(first_order) = ms.claim_next("orders") else { assert false }
+        ms.ack("orders", first_order.seq)?
+
+        let recovered: MultiSpool = MultiSpool.open("/ms_recover", ["orders", "logs"], 64u64, 32u64)?
+        let g_st: SpoolStats = recovered.stats()
+        assert g_st.total_bytes == 6u64
+        assert g_st.max_bytes == 64u64
+        assert g_st.pending_segments == 2u64
+        assert g_st.in_flight_segments == 0u64
+
+        let .Some(o_st) = recovered.route_stats("orders") else { assert false }
+        assert o_st.total_bytes == 4u64
+        assert o_st.pending_segments == 1u64
+
+        let .Some(l_st) = recovered.route_stats("logs") else { assert false }
+        assert l_st.total_bytes == 2u64
+        assert l_st.pending_segments == 1u64
+
+        // Enqueue a new segment after recovery; seq continues monotonically.
+        assert recovered.enqueue("orders", 40u64, "zstd", [10u8])?
+
+        let .Some(o2) = recovered.claim_next("orders") else { assert false }
+        assert o2.seq == 2u64
+        assert o2.records == 20u64
+        assert o2.compression == "lz4"
+        let o2_data: Vec<u8> = read_segment(o2)?
+        assert o2_data[0u64] == 4u8
+        recovered.ack("orders", o2.seq)?
+
+        let .Some(o3) = recovered.claim_next("orders") else { assert false }
+        assert o3.seq == 3u64
+        recovered.ack("orders", o3.seq)?
+
+        let .Some(l1) = recovered.claim_next("logs") else { assert false }
+        assert l1.seq == 1u64
+        assert l1.compression == "none"
+        let l1_data: Vec<u8> = read_segment(l1)?
+        assert l1_data[0u64] == 8u8
+        recovered.ack("logs", l1.seq)?
+
+        assert recovered.stats().total_bytes == 0u64
+    }
+}
+
+test "MultiSpool reserve/commit/abort and deferred unlink flows" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let ms: MultiSpool = MultiSpool.open("/ms_flow", ["r1", "r2"], 8u64, 8u64)?
+
+        // Reserve reserves global quota before commit; abort releases it.
+        let r_abort: ReserveOutcome = ms.reserve("r1", 5u64, 5u64, "zstd")?
+        let .Reserved { seg: aborted_seg } = r_abort else { assert false }
+        assert ms.stats().total_bytes == 5u64
+        assert !ms.has_capacity("r2", 4u64)
+        ms.abort("r1", aborted_seg)
+        assert ms.stats().total_bytes == 0u64
+        assert ms.has_capacity("r2", 4u64)
+
+        // Reserve + write + commit on r1.
+        let r_ok: ReserveOutcome = ms.reserve("r1", 10u64, 5u64, "lz4")?
+        let .Reserved { seg } = r_ok else { assert false }
+        write_segment_file(seg, [1u8, 2u8, 3u8, 4u8, 5u8])?
+        ms.commit("r1", seg)
+        assert ms.stats().pending_segments == 1u64
+
+        // Claim and defer unlink: no longer in_flight, quota still retained.
+        let .Some(claimed) = ms.claim_next("r1") else { assert false }
+        assert ms.stats().in_flight_segments == 1u64
+        ms.defer_unlink("r1", claimed.seq)
+        assert ms.stats().in_flight_segments == 0u64
+        assert ms.stats().total_bytes == 5u64
+        assert !ms.has_capacity("r2", 4u64)
+
+        // Take, requeue, take again, then unlink and release deferred quota.
+        let .Some(def1) = ms.take_pending_unlink("r1") else { assert false }
+        assert def1.seq == claimed.seq
+        assert (ms.take_pending_unlink("r1") is .None)
+        ms.requeue_pending_unlink("r1", def1)
+
+        let .Some(def2) = ms.take_pending_unlink("r1") else { assert false }
+        unlink_segment_file(def2)?
+        ms.release_deferred_unlink("r1", def2.bytes)
+        assert ms.stats().total_bytes == 0u64
+        assert ms.has_capacity("r2", 4u64)
+
+        // ack_unlinked flow on r2.
+        assert ms.enqueue("r2", 7u64, "zstd", [9u8, 8u8, 7u8, 6u8])?
+        let .Some(c2) = ms.claim_next("r2") else { assert false }
+        unlink_segment_file(c2)?
+        ms.ack_unlinked("r2", c2.seq)
+        assert ms.stats().total_bytes == 0u64
+        assert ms.stats().in_flight_segments == 0u64
+    }
+}

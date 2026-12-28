@@ -1,0 +1,297 @@
+/// OTLP/gRPC `MetricsService/Export` fault injector and live gRPC chaos driver.
+namespace bs_chaos
+
+/// Default cleartext h2c endpoint for a local OTLP/gRPC collector.
+pub const DEFAULT_OTLP_GRPC_URL: str = "http://127.0.0.1:4317"
+/// Official OTLP/gRPC unary RPC path for metrics export.
+pub const OTLP_GRPC_METRICS_PATH: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+
+/// Space of valid and hostile OTLP/gRPC requests emitted by the chaos generator.
+@derive(Copy, Eq, Show)
+pub enum OtlpGrpcFaultKind {
+    ValidIdentity,
+    ValidGzip,
+    BadProtobuf,
+    MutatedProtobuf,
+    OversizedTimestamp,
+    EmptyRequest,
+    UnknownMethod,
+    AmplifiedAttrBomb,
+}
+
+pub fn OtlpGrpcFaultKind.is_fault(k: OtlpGrpcFaultKind) -> bool {
+    match k {
+        .ValidIdentity => false,
+        .ValidGzip => false,
+        _ => true,
+    }
+}
+
+/// One generated OTLP/gRPC metrics request plus metadata for the chaos driver.
+@derive(Eq, Show)
+pub struct GeneratedOtlpGrpcRequest {
+    pub kind: OtlpGrpcFaultKind,
+    pub path: str,
+    pub use_gzip: bool,
+    pub body: Vec<u8>,
+    pub expected_datapoints: u64,
+}
+
+priv fn otlp_grpc_metrics_path() -> str {
+    OTLP_GRPC_METRICS_PATH.clone()
+}
+
+/// Generates either a valid OTLP/gRPC metrics request (identity or gzip)
+/// or one of the hostile fault variants.
+pub fn generate_otlp_grpc_chaos_request(
+    mut rng: Rng,
+    fault_rate_pct: u64,
+    max_series: u64,
+    max_points: u64,
+) -> GeneratedOtlpGrpcRequest {
+    let max_s: u64 = if max_series == 0u64 { 1u64 } else { max_series }
+    let max_p: u64 = if max_points == 0u64 { 1u64 } else { max_points }
+
+    if !rng.next_bool(fault_rate_pct) {
+        let series_count: u64 = 1u64 + rng.next_bound(max_s)
+        let points: u64 = 1u64 + rng.next_bound(max_p)
+        let (wire, count): (Vec<u8>, u64) =
+            build_otlp_metrics_wire(mut rng, series_count, points)
+        let use_gzip: bool = rng.next_bool(50u64)
+        let kind: OtlpGrpcFaultKind = if use_gzip {
+            OtlpGrpcFaultKind.ValidGzip
+        } else {
+            OtlpGrpcFaultKind.ValidIdentity
+        }
+        return GeneratedOtlpGrpcRequest {
+            kind,
+            path: otlp_grpc_metrics_path(),
+            use_gzip,
+            body: wire,
+            expected_datapoints: count,
+        }
+    }
+
+    let fault: u64 = rng.next_bound(6u64)
+    if fault == 0u64 {
+        let garbage: Vec<u8> = random_bytes(mut rng, 1u64 + rng.next_bound(128u64))
+        return GeneratedOtlpGrpcRequest {
+            kind: OtlpGrpcFaultKind.BadProtobuf,
+            path: otlp_grpc_metrics_path(),
+            use_gzip: false,
+            body: garbage,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 1u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 3u64, 2u64)
+        let mutated: Vec<u8> = apply_mutation_rounds(mut rng, wire.view_of(), 1u64 + rng.next_bound(4u64))
+        let use_gzip: bool = rng.next_bool(50u64)
+        return GeneratedOtlpGrpcRequest {
+            kind: OtlpGrpcFaultKind.MutatedProtobuf,
+            path: otlp_grpc_metrics_path(),
+            use_gzip,
+            body: mutated,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 2u64 {
+        return GeneratedOtlpGrpcRequest {
+            kind: OtlpGrpcFaultKind.OversizedTimestamp,
+            path: otlp_grpc_metrics_path(),
+            use_gzip: false,
+            body: build_oversized_timestamp_wire(mut rng),
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 3u64 {
+        let empty: Vec<u8> = []
+        return GeneratedOtlpGrpcRequest {
+            kind: OtlpGrpcFaultKind.EmptyRequest,
+            path: otlp_grpc_metrics_path(),
+            use_gzip: false,
+            body: empty,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 4u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 1u64, 1u64)
+        let bad_path: str = if rng.next_bool(50u64) {
+            "/opentelemetry.proto.collector.metrics.v1.MetricsService/UnknownMethod"
+        } else {
+            "/bloodstream.chaos.UnknownService/Export"
+        }
+        return GeneratedOtlpGrpcRequest {
+            kind: OtlpGrpcFaultKind.UnknownMethod,
+            path: bad_path,
+            use_gzip: false,
+            body: wire,
+            expected_datapoints: 0u64,
+        }
+    }
+    let bomb: Vec<u8> = build_attr_bomb_wire()
+    GeneratedOtlpGrpcRequest {
+        kind: OtlpGrpcFaultKind.AmplifiedAttrBomb,
+        path: otlp_grpc_metrics_path(),
+        use_gzip: true,
+        body: bomb,
+        expected_datapoints: 0u64,
+    }
+}
+
+priv fn generate_indexed_otlp_grpc_request(cfg: ChaosConfig, index: u64) -> GeneratedOtlpGrpcRequest {
+    let rng: Rng = request_rng(cfg.seed, index)
+    generate_otlp_grpc_chaos_request(mut rng, cfg.fault_pct, cfg.series, cfg.samples)
+}
+
+/// Maps a gRPC status code into `ChaosReport` counters.
+/// Unexpected codes such as `Internal`, `Unknown`, and `DeadlineExceeded`
+/// increment `status_5xx` so `report.ok()` fails.
+pub fn record_grpc_code(mut r: ChaosReport, code: grpc.Code) {
+    match code {
+        .Ok => { r.status_200 += 1u64 },
+        .InvalidArgument => { r.status_400 += 1u64 },
+        .ResourceExhausted => { r.status_429 += 1u64 },
+        .Unavailable => { r.status_503 += 1u64 },
+        .Unimplemented | .Unauthenticated | .PermissionDenied | .NotFound => {
+            r.status_other += 1u64
+        },
+        _ => { r.status_5xx += 1u64 },
+    }
+}
+
+priv fn open_otlp_grpc_channel(
+    url: str,
+    timeout_ms: u64,
+) -> grpc.Channel
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+fails { http.BadUrl, grpc.Status } {
+    let parsed: http.Url = http.parse_url(url)?
+    let limits: grpc.EnvelopeLimits = grpc.EnvelopeLimits {
+        max_recv_message_bytes: 16_777_216u64,
+        max_send_message_bytes: 16_777_216u64,
+    }
+    let ch_cfg: grpc.ChannelConfig = grpc.ChannelConfig.cleartext_url(move parsed)?
+        .with_private_ips()
+        .with_default_timeout_ms(timeout_ms)
+        .with_envelope_limits(limits)
+    grpc.Channel.open(move ch_cfg)?
+}
+
+priv fn otlp_grpc_call_options(use_gzip: bool, timeout_ms: u64) -> grpc.CallOptions {
+    let base: grpc.CallOptions = grpc.CallOptions.default().with_timeout_ms(timeout_ms)
+    if use_gzip {
+        base.with_compression(grpc.Compression.Gzip)
+    } else {
+        base
+    }
+}
+
+priv fn record_request_accounting(mut local: ChaosReport, req: GeneratedOtlpGrpcRequest) {
+    local.requests_sent += 1u64
+    if req.kind.is_fault() {
+        local.faults_sent += 1u64
+    } else {
+        local.valid_sent += 1u64
+    }
+    local.samples_sent += req.expected_datapoints
+    local.bytes_sent += req.body.len()
+}
+
+priv fn otlp_grpc_chaos_worker(
+    cfg: ChaosConfig,
+    next_index: std.sync.Atomic<u64>,
+    aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    if cfg.requests == 0u64 {
+        return
+    }
+    let local: ChaosReport = ChaosReport.empty()
+    let ch_opt: Option<grpc.Channel> = try open_otlp_grpc_channel(cfg.url, cfg.timeout_ms)
+
+    match move ch_opt {
+        .None => {
+            loop {
+                let idx: u64 = next_index.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if idx >= cfg.requests {
+                    break
+                }
+                let req: GeneratedOtlpGrpcRequest = generate_indexed_otlp_grpc_request(cfg, idx)
+                record_request_accounting(mut local, req)
+                local.transport_errors += 1u64
+            }
+        },
+        .Some(ch) => {
+            loop {
+                let idx: u64 = next_index.fetch_add(1u64, std.sync.Ordering.Relaxed)
+                if idx >= cfg.requests {
+                    break
+                }
+                let req: GeneratedOtlpGrpcRequest = generate_indexed_otlp_grpc_request(cfg, idx)
+                record_request_accounting(mut local, req)
+                let call_opts: grpc.CallOptions =
+                    otlp_grpc_call_options(req.use_gzip, cfg.timeout_ms)
+                let res: Result<grpc.UnaryReply, grpc.Status> =
+                    try ch.unary(req.path, req.body.view_of(), move call_opts)
+                match res {
+                    .Ok(_) => record_grpc_code(mut local, grpc.Code.Ok),
+                    .Err(status) => record_grpc_code(mut local, status.code),
+                }
+            }
+            ch.close()
+        },
+    }
+
+    std.sync.Shared.with_mutex<ChaosReport, ()>(
+        aggregate,
+        |mut total: ChaosReport| {
+            total.merge(local)
+        },
+    )
+}
+
+/// Runs `cfg.requests` generated OTLP/gRPC metrics chaos requests across `cfg.workers` concurrent tasks.
+pub fn run_otlp_grpc_chaos(cfg: ChaosConfig) -> ChaosReport
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let worker_count: u64 = if cfg.workers == 0u64 { 1u64 } else { cfg.workers }
+    let next_index: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>> =
+        std.sync.Shared.new_mutex<ChaosReport>(ChaosReport.empty())
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.with_capacity(worker_count)
+        let w: u64 = 0u64
+        while w < worker_count {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                otlp_grpc_chaos_worker(cfg, next_index, aggregate)
+            }
+            tasks.push(move task)
+            w += 1u64
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move tasks,
+            |move task: std.tasks.Task<(), std.tasks.NoError>| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+            },
+        )
+    }
+
+    let report: ChaosReport = match std.sync.Shared.try_unwrap_mutex<ChaosReport>(
+        move aggregate,
+    ) {
+        .Ok(value) => value,
+        .Err(shared) => {
+            let value: ChaosReport = std.sync.Shared.with_mutex<ChaosReport, ChaosReport>(
+                shared,
+                |mut r: ChaosReport| -> ChaosReport { r },
+            )
+            std.sync.Shared.release_mutex<ChaosReport>(move shared)
+            value
+        },
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    report.elapsed_ms = std.u64.saturating_sub(end_ns, start_ns) / 1_000_000u64
+    report
+}

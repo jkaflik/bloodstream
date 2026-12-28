@@ -1,0 +1,1013 @@
+/// OTLP/HTTP `/v1/metrics` protobuf (`ExportMetricsServiceRequest`) decoder into `bs_core.MetricBatch`.
+namespace bs_otel
+
+priv const METRIC_FIXED_ROW_EST_BYTES: u64 = 147u64
+priv const METRIC_CSR_ELEM_BYTES: u64 = 8u64
+priv const MAX_TIMESTAMP_NS: u64 = 9_223_372_036_854_775_807u64
+priv const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64
+
+priv fn is_finite_f64(v: f64) -> bool {
+    (std.f64.to_bits(v) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+priv struct MetricsContext {
+    res_wire_est: u64
+    res_val_bytes: u64
+    scope_wire_est: u64
+    scope_val_bytes: u64
+    meta_expanded_bytes: u64
+    service_name_id: u32
+    res_schema_id: u32
+    scope_schema_id: u32
+    scope_name_id: u32
+    scope_ver_id: u32
+    metric_name_id: u32
+    metric_desc_id: u32
+    metric_unit_id: u32
+}
+
+priv struct MetricsScratch {
+    dp_keys: Vec<str>
+    dp_vals: Vec<str>
+    dp_key_ids: Vec<u32>
+    dp_val_ids: Vec<u32>
+    bucket_counts: Vec<u64>
+    explicit_bounds: Vec<f64>
+    pos_buckets: Vec<u64>
+    neg_buckets: Vec<u64>
+    quantiles: Vec<f64>
+    quantile_values: Vec<f64>
+}
+
+priv fn MetricsScratch.new() -> MetricsScratch {
+    MetricsScratch {
+        dp_keys: Vec.with_capacity(16u64)
+        dp_vals: Vec.with_capacity(16u64)
+        dp_key_ids: Vec.with_capacity(16u64)
+        dp_val_ids: Vec.with_capacity(16u64)
+        bucket_counts: Vec.with_capacity(16u64)
+        explicit_bounds: Vec.with_capacity(16u64)
+        pos_buckets: Vec.with_capacity(16u64)
+        neg_buckets: Vec.with_capacity(16u64)
+        quantiles: Vec.with_capacity(8u64)
+        quantile_values: Vec.with_capacity(8u64)
+    }
+}
+
+priv fn decode_temporality(raw: i32) -> bs_core.Temporality {
+    match raw {
+        1i32 => bs_core.Temporality.Delta,
+        2i32 => bs_core.Temporality.Cumulative,
+        _ => bs_core.Temporality.Unspecified,
+    }
+}
+
+priv fn checked_timestamp_ns(raw: u64) -> i64 fails { OtlpDecodeError } {
+    if raw > MAX_TIMESTAMP_NS {
+        fail OtlpDecodeError {
+            status_code: 400u16,
+            msg: "OTLP timestamp exceeds int64 range",
+        }
+    }
+    raw.to_i64()
+}
+
+priv fn resolve_timestamp_ns(ts_ns: u64, fallback_now_ns: i64) -> i64 fails { OtlpDecodeError } {
+    if ts_ns != 0u64 {
+        checked_timestamp_ns(ts_ns)?
+    } else {
+        fallback_now_ns
+    }
+}
+
+priv fn check_max_records(batch: bs_core.MetricBatch, max_records: u64) fails { OtlpDecodeError } {
+    if batch.len() >= max_records {
+        fail_limit("OTLP metric datapoint count exceeds limit")?
+    }
+}
+
+priv fn check_batch_bytes(batch: bs_core.MetricBatch, extra_bytes: u64, max_bytes: u64) fails { OtlpDecodeError } {
+    if std.u64.saturating_add(batch.expanded_bytes(), extra_bytes) > max_bytes {
+        fail_limit("decoded OTLP metrics batch exceeds memory limit")?
+    }
+}
+
+priv fn check_repeated_bytes(
+    batch: bs_core.MetricBatch,
+    existing_count: u64,
+    other_bytes: u64,
+    added_bytes: u64,
+    max_bytes: u64,
+) fails { OtlpDecodeError } {
+    let cur_bytes: u64 = std.u64.saturating_add(
+        other_bytes,
+        std.u64.saturating_mul(existing_count, METRIC_CSR_ELEM_BYTES),
+    )
+    check_batch_bytes(batch, std.u64.saturating_add(cur_bytes, added_bytes), max_bytes)?
+}
+
+priv fn count_packed_varints_bounded(payload: [u8], max_elems: u64) fails { OtlpDecodeError } {
+    let count: u64 = 0u64
+    let run: u64 = 0u64
+    let i: u64 = 0u64
+    while i < payload.len() {
+        if payload[i] < 128u8 {
+            count += 1u64
+            run = 0u64
+            if count > max_elems {
+                fail_limit("decoded OTLP metrics batch exceeds memory limit")?
+            }
+        } else {
+            run += 1u64
+            if run >= 10u64 {
+                fail OtlpDecodeError {
+                    status_code: 400u16,
+                    msg: "malformed varint in OTLP packed bucket_counts",
+                }
+            }
+        }
+        i += 1u64
+    }
+    if run > 0u64 {
+        fail OtlpDecodeError {
+            status_code: 400u16,
+            msg: "malformed varint in OTLP packed bucket_counts",
+        }
+    }
+}
+
+priv fn check_repeated_uint64_bytes(
+    batch: bs_core.MetricBatch,
+    existing_count: u64,
+    other_bytes: u64,
+    wire: [u8],
+    f: proto.Field,
+    max_bytes: u64,
+) fails { OtlpDecodeError } {
+    let cur_bytes: u64 = std.u64.saturating_add(
+        other_bytes,
+        std.u64.saturating_mul(existing_count, METRIC_CSR_ELEM_BYTES),
+    )
+    let used: u64 = std.u64.saturating_add(batch.expanded_bytes(), cur_bytes)
+    if used > max_bytes {
+        fail_limit("decoded OTLP metrics batch exceeds memory limit")?
+    }
+    let max_elems: u64 = (max_bytes - used) / METRIC_CSR_ELEM_BYTES
+    match f.wire() {
+        .Varint => {
+            if max_elems == 0u64 {
+                fail_limit("decoded OTLP metrics batch exceeds memory limit")?
+            }
+        },
+        .LengthDelimited => {
+            let payload: [u8] = f.payload(wire)
+            if payload.len() > max_elems {
+                count_packed_varints_bounded(payload, max_elems)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn intern_attr_pairs(
+    mut pool: bs_core.StringPool,
+    keys: [str],
+    vals: [str],
+    mut key_ids: Vec<u32>,
+    mut val_ids: Vec<u32>,
+) -> u64 {
+    key_ids.clear()
+    val_ids.clear()
+    let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+    let val_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        key_ids.push(pool.intern(keys[i]))
+        val_ids.push(pool.intern(vals[i]))
+        val_bytes = std.u64.saturating_add(val_bytes, vals[i].len())
+        i += 1u64
+    }
+    val_bytes
+}
+
+priv fn datapoint_est_bytes(ctx: MetricsContext, dp_attr_bytes: u64, extra_bytes: u64) -> u64 {
+    let base: u64 = std.u64.saturating_add(METRIC_FIXED_ROW_EST_BYTES, ctx.meta_expanded_bytes)
+    let attrs: u64 = std.u64.saturating_add(
+        ctx.res_wire_est,
+        std.u64.saturating_add(ctx.scope_wire_est, dp_attr_bytes),
+    )
+    std.u64.saturating_add(std.u64.saturating_add(base, attrs), extra_bytes)
+}
+
+priv fn make_row_meta(
+    ctx: MetricsContext,
+    kind: bs_core.MetricKind,
+    temporality: bs_core.Temporality,
+    is_monotonic: bool,
+    start_time_ns: u64,
+    time_ns: u64,
+    flags: u32,
+    fallback_now_ns: i64,
+) -> bs_core.MetricRowMetaIds fails { OtlpDecodeError } {
+    bs_core.MetricRowMetaIds {
+        metric_name: ctx.metric_name_id
+        description: ctx.metric_desc_id
+        unit: ctx.metric_unit_id
+        service_name: ctx.service_name_id
+        resource_schema_url: ctx.res_schema_id
+        scope_schema_url: ctx.scope_schema_id
+        scope_name: ctx.scope_name_id
+        scope_version: ctx.scope_ver_id
+        kind: kind
+        temporality: temporality
+        is_monotonic: is_monotonic
+        start_time_ns: checked_timestamp_ns(start_time_ns)?
+        time_ns: resolve_timestamp_ns(time_ns, fallback_now_ns)?
+        flags: flags
+        meta_expanded_bytes: ctx.meta_expanded_bytes
+    }
+}
+
+priv fn prepare_datapoint_attrs(
+    mut batch: bs_core.MetricBatch,
+    ctx: MetricsContext,
+    dp_attr_bytes: u64,
+    extra_bytes: u64,
+    max_bytes: u64,
+    mut scratch: MetricsScratch,
+) -> u64 fails { OtlpDecodeError } {
+    check_batch_bytes(batch, datapoint_est_bytes(ctx, dp_attr_bytes, extra_bytes), max_bytes)?
+    intern_attr_pairs(
+        mut batch.strings,
+        scratch.dp_keys.view_of(),
+        scratch.dp_vals.view_of(),
+        mut scratch.dp_key_ids,
+        mut scratch.dp_val_ids,
+    )
+}
+
+priv fn decode_number_datapoint(
+    wire: [u8],
+    parent_r: proto.Reader,
+    dp_field: proto.Field,
+    ctx: MetricsContext,
+    kind: bs_core.MetricKind,
+    temporality: bs_core.Temporality,
+    is_monotonic: bool,
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+    mut scratch: MetricsScratch,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, OtlpDecodeError } {
+    check_max_records(batch, max_records)?
+    let dr: proto.Reader = parent_r.child(wire, dp_field)?
+    let start_ts_ns: u64 = 0u64
+    let ts_ns: u64 = 0u64
+    let value_kind: bs_core.NumberValueKind = bs_core.NumberValueKind.Float64
+    let val_f64: f64 = 0.0
+    let val_i64: i64 = 0i64
+    let flags: u32 = 0u32
+    scratch.dp_keys.clear()
+    scratch.dp_vals.clear()
+    let dp_attr_bytes: u64 = 0u64
+
+    while true {
+        let next = dr.next(wire)?
+        let .Some(df) = next else { break }
+        match df.number() {
+            2u32 => { start_ts_ns = dr.fixed64(wire, df)? },
+            3u32 => { ts_ns = dr.fixed64(wire, df)? },
+            4u32 => {
+                value_kind = bs_core.NumberValueKind.Float64
+                val_f64 = dr.double(wire, df)?
+                val_i64 = 0i64
+            },
+            6u32 => {
+                value_kind = bs_core.NumberValueKind.Int64
+                val_i64 = dr.sfixed64(wire, df)?
+                val_f64 = 0.0
+            },
+            7u32 => {
+                let dp_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                decode_key_value(wire, dr, df, mut scratch.dp_keys, mut scratch.dp_vals, mut dp_attr_bytes, dp_max)?
+            },
+            8u32 => { flags = dr.uint32(wire, df)? },
+            _ => {},
+        }
+    }
+
+    let dp_val_bytes: u64 = prepare_datapoint_attrs(mut batch, ctx, dp_attr_bytes, 0u64, max_bytes, mut scratch)?
+    let meta: bs_core.MetricRowMetaIds = make_row_meta(
+        ctx, kind, temporality, is_monotonic, start_ts_ns, ts_ns, flags, fallback_now_ns,
+    )?
+    match value_kind {
+        .Int64 => {
+            batch.push_number_i64_ids(
+                meta,
+                val_i64,
+                res_key_ids, res_val_ids, ctx.res_val_bytes,
+                scope_key_ids, scope_val_ids, ctx.scope_val_bytes,
+                scratch.dp_key_ids.view_of(), scratch.dp_val_ids.view_of(), dp_val_bytes,
+            )
+        },
+        .Float64 => {
+            batch.push_number_f64_ids(
+                meta,
+                val_f64,
+                res_key_ids, res_val_ids, ctx.res_val_bytes,
+                scope_key_ids, scope_val_ids, ctx.scope_val_bytes,
+                scratch.dp_key_ids.view_of(), scratch.dp_val_ids.view_of(), dp_val_bytes,
+            )
+        },
+    }
+}
+
+priv fn decode_histogram_datapoint(
+    wire: [u8],
+    parent_r: proto.Reader,
+    dp_field: proto.Field,
+    ctx: MetricsContext,
+    temporality: bs_core.Temporality,
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+    mut scratch: MetricsScratch,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, OtlpDecodeError } {
+    check_max_records(batch, max_records)?
+    let dr: proto.Reader = parent_r.child(wire, dp_field)?
+    let start_ts_ns: u64 = 0u64
+    let ts_ns: u64 = 0u64
+    let count: u64 = 0u64
+    let sum: Option<f64> = .None
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let flags: u32 = 0u32
+    scratch.bucket_counts.clear()
+    scratch.explicit_bounds.clear()
+    scratch.dp_keys.clear()
+    scratch.dp_vals.clear()
+    let dp_attr_bytes: u64 = 0u64
+
+    while true {
+        let next = dr.next(wire)?
+        let .Some(df) = next else { break }
+        match df.number() {
+            2u32 => { start_ts_ns = dr.fixed64(wire, df)? },
+            3u32 => { ts_ns = dr.fixed64(wire, df)? },
+            4u32 => { count = dr.fixed64(wire, df)? },
+            5u32 => { sum = .Some(dr.double(wire, df)?) },
+            6u32 => {
+                let bounds_bytes: u64 = std.u64.saturating_mul(scratch.explicit_bounds.len(), METRIC_CSR_ELEM_BYTES)
+                let other_bytes: u64 = datapoint_est_bytes(ctx, dp_attr_bytes, bounds_bytes)
+                check_repeated_bytes(batch, scratch.bucket_counts.len(), other_bytes, df.payload(wire).len(), max_bytes)?
+                dr.read_repeated_fixed64(wire, df, mut scratch.bucket_counts)?
+            },
+            7u32 => {
+                let bucket_bytes: u64 = std.u64.saturating_mul(scratch.bucket_counts.len(), METRIC_CSR_ELEM_BYTES)
+                let other_bytes: u64 = datapoint_est_bytes(ctx, dp_attr_bytes, bucket_bytes)
+                check_repeated_bytes(batch, scratch.explicit_bounds.len(), other_bytes, df.payload(wire).len(), max_bytes)?
+                dr.read_repeated_double(wire, df, mut scratch.explicit_bounds)?
+            },
+            9u32 => {
+                let dp_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                decode_key_value(wire, dr, df, mut scratch.dp_keys, mut scratch.dp_vals, mut dp_attr_bytes, dp_max)?
+            },
+            10u32 => { flags = dr.uint32(wire, df)? },
+            11u32 => { min_val = .Some(dr.double(wire, df)?) },
+            12u32 => { max_val = .Some(dr.double(wire, df)?) },
+            _ => {},
+        }
+    }
+
+    let wide_count: u64 = std.u64.saturating_add(scratch.bucket_counts.len(), scratch.explicit_bounds.len())
+    let wide_bytes: u64 = std.u64.saturating_mul(wide_count, METRIC_CSR_ELEM_BYTES)
+    let dp_val_bytes: u64 = prepare_datapoint_attrs(mut batch, ctx, dp_attr_bytes, wide_bytes, max_bytes, mut scratch)?
+    let meta: bs_core.MetricRowMetaIds = make_row_meta(
+        ctx, bs_core.MetricKind.Histogram, temporality, false, start_ts_ns, ts_ns, flags, fallback_now_ns,
+    )?
+    batch.push_histogram_ids(
+        meta,
+        count,
+        sum,
+        min_val,
+        max_val,
+        scratch.bucket_counts.view_of(),
+        scratch.explicit_bounds.view_of(),
+        res_key_ids, res_val_ids, ctx.res_val_bytes,
+        scope_key_ids, scope_val_ids, ctx.scope_val_bytes,
+        scratch.dp_key_ids.view_of(), scratch.dp_val_ids.view_of(), dp_val_bytes,
+    )
+}
+
+priv fn decode_exp_histogram_buckets(
+    wire: [u8],
+    parent_r: proto.Reader,
+    buckets_field: proto.Field,
+    batch: bs_core.MetricBatch,
+    ctx: MetricsContext,
+    dp_attr_bytes: u64,
+    other_bucket_count: u64,
+    max_bytes: u64,
+    mut offset: i32,
+    mut buckets: Vec<u64>,
+) fails { proto.Error, OtlpDecodeError } {
+    let br: proto.Reader = parent_r.child(wire, buckets_field)?
+    let other_bucket_bytes: u64 = std.u64.saturating_mul(other_bucket_count, METRIC_CSR_ELEM_BYTES)
+    let other_bytes: u64 = datapoint_est_bytes(ctx, dp_attr_bytes, other_bucket_bytes)
+    while true {
+        let next = br.next(wire)?
+        let .Some(bf) = next else { break }
+        match bf.number() {
+            1u32 => { offset = br.sint32(wire, bf)? },
+            2u32 => {
+                check_repeated_uint64_bytes(batch, buckets.len(), other_bytes, wire, bf, max_bytes)?
+                br.read_repeated_uint64(wire, bf, mut buckets)?
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn decode_exp_histogram_datapoint(
+    wire: [u8],
+    parent_r: proto.Reader,
+    dp_field: proto.Field,
+    ctx: MetricsContext,
+    temporality: bs_core.Temporality,
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+    mut scratch: MetricsScratch,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, OtlpDecodeError } {
+    check_max_records(batch, max_records)?
+    let dr: proto.Reader = parent_r.child(wire, dp_field)?
+    let start_ts_ns: u64 = 0u64
+    let ts_ns: u64 = 0u64
+    let count: u64 = 0u64
+    let sum: Option<f64> = .None
+    let min_val: Option<f64> = .None
+    let max_val: Option<f64> = .None
+    let scale: i32 = 0i32
+    let zero_count: u64 = 0u64
+    let zero_threshold: f64 = 0.0
+    let pos_offset: i32 = 0i32
+    let neg_offset: i32 = 0i32
+    let flags: u32 = 0u32
+    scratch.pos_buckets.clear()
+    scratch.neg_buckets.clear()
+    scratch.dp_keys.clear()
+    scratch.dp_vals.clear()
+    let dp_attr_bytes: u64 = 0u64
+
+    while true {
+        let next = dr.next(wire)?
+        let .Some(df) = next else { break }
+        match df.number() {
+            1u32 => {
+                let bucket_bytes: u64 = std.u64.saturating_mul(
+                    std.u64.saturating_add(scratch.pos_buckets.len(), scratch.neg_buckets.len()),
+                    METRIC_CSR_ELEM_BYTES,
+                )
+                let used: u64 = std.u64.saturating_add(batch.expanded_bytes(), bucket_bytes)
+                let dp_max: u64 = remaining_budget(max_bytes, used)
+                decode_key_value(wire, dr, df, mut scratch.dp_keys, mut scratch.dp_vals, mut dp_attr_bytes, dp_max)?
+            },
+            2u32 => { start_ts_ns = dr.fixed64(wire, df)? },
+            3u32 => { ts_ns = dr.fixed64(wire, df)? },
+            4u32 => { count = dr.fixed64(wire, df)? },
+            5u32 => { sum = .Some(dr.double(wire, df)?) },
+            6u32 => { scale = dr.sint32(wire, df)? },
+            7u32 => { zero_count = dr.fixed64(wire, df)? },
+            8u32 => {
+                decode_exp_histogram_buckets(
+                    wire, dr, df, batch, ctx, dp_attr_bytes, scratch.neg_buckets.len(),
+                    max_bytes, mut pos_offset, mut scratch.pos_buckets,
+                )?
+            },
+            9u32 => {
+                decode_exp_histogram_buckets(
+                    wire, dr, df, batch, ctx, dp_attr_bytes, scratch.pos_buckets.len(),
+                    max_bytes, mut neg_offset, mut scratch.neg_buckets,
+                )?
+            },
+            10u32 => { flags = dr.uint32(wire, df)? },
+            12u32 => { min_val = .Some(dr.double(wire, df)?) },
+            13u32 => { max_val = .Some(dr.double(wire, df)?) },
+            14u32 => {
+                let zt: f64 = dr.double(wire, df)?
+                if zt < 0.0 || !is_finite_f64(zt) {
+                    fail OtlpDecodeError {
+                        status_code: 400u16,
+                        msg: "invalid negative or non-finite OTLP zero_threshold",
+                    }
+                }
+                zero_threshold = zt
+            },
+            _ => {},
+        }
+    }
+
+    let wide_count: u64 = std.u64.saturating_add(scratch.pos_buckets.len(), scratch.neg_buckets.len())
+    let wide_bytes: u64 = std.u64.saturating_mul(wide_count, METRIC_CSR_ELEM_BYTES)
+    let dp_val_bytes: u64 = prepare_datapoint_attrs(mut batch, ctx, dp_attr_bytes, wide_bytes, max_bytes, mut scratch)?
+    let meta: bs_core.MetricRowMetaIds = make_row_meta(
+        ctx, bs_core.MetricKind.ExponentialHistogram, temporality, false, start_ts_ns, ts_ns, flags, fallback_now_ns,
+    )?
+    let data: bs_core.ExpHistogramData = bs_core.ExpHistogramData {
+        count: count
+        sum: sum
+        min_val: min_val
+        max_val: max_val
+        scale: scale
+        zero_count: zero_count
+        zero_threshold: zero_threshold
+        pos_offset: pos_offset
+        neg_offset: neg_offset
+    }
+    batch.push_exp_histogram_ids(
+        meta,
+        data,
+        scratch.pos_buckets.view_of(),
+        scratch.neg_buckets.view_of(),
+        res_key_ids, res_val_ids, ctx.res_val_bytes,
+        scope_key_ids, scope_val_ids, ctx.scope_val_bytes,
+        scratch.dp_key_ids.view_of(), scratch.dp_val_ids.view_of(), dp_val_bytes,
+    )
+}
+
+priv fn decode_summary_datapoint(
+    wire: [u8],
+    parent_r: proto.Reader,
+    dp_field: proto.Field,
+    ctx: MetricsContext,
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+    mut scratch: MetricsScratch,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, OtlpDecodeError } {
+    check_max_records(batch, max_records)?
+    let dr: proto.Reader = parent_r.child(wire, dp_field)?
+    let start_ts_ns: u64 = 0u64
+    let ts_ns: u64 = 0u64
+    let count: u64 = 0u64
+    let sum: f64 = 0.0
+    let flags: u32 = 0u32
+    scratch.quantiles.clear()
+    scratch.quantile_values.clear()
+    scratch.dp_keys.clear()
+    scratch.dp_vals.clear()
+    let dp_attr_bytes: u64 = 0u64
+
+    while true {
+        let next = dr.next(wire)?
+        let .Some(df) = next else { break }
+        match df.number() {
+            2u32 => { start_ts_ns = dr.fixed64(wire, df)? },
+            3u32 => { ts_ns = dr.fixed64(wire, df)? },
+            4u32 => { count = dr.fixed64(wire, df)? },
+            5u32 => { sum = dr.double(wire, df)? },
+            6u32 => {
+                // ValueAtQuantile: quantile=1, value=2.
+                let qr: proto.Reader = dr.child(wire, df)?
+                let q: f64 = 0.0
+                let v: f64 = 0.0
+                while true {
+                    let qn = qr.next(wire)?
+                    let .Some(qf) = qn else { break }
+                    match qf.number() {
+                        1u32 => { q = qr.double(wire, qf)? },
+                        2u32 => { v = qr.double(wire, qf)? },
+                        _ => {},
+                    }
+                }
+                let q_bytes: u64 = std.u64.saturating_mul(
+                    std.u64.saturating_add(scratch.quantiles.len(), 1u64),
+                    METRIC_CSR_ELEM_BYTES * 2u64,
+                )
+                check_batch_bytes(batch, datapoint_est_bytes(ctx, dp_attr_bytes, q_bytes), max_bytes)?
+                scratch.quantiles.push(q)
+                scratch.quantile_values.push(v)
+            },
+            7u32 => {
+                let dp_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                decode_key_value(wire, dr, df, mut scratch.dp_keys, mut scratch.dp_vals, mut dp_attr_bytes, dp_max)?
+            },
+            8u32 => { flags = dr.uint32(wire, df)? },
+            _ => {},
+        }
+    }
+
+    let wide_bytes: u64 = std.u64.saturating_mul(scratch.quantiles.len(), METRIC_CSR_ELEM_BYTES * 2u64)
+    let dp_val_bytes: u64 = prepare_datapoint_attrs(mut batch, ctx, dp_attr_bytes, wide_bytes, max_bytes, mut scratch)?
+    let meta: bs_core.MetricRowMetaIds = make_row_meta(
+        ctx, bs_core.MetricKind.Summary, bs_core.Temporality.Unspecified, false, start_ts_ns, ts_ns, flags, fallback_now_ns,
+    )?
+    batch.push_summary_ids(
+        meta,
+        count,
+        sum,
+        scratch.quantiles.view_of(),
+        scratch.quantile_values.view_of(),
+        res_key_ids, res_val_ids, ctx.res_val_bytes,
+        scope_key_ids, scope_val_ids, ctx.scope_val_bytes,
+        scratch.dp_key_ids.view_of(), scratch.dp_val_ids.view_of(), dp_val_bytes,
+    )
+}
+
+priv fn decode_metric_data(
+    wire: [u8],
+    sm_r: proto.Reader,
+    m_field: proto.Field,
+    base_ctx: MetricsContext,
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+    mut total_entity_bytes: u64,
+    mut scratch: MetricsScratch,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, OtlpDecodeError } {
+    // Pass 1: extract metric name, description, and unit before datapoints (field order independent).
+    let metric_name: str = ""
+    let metric_desc: str = ""
+    let metric_unit: str = ""
+    let mr1: proto.Reader = sm_r.child(wire, m_field)?
+    while true {
+        let mn1 = mr1.next(wire)?
+        let .Some(mf1) = mn1 else { break }
+        match mf1.number() {
+            1u32 => { metric_name = mr1.string(wire, mf1)? },
+            2u32 => { metric_desc = mr1.string(wire, mf1)? },
+            3u32 => { metric_unit = mr1.string(wire, mf1)? },
+            _ => {},
+        }
+    }
+
+    let metric_meta_bytes: u64 = std.u64.saturating_add(
+        metric_name.len(),
+        std.u64.saturating_add(metric_desc.len(), metric_unit.len()),
+    )
+    account_entity_bytes(
+        batch.expanded_bytes(),
+        batch.strings.byte_len(),
+        mut total_entity_bytes,
+        metric_meta_bytes,
+        max_bytes,
+    )?
+    let ctx: MetricsContext = MetricsContext {
+        res_wire_est: base_ctx.res_wire_est
+        res_val_bytes: base_ctx.res_val_bytes
+        scope_wire_est: base_ctx.scope_wire_est
+        scope_val_bytes: base_ctx.scope_val_bytes
+        meta_expanded_bytes: std.u64.saturating_add(base_ctx.meta_expanded_bytes, metric_meta_bytes)
+        service_name_id: base_ctx.service_name_id
+        res_schema_id: base_ctx.res_schema_id
+        scope_schema_id: base_ctx.scope_schema_id
+        scope_name_id: base_ctx.scope_name_id
+        scope_ver_id: base_ctx.scope_ver_id
+        metric_name_id: batch.strings.intern(metric_name)
+        metric_desc_id: batch.strings.intern(metric_desc)
+        metric_unit_id: batch.strings.intern(metric_unit)
+    }
+
+    // Pass 2: decode metric payload (`gauge=5`, `sum=7`, `histogram=9`, `exponential_histogram=10`, `summary=11`).
+    let mr2: proto.Reader = sm_r.child(wire, m_field)?
+    while true {
+        let mn2 = mr2.next(wire)?
+        let .Some(mf2) = mn2 else { break }
+        match mf2.number() {
+            5u32 => {
+                // Gauge: repeated NumberDataPoint data_points = 1.
+                let gr: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let gn = gr.next(wire)?
+                    let .Some(gf) = gn else { break }
+                    if gf.number() == 1u32 {
+                        decode_number_datapoint(
+                            wire, gr, gf, ctx,
+                            bs_core.MetricKind.Gauge, bs_core.Temporality.Unspecified, false,
+                            res_key_ids, res_val_ids, scope_key_ids, scope_val_ids,
+                            max_records, max_bytes, fallback_now_ns, mut scratch, mut batch,
+                        )?
+                    }
+                }
+            },
+            7u32 => {
+                // Sum: data_points=1, aggregation_temporality=2, is_monotonic=3.
+                let temporality: bs_core.Temporality = bs_core.Temporality.Unspecified
+                let is_monotonic: bool = false
+                let sr1: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let sn1 = sr1.next(wire)?
+                    let .Some(sf1) = sn1 else { break }
+                    match sf1.number() {
+                        2u32 => { temporality = decode_temporality(sr1.enum_i32(wire, sf1)?) },
+                        3u32 => { is_monotonic = sr1.bool(wire, sf1)? },
+                        _ => {},
+                    }
+                }
+                let sr2: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let sn2 = sr2.next(wire)?
+                    let .Some(sf2) = sn2 else { break }
+                    if sf2.number() == 1u32 {
+                        decode_number_datapoint(
+                            wire, sr2, sf2, ctx,
+                            bs_core.MetricKind.Sum, temporality, is_monotonic,
+                            res_key_ids, res_val_ids, scope_key_ids, scope_val_ids,
+                            max_records, max_bytes, fallback_now_ns, mut scratch, mut batch,
+                        )?
+                    }
+                }
+            },
+            9u32 => {
+                // Histogram: data_points=1, aggregation_temporality=2.
+                let temporality: bs_core.Temporality = bs_core.Temporality.Unspecified
+                let hr1: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let hn1 = hr1.next(wire)?
+                    let .Some(hf1) = hn1 else { break }
+                    if hf1.number() == 2u32 {
+                        temporality = decode_temporality(hr1.enum_i32(wire, hf1)?)
+                    }
+                }
+                let hr2: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let hn2 = hr2.next(wire)?
+                    let .Some(hf2) = hn2 else { break }
+                    if hf2.number() == 1u32 {
+                        decode_histogram_datapoint(
+                            wire, hr2, hf2, ctx, temporality,
+                            res_key_ids, res_val_ids, scope_key_ids, scope_val_ids,
+                            max_records, max_bytes, fallback_now_ns, mut scratch, mut batch,
+                        )?
+                    }
+                }
+            },
+            10u32 => {
+                // ExponentialHistogram: data_points=1, aggregation_temporality=2.
+                let temporality: bs_core.Temporality = bs_core.Temporality.Unspecified
+                let er1: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let en1 = er1.next(wire)?
+                    let .Some(ef1) = en1 else { break }
+                    if ef1.number() == 2u32 {
+                        temporality = decode_temporality(er1.enum_i32(wire, ef1)?)
+                    }
+                }
+                let er2: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let en2 = er2.next(wire)?
+                    let .Some(ef2) = en2 else { break }
+                    if ef2.number() == 1u32 {
+                        decode_exp_histogram_datapoint(
+                            wire, er2, ef2, ctx, temporality,
+                            res_key_ids, res_val_ids, scope_key_ids, scope_val_ids,
+                            max_records, max_bytes, fallback_now_ns, mut scratch, mut batch,
+                        )?
+                    }
+                }
+            },
+            11u32 => {
+                // Summary: repeated SummaryDataPoint data_points = 1.
+                let sur: proto.Reader = mr2.child(wire, mf2)?
+                while true {
+                    let sun = sur.next(wire)?
+                    let .Some(suf) = sun else { break }
+                    if suf.number() == 1u32 {
+                        decode_summary_datapoint(
+                            wire, sur, suf, ctx,
+                            res_key_ids, res_val_ids, scope_key_ids, scope_val_ids,
+                            max_records, max_bytes, fallback_now_ns, mut scratch, mut batch,
+                        )?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Decodes an uncompressed `opentelemetry.proto.collector.metrics.v1.ExportMetricsServiceRequest`
+/// protobuf message into a `bs_core.MetricBatch`.
+pub fn decode_otlp_metrics_protobuf(
+    wire: [u8],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+) -> bs_core.MetricBatch fails { OtlpDecodeError } {
+    try {
+        decode_otlp_metrics_inner(wire, max_records, max_bytes, fallback_now_ns)?
+    } catch {
+        proto.Error { at, fault } => {
+            let code: u16 = match fault {
+                .MessageTooLarge { .. } => 413u16,
+                _ => 400u16,
+            }
+            fail OtlpDecodeError {
+                status_code: code,
+                msg: "malformed OTLP metrics protobuf at ${at}: ${fault}",
+            }
+        },
+        _ => ?,
+    }
+}
+
+priv fn decode_otlp_metrics_inner(
+    wire: [u8],
+    max_records: u64,
+    max_bytes: u64,
+    fallback_now_ns: i64,
+) -> bs_core.MetricBatch fails { proto.Error, OtlpDecodeError } {
+    let ropts: proto.Options = proto.Options {
+        max_message_bytes: max_bytes,
+        max_fields: max_bytes,
+        discard_unknown: true,
+    }
+    let batch: bs_core.MetricBatch = bs_core.MetricBatch.with_capacity(std.num.min<u64>(max_records, 128u64))
+    let req_r: proto.Reader = proto.Reader.new(wire, ropts)?
+    let scratch: MetricsScratch = MetricsScratch.new()
+    let total_entity_bytes: u64 = 0u64
+
+    while true {
+        let next = req_r.next(wire)?
+        let .Some(rm_field) = next else { break }
+        if rm_field.number() != 1u32 {
+            continue
+        }
+        // ResourceMetrics: resource=1, scope_metrics=2, schema_url=3.
+        let res_keys: Vec<str> = []
+        let res_vals: Vec<str> = []
+        let res_schema_url: str = ""
+
+        // Pass 1: extract resource attributes and schema_url.
+        let rm1: proto.Reader = req_r.child(wire, rm_field)?
+        while true {
+            let rn1 = rm1.next(wire)?
+            let .Some(rf1) = rn1 else { break }
+            match rf1.number() {
+                1u32 => {
+                    let rr: proto.Reader = rm1.child(wire, rf1)?
+                    while true {
+                        let rfn = rr.next(wire)?
+                        let .Some(rff) = rfn else { break }
+                        if rff.number() == 1u32 {
+                            let res_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                            decode_key_value(wire, rr, rff, mut res_keys, mut res_vals, mut total_entity_bytes, res_max)?
+                        }
+                    }
+                },
+                3u32 => {
+                    res_schema_url = rm1.string(wire, rf1)?
+                },
+                _ => {},
+            }
+        }
+        let service_name: str = find_service_name(res_keys.view_of(), res_vals.view_of())
+        let res_wire_est: u64 = estimate_attrs_wire_bytes(res_keys.view_of(), res_vals.view_of())
+        let res_meta_bytes: u64 = std.u64.saturating_add(service_name.len(), res_schema_url.len())
+        account_entity_bytes(
+            batch.expanded_bytes(),
+            batch.strings.byte_len(),
+            mut total_entity_bytes,
+            res_schema_url.len(),
+            max_bytes,
+        )?
+
+        // Pre-intern ResourceMetrics metadata and attributes once for all child datapoints.
+        let service_name_id: u32 = batch.strings.intern(service_name)
+        let res_schema_id: u32 = batch.strings.intern(res_schema_url)
+        let res_key_ids: Vec<u32> = Vec.with_capacity(res_keys.len())
+        let res_val_ids: Vec<u32> = Vec.with_capacity(res_vals.len())
+        let res_val_bytes: u64 = intern_attr_pairs(
+            mut batch.strings,
+            res_keys.view_of(),
+            res_vals.view_of(),
+            mut res_key_ids,
+            mut res_val_ids,
+        )
+
+        // Pass 2: iterate scope_metrics.
+        let rm2: proto.Reader = req_r.child(wire, rm_field)?
+        while true {
+            let rn2 = rm2.next(wire)?
+            let .Some(sm_field) = rn2 else { break }
+            if sm_field.number() != 2u32 {
+                continue
+            }
+            // ScopeMetrics: scope=1, metrics=2, schema_url=3.
+            let scope_name: str = ""
+            let scope_ver: str = ""
+            let scope_schema_url: str = ""
+            let scope_keys: Vec<str> = []
+            let scope_vals: Vec<str> = []
+
+            let sm1: proto.Reader = rm2.child(wire, sm_field)?
+            while true {
+                let sn1 = sm1.next(wire)?
+                let .Some(sf1) = sn1 else { break }
+                match sf1.number() {
+                    1u32 => {
+                        let sr: proto.Reader = sm1.child(wire, sf1)?
+                        while true {
+                            let sfn = sr.next(wire)?
+                            let .Some(sff) = sfn else { break }
+                            match sff.number() {
+                                1u32 => { scope_name = sr.string(wire, sff)? },
+                                2u32 => { scope_ver = sr.string(wire, sff)? },
+                                3u32 => {
+                                    let scope_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                                    decode_key_value(wire, sr, sff, mut scope_keys, mut scope_vals, mut total_entity_bytes, scope_max)?
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    3u32 => {
+                        scope_schema_url = sm1.string(wire, sf1)?
+                    },
+                    _ => {},
+                }
+            }
+            let scope_wire_est: u64 = estimate_attrs_wire_bytes(scope_keys.view_of(), scope_vals.view_of())
+            let scope_meta_bytes: u64 = std.u64.saturating_add(
+                scope_schema_url.len(),
+                std.u64.saturating_add(scope_name.len(), scope_ver.len()),
+            )
+            account_entity_bytes(
+                batch.expanded_bytes(),
+                batch.strings.byte_len(),
+                mut total_entity_bytes,
+                scope_meta_bytes,
+                max_bytes,
+            )?
+
+            // Pre-intern ScopeMetrics metadata and attributes once for all child datapoints.
+            let scope_key_ids: Vec<u32> = Vec.with_capacity(scope_keys.len())
+            let scope_val_ids: Vec<u32> = Vec.with_capacity(scope_vals.len())
+            let scope_val_bytes: u64 = intern_attr_pairs(
+                mut batch.strings,
+                scope_keys.view_of(),
+                scope_vals.view_of(),
+                mut scope_key_ids,
+                mut scope_val_ids,
+            )
+            let base_ctx: MetricsContext = MetricsContext {
+                res_wire_est: res_wire_est
+                res_val_bytes: res_val_bytes
+                scope_wire_est: scope_wire_est
+                scope_val_bytes: scope_val_bytes
+                meta_expanded_bytes: std.u64.saturating_add(res_meta_bytes, scope_meta_bytes)
+                service_name_id: service_name_id
+                res_schema_id: res_schema_id
+                scope_schema_id: batch.strings.intern(scope_schema_url)
+                scope_name_id: batch.strings.intern(scope_name)
+                scope_ver_id: batch.strings.intern(scope_ver)
+                metric_name_id: 0u32
+                metric_desc_id: 0u32
+                metric_unit_id: 0u32
+            }
+
+            let sm2: proto.Reader = rm2.child(wire, sm_field)?
+            while true {
+                let sn2 = sm2.next(wire)?
+                let .Some(m_field) = sn2 else { break }
+                if m_field.number() != 2u32 {
+                    continue
+                }
+                decode_metric_data(
+                    wire, sm2, m_field, base_ctx,
+                    res_key_ids.view_of(), res_val_ids.view_of(),
+                    scope_key_ids.view_of(), scope_val_ids.view_of(),
+                    max_records, max_bytes, fallback_now_ns, mut total_entity_bytes, mut scratch, mut batch,
+                )?
+            }
+        }
+    }
+
+    batch.freeze()
+    batch
+}

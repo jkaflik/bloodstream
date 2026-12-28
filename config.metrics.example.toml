@@ -1,0 +1,111 @@
+# Example configuration for `bloodstream-metrics`.
+# Copy and adjust values, then pass via `--config <path>` or `BLOODSTREAM_CONFIG`.
+
+[server]
+addr = "0.0.0.0"
+port = 4318
+grpc_enabled = true
+grpc_port = 4317
+grpc_max_conns = 128
+max_body_bytes = 16777216
+drain_ms = 10000
+
+[spool]
+state_dir = "/var/lib/bloodstream-metrics"
+max_bytes = 536870912
+# Optional per-route byte cap (0 means share the global max_bytes).
+per_route_max_bytes = 0
+
+[clickhouse]
+url = "https://clickhouse.example.com:8443"
+database = "default"
+username = "default"
+# Prefer setting BLOODSTREAM_CLICKHOUSE_PASSWORD in the environment.
+password = ""
+compression = "zstd"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 15000
+allow_private_ips = false
+workers = 2
+
+# Default typed OTel metric tables (used when no [[pipeline]] is defined, or
+# for any [[pipeline]] that omits [pipeline.projection]).
+otel_gauge_table = "otel_metrics_gauge"
+otel_sum_table = "otel_metrics_sum"
+otel_histogram_table = "otel_metrics_histogram"
+otel_exp_histogram_table = "otel_metrics_exponential_histogram"
+otel_summary_table = "otel_metrics_summary"
+
+# Optional declarative pipelines. Omit all [[pipeline]] sections to route
+# OTLP metrics straight to the five typed otel_metrics_* tables above.
+[[pipeline]]
+name = "app_transfer_metrics"
+
+[pipeline.filter]
+include_metrics = ["app.transfer.*"]
+exclude_metrics = ["app.transfer.internal.*"]
+include_kinds = ["sum"]
+drop_zero_values = true
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "prod" }]
+drop_if_attrs = [{ scope = "datapoint", key = "debug", op = "exists" }]
+
+[[pipeline.rename]]
+from = "app.transfer.bytes_total"
+to = "app.transfer.bytes"
+
+[[pipeline.attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+
+[[pipeline.attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[pipeline.delta]
+enabled = true
+metrics = ["app.transfer.bytes"]
+initial_value = "drop"
+max_series = 100000
+stale_ttl_ns = 3600000000000
+
+[pipeline.projection]
+# `name` defaults to pipeline `name` and `database` defaults to [clickhouse].database.
+table = "app_transfer_events"
+on_error = "drop_row"
+match_metrics = ["app.transfer.bytes"]
+match_kinds = ["sum"]
+
+[[pipeline.projection.column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[pipeline.projection.column]]
+name = "request_id"
+type = "UUID"
+expr = "uuid(coalesce(attr.request_id, resource.service_id))"
+
+[[pipeline.projection.column]]
+name = "metric"
+type = "LowCardinality(String)"
+expr = "metric_name()"
+
+[[pipeline.projection.column]]
+name = "value"
+type = "Float64"
+expr = "value()"
+
+[[pipeline.projection.column]]
+name = "label_keys"
+type = "Array(LowCardinality(String))"
+expr = "label_keys()"
+
+[[pipeline.projection.column]]
+name = "label_values"
+type = "Array(LowCardinality(String))"
+expr = "label_values()"

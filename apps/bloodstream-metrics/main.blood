@@ -1,0 +1,1122 @@
+/// `bloodstream-metrics`: Programmable, columnar OTLP/HTTP `/v1/metrics`
+/// ingestion engine with declarative transforms, stateful cumulative-to-delta
+/// conversion, schema-driven ClickHouse projections, durable multi-route disk
+/// spooling, and direct ClickHouse `Native + zstd` delivery.
+namespace bloodstream_metrics
+
+/// Linearly managed Prometheus metric registry for `bloodstream-metrics`.
+pub struct MetricsTelemetry {
+    priv registry: metrics.Registry
+    priv spool_bytes: metrics.Gauge
+    priv spool_capacity_bytes: metrics.Gauge
+    priv spool_segments: metrics.Gauge
+    priv in_flight_flushes: metrics.Gauge
+    priv received_points_total: metrics.CounterVec
+    priv written_points_total: metrics.CounterVec
+    priv enqueue_failed_total: metrics.Counter
+    priv send_failed_total: metrics.CounterVec
+    priv bytes_sent_total: metrics.CounterVec
+    priv transformed_dropped_total: metrics.CounterVec
+    priv projected_dropped_total: metrics.CounterVec
+    priv flush_duration_seconds: metrics.HistogramVec
+}
+
+priv fn build_telemetry(spool_cap: u64) -> MetricsTelemetry fails { metrics.Error } {
+    let reg: metrics.Registry = metrics.Registry.new()
+    errdefer reg.close()
+
+    let spool_bytes: metrics.Gauge = reg.gauge(
+        "bloodstream_metrics_spool_bytes",
+        "Current on-disk bytes stored in the durable metrics spool",
+    )?
+    errdefer spool_bytes.close()
+
+    let spool_cap_g: metrics.Gauge = reg.gauge(
+        "bloodstream_metrics_spool_capacity_bytes",
+        "Configured on-disk byte capacity of the durable metrics spool",
+    )?
+    errdefer spool_cap_g.close()
+    spool_cap_g.set(spool_cap.to_i64())
+
+    let spool_segs: metrics.Gauge = reg.gauge(
+        "bloodstream_metrics_spool_segments",
+        "Pending and in-flight segment files across all metric routes",
+    )?
+    errdefer spool_segs.close()
+
+    let in_flight: metrics.Gauge = reg.gauge(
+        "bloodstream_metrics_in_flight_flushes",
+        "ClickHouse metric flushes currently in flight",
+    )?
+    errdefer in_flight.close()
+
+    let received: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_received_points_total",
+        "Total metric datapoints received by source",
+        ["source"],
+    )?
+    errdefer received.close()
+
+    let written: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_written_points_total",
+        "Total metric datapoints durably delivered to ClickHouse by route",
+        ["route"],
+    )?
+    errdefer written.close()
+
+    let enqueue_failed: metrics.Counter = reg.counter(
+        "bloodstream_metrics_enqueue_failed_total",
+        "Total metric datapoints that failed to persist to the disk spool",
+    )?
+    errdefer enqueue_failed.close()
+
+    let send_failed: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_send_failed_total",
+        "Total metric datapoints that failed ClickHouse delivery by route",
+        ["route"],
+    )?
+    errdefer send_failed.close()
+
+    let bytes_sent: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_bytes_sent_total",
+        "Compressed bytes delivered to ClickHouse by route",
+        ["route"],
+    )?
+    errdefer bytes_sent.close()
+
+    let transform_dropped: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_transformed_dropped_total",
+        "Metric datapoints dropped by pipeline transform filters",
+        ["pipeline"],
+    )?
+    errdefer transform_dropped.close()
+
+    let project_dropped: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_metrics_projected_dropped_total",
+        "Metric datapoints dropped by projection row error policy",
+        ["pipeline"],
+    )?
+    errdefer project_dropped.close()
+
+    let flush_dur: metrics.HistogramVec = reg.histogram_vec(
+        "bloodstream_metrics_flush_duration_seconds",
+        "ClickHouse metric batch flush latency in seconds by route",
+        ["route"],
+        [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0],
+    )?
+    errdefer flush_dur.close()
+
+    MetricsTelemetry {
+        registry: move reg
+        spool_bytes: move spool_bytes
+        spool_capacity_bytes: move spool_cap_g
+        spool_segments: move spool_segs
+        in_flight_flushes: move in_flight
+        received_points_total: move received
+        written_points_total: move written
+        enqueue_failed_total: move enqueue_failed
+        send_failed_total: move send_failed
+        bytes_sent_total: move bytes_sent
+        transformed_dropped_total: move transform_dropped
+        projected_dropped_total: move project_dropped
+        flush_duration_seconds: move flush_dur
+    }
+}
+
+/// Allocates a new `MetricsTelemetry` registry.
+pub fn MetricsTelemetry.new(spool_cap: u64) -> MetricsTelemetry {
+    let built: Result<MetricsTelemetry, metrics.Error> = try build_telemetry(spool_cap)
+    match move built {
+        .Ok(m) => move m,
+        .Err(_) => {
+            assert false
+            MetricsTelemetry.new(spool_cap)
+        },
+    }
+}
+
+/// Shares handles to the underlying Prometheus registry across tasks.
+pub fn MetricsTelemetry.share(m: MetricsTelemetry) -> MetricsTelemetry {
+    MetricsTelemetry {
+        registry: m.registry.share()
+        spool_bytes: m.spool_bytes.share()
+        spool_capacity_bytes: m.spool_capacity_bytes.share()
+        spool_segments: m.spool_segments.share()
+        in_flight_flushes: m.in_flight_flushes.share()
+        received_points_total: m.received_points_total.share()
+        written_points_total: m.written_points_total.share()
+        enqueue_failed_total: m.enqueue_failed_total.share()
+        send_failed_total: m.send_failed_total.share()
+        bytes_sent_total: m.bytes_sent_total.share()
+        transformed_dropped_total: m.transformed_dropped_total.share()
+        projected_dropped_total: m.projected_dropped_total.share()
+        flush_duration_seconds: m.flush_duration_seconds.share()
+    }
+}
+
+/// Releases all linear handles held by `m`.
+pub fn MetricsTelemetry.close(move m: MetricsTelemetry) {
+    let MetricsTelemetry {
+        registry,
+        spool_bytes,
+        spool_capacity_bytes,
+        spool_segments,
+        in_flight_flushes,
+        received_points_total,
+        written_points_total,
+        enqueue_failed_total,
+        send_failed_total,
+        bytes_sent_total,
+        transformed_dropped_total,
+        projected_dropped_total,
+        flush_duration_seconds,
+    } = move m
+    spool_bytes.close()
+    spool_capacity_bytes.close()
+    spool_segments.close()
+    in_flight_flushes.close()
+    received_points_total.close()
+    written_points_total.close()
+    enqueue_failed_total.close()
+    send_failed_total.close()
+    bytes_sent_total.close()
+    transformed_dropped_total.close()
+    projected_dropped_total.close()
+    flush_duration_seconds.close()
+    registry.close()
+}
+
+/// Updates spool byte and segment count gauges from `st`.
+pub fn MetricsTelemetry.update_spool(m: MetricsTelemetry, st: bs_spool.SpoolStats) {
+    m.spool_bytes.set(st.total_bytes.to_i64())
+    m.spool_segments.set((st.pending_segments + st.in_flight_segments).to_i64())
+}
+
+/// Records `n` received metric datapoints for `source`.
+pub fn MetricsTelemetry.record_received(m: MetricsTelemetry, source: str, n: u64) {
+    if n == 0u64 { return }
+    let labels: [str] = [source.clone()]
+    let _ = m.received_points_total.add(labels, n) ?? ()
+}
+
+/// Records a successful ClickHouse delivery on `route`.
+pub fn MetricsTelemetry.record_written(
+    m: MetricsTelemetry,
+    route: str,
+    records: u64,
+    bytes: u64,
+    dur_sec: f64,
+) {
+    let labels: [str] = [route.clone()]
+    let _ = m.written_points_total.add(labels, records) ?? ()
+    let _ = m.bytes_sent_total.add(labels, bytes) ?? ()
+    let _ = m.flush_duration_seconds.observe(labels, dur_sec) ?? ()
+}
+
+/// Records a failed ClickHouse delivery attempt on `route`.
+pub fn MetricsTelemetry.record_send_failed(
+    m: MetricsTelemetry,
+    route: str,
+    records: u64,
+    dur_sec: f64,
+) {
+    let labels: [str] = [route.clone()]
+    let _ = m.send_failed_total.add(labels, records) ?? ()
+    let _ = m.flush_duration_seconds.observe(labels, dur_sec) ?? ()
+}
+
+/// Records rows dropped by transform filters in `pipeline`.
+pub fn MetricsTelemetry.record_transform_dropped(m: MetricsTelemetry, pipeline: str, n: u64) {
+    if n == 0u64 { return }
+    let labels: [str] = [pipeline.clone()]
+    let _ = m.transformed_dropped_total.add(labels, n) ?? ()
+}
+
+/// Records rows dropped by projection errors in `pipeline`.
+pub fn MetricsTelemetry.record_projection_dropped(m: MetricsTelemetry, pipeline: str, n: u64) {
+    if n == 0u64 { return }
+    let labels: [str] = [pipeline.clone()]
+    let _ = m.projected_dropped_total.add(labels, n) ?? ()
+}
+
+/// Renders all registered metrics in Prometheus text exposition format.
+pub fn MetricsTelemetry.export_prometheus(m: MetricsTelemetry) -> str {
+    m.registry.export_prometheus()
+}
+
+const MAX_INGEST_QUEUED_BYTES: u64 = 67_108_864u64
+const MAX_OTLP_DECODED_BYTES: u64 = 16_777_216u64
+const GZIP_INITIAL_PREALLOC_CAP: u64 = 1_048_576u64
+
+/// Message delivered from HTTP handlers to the single-threaded `MetricsEngine` task.
+priv struct IngestMsg {
+    batch: bs_core.MetricBatch
+    bytes: u64
+    ack: std.sync.Sink<u16>
+}
+
+priv fn release_ingest_msg(move msg: IngestMsg) {
+    let IngestMsg { ack, .. } = move msg
+    ack.release()
+}
+
+priv fn release_ingest_channel(move ch: std.sync.Channel<IngestMsg>) {
+    let drained: Vec<IngestMsg> = std.sync.Channel.into_vec<IngestMsg>(move ch)
+    std.Vec.drain_with<IngestMsg>(move drained, |move m| {
+        release_ingest_msg(move m)
+    })
+}
+
+priv fn try_reserve_queue_bytes(
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    amount: u64,
+) -> bool {
+    if amount > MAX_INGEST_QUEUED_BYTES {
+        return false
+    }
+    std.sync.Shared.with(queued_bytes, |a| {
+        let prev: u64 = a.fetch_add(amount, std.sync.Ordering.AcqRel)
+        if std.u64.saturating_add(prev, amount) > MAX_INGEST_QUEUED_BYTES {
+            let _ = a.fetch_sub(amount, std.sync.Ordering.AcqRel)
+            false
+        } else {
+            true
+        }
+    })
+}
+
+priv fn release_queue_bytes(
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    amount: u64,
+) {
+    if amount == 0u64 {
+        return
+    }
+    std.sync.Shared.with(queued_bytes, |a| {
+        let _ = a.fetch_sub(amount, std.sync.Ordering.AcqRel)
+    })
+}
+
+priv fn is_protobuf_content_type(content_type: Option<str>) -> bool {
+    let .Some(ct) = content_type else { return false }
+    let b: [u8] = ct
+    let semi: u64 = std.bytes.find_byte(b, 0u64, b.len(), ';')
+    let media_type: str = ct[0..semi].trim()
+    std.text.eq_ignore_ascii_case(media_type, "application/x-protobuf")
+}
+
+priv fn decompress_gzip_bounded(compressed: [u8], max_out: u64) -> Vec<u8> fails { bs_otel.OtlpDecodeError } {
+    let dec: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: max_out },
+    )
+    let init_cap: u64 = std.num.min<u64>(
+        std.u64.saturating_mul(compressed.len(), 2u64),
+        std.num.min<u64>(max_out, GZIP_INITIAL_PREALLOC_CAP),
+    )
+    let out: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    let pos: u64 = 0u64
+    while pos < compressed.len() {
+        let avail_out: u64 = std.u64.saturating_sub(max_out, out.len())
+        if avail_out == 0u64 {
+            fail bs_otel.OtlpDecodeError { status_code: 413u16, msg: "gzip output exceeds limit" }
+        }
+        let step: (u64, u64) = try {
+            dec.push_bounded(compressed[pos..compressed.len()], avail_out, mut out)?
+        } catch {
+            std.compress.gzip.Error.OutputTooLarge => {
+                fail bs_otel.OtlpDecodeError { status_code: 413u16, msg: "gzip output exceeds limit" }
+            },
+            _ => fail bs_otel.OtlpDecodeError { status_code: 400u16, msg: "corrupt gzip payload" },
+        }
+        let (consumed, produced) = step
+        if consumed == 0u64 && produced == 0u64 {
+            break
+        }
+        pos += consumed
+    }
+    let avail_fin: u64 = std.u64.saturating_sub(max_out, out.len())
+    let fin_step: u64 = if avail_fin == 0u64 { 1u64 } else { avail_fin }
+    let _ = try {
+        dec.finish_bounded(fin_step, mut out)?
+    } catch {
+        std.compress.gzip.Error.OutputTooLarge => {
+            fail bs_otel.OtlpDecodeError { status_code: 413u16, msg: "gzip output exceeds limit" }
+        },
+        _ => fail bs_otel.OtlpDecodeError { status_code: 400u16, msg: "truncated gzip payload" },
+    }
+    if !dec.is_finished() {
+        fail bs_otel.OtlpDecodeError { status_code: 413u16, msg: "gzip output exceeds limit" }
+    }
+    out
+}
+
+/// HTTP handler serving `/healthz`, `/readyz`, `/metrics`, and durable
+/// OTLP/HTTP `POST /v1/metrics`.
+pub struct MetricsHandler {
+    priv ingest_sink: std.sync.Sink<IngestMsg>
+    priv queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>
+    priv pm: MetricsTelemetry
+    priv max_body_bytes: u64
+}
+
+/// Creates a new `MetricsHandler`.
+pub fn MetricsHandler.new(
+    move ingest_sink: std.sync.Sink<IngestMsg>,
+    move queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pm: MetricsTelemetry,
+    max_body_bytes: u64,
+) -> MetricsHandler {
+    MetricsHandler {
+        ingest_sink: move ingest_sink
+        queued_bytes: move queued_bytes
+        pm: move pm
+        max_body_bytes: max_body_bytes
+    }
+}
+
+/// Releases linear resources owned by `h`.
+pub fn MetricsHandler.close(move h: MetricsHandler) {
+    let MetricsHandler { ingest_sink, queued_bytes, pm, .. } = move h
+    ingest_sink.release()
+    std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    pm.close()
+}
+
+priv struct SubmitOutcome {
+    status: u16
+    msg: str
+}
+
+/// Shared admission, backpressure, and durable-spool acknowledgement path used
+/// by both OTLP/HTTP (`/v1/metrics`) and OTLP/gRPC (`MetricsService/Export`).
+priv fn submit_metric_batch_to_ingest(
+    ingest_sink: std.sync.Sink<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    pm: MetricsTelemetry,
+    source: str,
+    move batch: bs_core.MetricBatch,
+) -> SubmitOutcome {
+    let count: u64 = batch.len()
+    if count == 0u64 {
+        return SubmitOutcome { status: 200u16, msg: "" }
+    }
+    let batch_bytes: u64 = std.num.max<u64>(batch.allocated_bytes(), batch.expanded_bytes())
+    if batch_bytes > MAX_INGEST_QUEUED_BYTES {
+        return SubmitOutcome {
+            status: 413u16
+            msg: "decoded OTLP metrics batch exceeds ingest memory limit"
+        }
+    }
+    if !try_reserve_queue_bytes(queued_bytes, batch_bytes) {
+        return SubmitOutcome {
+            status: 429u16
+            msg: "metrics ingest memory budget exceeded"
+        }
+    }
+    let reply_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+    let reply_sink: std.sync.Sink<u16> = reply_ch.sink()
+    match ingest_sink.try_send(IngestMsg {
+        batch: move batch
+        bytes: batch_bytes
+        ack: move reply_sink
+    }) {
+        .Ok(()) => {
+            let status: u16 = match (try reply_ch.recv()) {
+                .Ok(code) => code,
+                .Err(_) => 503u16,
+            }
+            std.sync.Channel.release<u16>(move reply_ch)
+            if status == 200u16 {
+                pm.record_received(source, count)
+                return SubmitOutcome { status: 200u16, msg: "" }
+            }
+            if status == 413u16 {
+                return SubmitOutcome {
+                    status: 413u16
+                    msg: "encoded OTLP metrics batch exceeds spool quota"
+                }
+            }
+            if status == 503u16 {
+                return SubmitOutcome {
+                    status: 503u16
+                    msg: "durable metrics spool full"
+                }
+            }
+            SubmitOutcome {
+                status: 500u16
+                msg: "failed to persist OTLP metrics to spool"
+            }
+        },
+        .Err(std.sync.SendError.Full { item }) => {
+            release_ingest_msg(move item)
+            std.sync.Channel.release<u16>(move reply_ch)
+            release_queue_bytes(queued_bytes, batch_bytes)
+            SubmitOutcome {
+                status: 429u16
+                msg: "metrics ingest queue full"
+            }
+        },
+        .Err(std.sync.SendError.Closed { item }) => {
+            release_ingest_msg(move item)
+            std.sync.Channel.release<u16>(move reply_ch)
+            release_queue_bytes(queued_bytes, batch_bytes)
+            SubmitOutcome {
+                status: 503u16
+                msg: "metrics ingest shutting down"
+            }
+        },
+    }
+}
+
+/// Dispatches an HTTP request to `/healthz`, `/readyz`, `/metrics`, or `/v1/metrics`.
+pub fn MetricsHandler.dispatch(
+    h: MetricsHandler,
+    method: http.Method,
+    path: [u8],
+    content_type: Option<str>,
+    content_encoding: Option<str>,
+    body: [u8],
+) -> http.Response {
+    let path_str: str = std.text.from_utf8_lossy(path)
+    if (method == http.Method.Get || method == http.Method.Head)
+        && (path_str == "/healthz" || path_str == "/readyz")
+    {
+        return http.Response.text(200u16, "ok\n")
+    }
+    if (method == http.Method.Get || method == http.Method.Head) && path_str == "/metrics" {
+        let text: str = h.pm.export_prometheus()
+        return http.Response.text(200u16, text)
+            .with_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+    }
+    if method == http.Method.Post && path_str == "/v1/metrics" {
+        if !is_protobuf_content_type(content_type) {
+            return http.Response.text(415u16, "expected Content-Type: application/x-protobuf\n")
+        }
+        let ce: str = match content_encoding {
+            .Some(v) => v.trim(),
+            .None => "",
+        }
+        let max_decoded: u64 = std.num.min<u64>(
+            std.u64.saturating_mul(h.max_body_bytes, 2u64),
+            MAX_OTLP_DECODED_BYTES,
+        )
+        let decoded_res: Result<bs_core.MetricBatch, bs_otel.OtlpDecodeError> = try {
+            if ce.is_empty() || std.text.eq_ignore_ascii_case(ce, "identity") {
+                bs_otel.decode_otlp_metrics_protobuf(body, 50_000u64, max_decoded, 0i64)?
+            } else if std.text.eq_ignore_ascii_case(ce, "gzip") {
+                let raw: Vec<u8> = decompress_gzip_bounded(body, max_decoded)?
+                bs_otel.decode_otlp_metrics_protobuf(raw.view_of(), 50_000u64, max_decoded, 0i64)?
+            } else if std.text.eq_ignore_ascii_case(ce, "zstd") {
+                let raw: Vec<u8> = try {
+                    std.compress.zstd.decompress(body, max_decoded)?
+                } catch {
+                    std.compress.zstd.Error.OutputTooLarge => {
+                        fail bs_otel.OtlpDecodeError { status_code: 413u16, msg: "zstd output exceeds limit" }
+                    },
+                    _ => fail bs_otel.OtlpDecodeError { status_code: 400u16, msg: "corrupt zstd payload" },
+                }
+                bs_otel.decode_otlp_metrics_protobuf(raw.view_of(), 50_000u64, max_decoded, 0i64)?
+            } else {
+                fail bs_otel.OtlpDecodeError { status_code: 415u16, msg: "unsupported Content-Encoding" }
+            }
+        }
+        match move decoded_res {
+            .Err(bs_otel.OtlpDecodeError { status_code, msg }) => {
+                return http.Response.text(status_code, "${msg}\n")
+            },
+            .Ok(batch) => {
+                let outcome: SubmitOutcome = submit_metric_batch_to_ingest(
+                    h.ingest_sink,
+                    h.queued_bytes,
+                    h.pm,
+                    "otlp",
+                    move batch,
+                )
+                if outcome.status == 200u16 {
+                    return http.Response.bytes(200u16, [])
+                        .with_header("Content-Type", "application/x-protobuf")
+                }
+                if outcome.status == 429u16 || outcome.status == 503u16 {
+                    return http.Response.text(outcome.status, "${outcome.msg}\n")
+                        .with_header("Retry-After", "1")
+                }
+                return http.Response.text(outcome.status, "${outcome.msg}\n")
+            },
+        }
+    }
+    http.Response.text(404u16, "not found\n")
+}
+
+impl http.Handler for MetricsHandler {
+    fn check_head(
+        mut h: MetricsHandler,
+        head: http.RequestHead,
+        _rx: [u8],
+        date: [u8],
+        mut tx: std.bytes.Bytes,
+    ) -> bool {
+        if head.content_length > h.max_body_bytes {
+            let resp: http.Response = http.Response.text(413u16, "request body exceeds max_body_bytes\n")
+            http.write_response(mut tx, move resp, date, true, http.BodyMode.Full)
+            return false
+        }
+        true
+    }
+
+    fn handle(
+        mut h: MetricsHandler,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        let p0: u64 = req.head.target.off.to_u64()
+        let p1: u64 = p0 + req.head.path_len.to_u64()
+        let path: [u8] = if p1 <= rx.len() { rx[p0..p1] } else { [] }
+        let b0: u64 = req.body.off.to_u64()
+        let b1: u64 = b0 + req.body.len.to_u64()
+        let body: [u8] = if b1 <= rx.len() { rx[b0..b1] } else { [] }
+        let ct: Option<str> = http.request_header(req, rx, "content-type")
+        let ce: Option<str> = http.request_header(req, rx, "content-encoding")
+        let resp: http.Response = h.dispatch(req.head.method, path, ct, ce, body)
+        let mode: http.BodyMode = if req.head.method == http.Method.Head {
+            http.BodyMode.HeadOnly
+        } else {
+            http.BodyMode.Full
+        }
+        http.write_response(mut tx, move resp, date, close, mode)
+    }
+}
+
+priv fn is_stopping(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop_flag, |a| { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn sleep_interruptible(
+    total_ms: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } {
+    let rem: u64 = total_ms
+    while rem > 0u64 && !is_stopping(stop_flag) {
+        let slice: u64 = std.num.min<u64>(rem, 250u64)
+        std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+        rem = std.u64.saturating_sub(rem, slice)
+    }
+}
+
+priv fn is_unrecoverable_payload_status(status_code: u16) -> bool {
+    status_code == 400u16 || status_code == 413u16 || status_code == 415u16 || status_code == 422u16
+}
+
+priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
+    if std.u64.saturating_sub(now_ns, last_trim_ns) >= 30_000_000_000u64 {
+        let _ = std.mem.trim_heap()
+        last_trim_ns = now_ns
+    }
+}
+
+/// Single-threaded ingest task owning `MetricsEngine` (transform, delta state,
+/// projection, Native encoding, and durable `MultiSpool` commits).
+priv fn run_metrics_ingest(
+    shared_engine: std.sync.Shared<std.sync.Mutex<MetricsEngine>>,
+    ingest_ch: std.sync.Channel<IngestMsg>,
+    queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
+    spool: std.sync.Shared<std.sync.Mutex<bs_spool.MultiSpool>>,
+    ingest_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let last_trim_ns: u64 = std.sys.Clock.now()
+    let running: bool = true
+    while running {
+        match ingest_ch.recv_timeout(250_000_000u64) {
+            .Ok(IngestMsg { batch, bytes, ack }) => {
+                let status: u16 = std.sync.Shared.with_mutex(shared_engine, |mut eng| {
+                    eng.process_and_spool(mut batch, spool, pm)
+                })
+                release_queue_bytes(queued_bytes, bytes)
+                let _ = ack.try_send(status)
+                ack.release()
+                maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => (),
+            .Err(std.sync.RecvTimeoutError.Closed) => {
+                running = false
+            },
+        }
+    }
+    let _ = std.mem.trim_heap()
+    std.sync.Shared.with(ingest_done, |a| { a.store(true, std.sync.Ordering.Release) })
+}
+
+priv fn retry_pending_unlink_for_route(
+    spool: std.sync.Shared<std.sync.Mutex<bs_spool.MultiSpool>>,
+    route: str,
+    pm: MetricsTelemetry,
+) needs { std.sys.Fs } {
+    let deferred_opt: Option<bs_spool.SpoolSegment> = std.sync.Shared.with_mutex(spool, |mut ms| {
+        ms.take_pending_unlink(route)
+    })
+    if deferred_opt is .Some(dseg) {
+        match (try bs_spool.unlink_segment_file(dseg)) {
+            .Ok(()) => {
+                std.sync.Shared.with_mutex(spool, |mut ms| {
+                    ms.release_deferred_unlink(route, dseg.bytes)
+                    pm.update_spool(ms.stats())
+                })
+            },
+            .Err(_) => {
+                std.sync.Shared.with_mutex(spool, |mut ms| {
+                    ms.requeue_pending_unlink(route, dseg)
+                })
+            },
+        }
+    }
+}
+
+priv fn unlink_and_ack_route_segment(
+    spool: std.sync.Shared<std.sync.Mutex<bs_spool.MultiSpool>>,
+    route: str,
+    seg: bs_spool.SpoolSegment,
+    pm: MetricsTelemetry,
+    label: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    // Unlink file OUTSIDE the spool mutex so disk metadata latency never stalls producers.
+    match (try bs_spool.unlink_segment_file(seg)) {
+        .Ok(()) => {
+            std.sync.Shared.with_mutex(spool, |mut ms| {
+                ms.ack_unlinked(route, seg.seq)
+                pm.update_spool(ms.stats())
+            })
+        },
+        .Err(bs_spool.SpoolError { msg, .. }) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: ${label} unlink deferred (route=${route}, seq=${seg.seq}): ${msg}")
+            std.sync.Shared.with_mutex(spool, |mut ms| {
+                ms.defer_unlink(route, seg.seq)
+                pm.update_spool(ms.stats())
+            })
+        },
+    }
+}
+
+/// Worker loop draining all registered routes in `spool` round-robin to their
+/// respective ClickHouse `PreparedInsert` targets with per-route exponential backoff
+/// so a failing route never blocks healthy routes. Deferred unlinks are drained
+/// across every route each pass before claiming new segments.
+/// On shutdown, exits promptly leaving remaining durable segments safely on disk.
+priv fn run_spool_worker(
+    routes: [RouteTarget],
+    spool: std.sync.Shared<std.sync.Mutex<bs_spool.MultiSpool>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    ingest_done: std.sync.Shared<std.sync.Atomic<bool>>,
+    pm: MetricsTelemetry,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if routes.len() == 0u64 {
+        return
+    }
+    let route_backoff_ms: Vec<u64> = Vec.with_capacity(routes.len())
+    let route_next_retry_ns: Vec<u64> = Vec.with_capacity(routes.len())
+    let init_i: u64 = 0u64
+    while init_i < routes.len() {
+        route_backoff_ms.push(1_000u64)
+        route_next_retry_ns.push(0u64)
+        init_i += 1u64
+    }
+
+    let cursor: u64 = 0u64
+    while !is_stopping(stop_flag) {
+        // Drain deferred unlinks across ALL routes before claiming so busy routes never starve cleanup.
+        let u: u64 = 0u64
+        while u < routes.len() && !is_stopping(stop_flag) {
+            retry_pending_unlink_for_route(spool, routes[u].route_name, pm)
+            u += 1u64
+        }
+
+        let now_ns: u64 = std.sys.Clock.now()
+        let processed_any: bool = false
+        let checked: u64 = 0u64
+        while checked < routes.len() && !is_stopping(stop_flag) {
+            let idx: u64 = (cursor + checked) % routes.len()
+            if now_ns < route_next_retry_ns[idx] {
+                checked += 1u64
+                continue
+            }
+            let target = routes[idx]
+            let route: str = target.route_name
+
+            let claimed: Option<bs_spool.SpoolSegment> = std.sync.Shared.with_mutex(spool, |mut ms| {
+                let seg: Option<bs_spool.SpoolSegment> = ms.claim_next(route)
+                pm.update_spool(ms.stats())
+                seg
+            })
+            if claimed is .Some(seg) {
+                processed_any = true
+                cursor = (idx + 1u64) % routes.len()
+                let payload_res: Result<Vec<u8>, bs_spool.SpoolError> = try {
+                    bs_spool.read_segment(seg)?
+                }
+                match move payload_res {
+                    .Err(bs_spool.SpoolError { msg, is_missing }) => {
+                        if is_missing {
+                            std.sys.Stdio.eprintln("bloodstream-metrics: dropping missing segment route=${route} seq=${seg.seq}: ${msg}")
+                            std.sync.Shared.with_mutex(spool, |mut ms| {
+                                match (try ms.ack(route, seg.seq)) {
+                                    .Ok(()) => (),
+                                    .Err(bs_spool.SpoolError { msg: amsg, .. }) => {
+                                        std.sys.Stdio.eprintln("bloodstream-metrics: ack missing segment failed route=${route} seq=${seg.seq}: ${amsg}")
+                                    },
+                                }
+                                pm.update_spool(ms.stats())
+                            })
+                        } else {
+                            let delay_ms: u64 = route_backoff_ms[idx]
+                            let delay_ns: u64 = std.u64.saturating_mul(delay_ms, 1_000_000u64)
+                            std.sys.Stdio.eprintln("bloodstream-metrics: transient spool read error route=${route} seq=${seg.seq} retry_in=${delay_ms}ms: ${msg}")
+                            std.sync.Shared.with_mutex(spool, |mut ms| {
+                                ms.nack(route, seg.seq)
+                                pm.update_spool(ms.stats())
+                            })
+                            route_next_retry_ns[idx] = std.u64.saturating_add(std.sys.Clock.now(), delay_ns)
+                            route_backoff_ms[idx] = std.num.min<u64>(std.u64.saturating_mul(delay_ms, 2u64), 30_000u64)
+                        }
+                    },
+                    .Ok(payload) => {
+                        pm.in_flight_flushes.inc()
+                        let t0: u64 = std.sys.Clock.now()
+                        let seg_comp: bs_clickhouse.Compression = compression_from_tag(seg.compression)
+                        let sent: Result<bs_core.WriteStats, bs_core.SinkError> = try {
+                            target.prepared.send(seg.records, seg_comp, move payload)?
+                        }
+                        let dur_sec: f64 = std.u64.saturating_sub(std.sys.Clock.now(), t0).to_f64() / 1_000_000_000.0
+                        pm.in_flight_flushes.dec()
+
+                        match sent {
+                            .Ok(stats) => {
+                                route_backoff_ms[idx] = 1_000u64
+                                route_next_retry_ns[idx] = 0u64
+                                unlink_and_ack_route_segment(spool, route, seg, pm, "ack")
+                                pm.record_written(route, stats.samples, stats.bytes_sent, dur_sec)
+                            },
+                            .Err(bs_core.SinkError { status_code, msg, .. }) => {
+                                if is_unrecoverable_payload_status(status_code) {
+                                    std.sys.Stdio.eprintln(
+                                        "bloodstream-metrics: unrecoverable ClickHouse payload error (route=${route}, status=${status_code}, records=${seg.records}): ${msg}",
+                                    )
+                                    unlink_and_ack_route_segment(spool, route, seg, pm, "poison segment")
+                                    pm.record_send_failed(route, seg.records, dur_sec)
+                                } else {
+                                    // Preserve segment on network, TLS, auth (401/403), 404, 429, or 5xx errors.
+                                    let delay_ms: u64 = route_backoff_ms[idx]
+                                    let delay_ns: u64 = std.u64.saturating_mul(delay_ms, 1_000_000u64)
+                                    std.sys.Stdio.eprintln(
+                                        "bloodstream-metrics: ClickHouse delivery deferred (route=${route}, status=${status_code}, records=${seg.records}, retry_in=${delay_ms}ms): ${msg}",
+                                    )
+                                    std.sync.Shared.with_mutex(spool, |mut ms| {
+                                        ms.nack(route, seg.seq)
+                                        pm.update_spool(ms.stats())
+                                    })
+                                    pm.record_send_failed(route, seg.records, dur_sec)
+                                    route_next_retry_ns[idx] = std.u64.saturating_add(std.sys.Clock.now(), delay_ns)
+                                    route_backoff_ms[idx] = std.num.min<u64>(std.u64.saturating_mul(delay_ms, 2u64), 30_000u64)
+                                }
+                            },
+                        }
+                    },
+                }
+                break
+            }
+            checked += 1u64
+        }
+
+        if !processed_any {
+            let done: bool = std.sync.Shared.with(ingest_done, |a| { a.load(std.sync.Ordering.Acquire) })
+            if done {
+                return
+            }
+            sleep_interruptible(100u64, stop_flag)
+        }
+    }
+}
+
+priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let listen_ip: u32 = try {
+        parse_ipv4_addr(cfg.listen_addr)?
+    } catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: config error: ${msg}")
+            return 2u8
+        },
+    }
+
+    let engine: MetricsEngine = try {
+        MetricsEngine.new(cfg)?
+    } catch {
+        ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: engine init error: ${msg}")
+            return 2u8
+        },
+    }
+    let route_names: Vec<str> = engine.route_names()
+    let worker_routes: Vec<RouteTarget> = engine.route_targets()
+
+    let spool_dir: str = "${cfg.state_dir}/spool"
+    let spool: bs_spool.MultiSpool = try {
+        bs_spool.MultiSpool.open(
+            spool_dir,
+            route_names.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+    } catch {
+        bs_spool.SpoolError { msg, .. } => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: spool init error: ${msg}")
+            return 1u8
+        },
+    }
+    let init_stats: bs_spool.SpoolStats = spool.stats()
+
+    let listener: std.os.Fd = try {
+        http.listen_on(listen_ip, cfg.listen_port)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: listen failed: ${err.kind}")
+            return 1u8
+        },
+    }
+    let grpc_listener: Option<std.os.Fd> = if cfg.grpc_enabled {
+        let g_res: Result<std.os.Fd, std.sys.IoError> = try {
+            std.sys.Net.listen(
+                std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(listen_ip), cfg.grpc_port),
+                std.sys.ListenOptions { backlog: 128 },
+            )?
+        }
+        match move g_res {
+            .Ok(gfd) => Option.Some(move gfd),
+            .Err(err) => {
+                std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.eprintln("bloodstream-metrics: gRPC listen failed: ${err.kind}")
+                return 1u8
+            },
+        }
+    } else {
+        Option.None
+    }
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        err => {
+            match move grpc_listener {
+                .Some(gfd) => std.sys.Net.close_quiet(move gfd),
+                .None => (),
+            }
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("bloodstream-metrics: signal setup failed: ${err.kind}")
+            return 1u8
+        },
+    }
+
+    let ch_reactor: http.ClientReactorConfig = http.ClientReactorConfig.default()
+        .with_allow_http(cfg.ch_url.starts_with("http://"))
+        .with_allow_private_ips(cfg.ch_allow_private_ips)
+        .with_max_conns_per_host(std.num.max<u64>(cfg.workers * 2u64, 4u64))
+        .with_max_idle_per_host(std.num.max<u64>(cfg.workers * 2u64, 4u64))
+        .with_max_idle_total(std.num.max<u64>(cfg.workers * 2u64, 4u64))
+
+    if cfg.grpc_enabled {
+        std.sys.Stdio.eprintln(
+            "bloodstream-metrics: listening on ${cfg.listen_addr}:${cfg.listen_port} (HTTP) and ${cfg.listen_addr}:${cfg.grpc_port} (gRPC) routes=${route_names.len()} pipelines=${cfg.pipelines.len()} spool_recovered_bytes=${init_stats.total_bytes}",
+        )
+    } else {
+        std.sys.Stdio.eprintln(
+            "bloodstream-metrics: listening on ${cfg.listen_addr}:${cfg.listen_port} (HTTP, gRPC disabled) routes=${route_names.len()} pipelines=${cfg.pipelines.len()} spool_recovered_bytes=${init_stats.total_bytes}",
+        )
+    }
+
+    let exit_code: u8 = 0u8
+    let shared_engine = std.sync.Shared.new_mutex(move engine)
+    let shared_spool = std.sync.Shared.new_mutex(move spool)
+    let stop_flag = std.sync.Shared.new_atomic(false)
+    let ingest_done = std.sync.Shared.new_atomic(false)
+    let queued_bytes = std.sync.Shared.new_atomic(0u64)
+
+    let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+    pm.update_spool(init_stats)
+
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(ch_reactor),
+    } {
+        let ingest_ch: std.sync.Channel<IngestMsg> = std.sync.Channel.new<IngestMsg>(16u64)
+        let ingest_sink: std.sync.Sink<IngestMsg> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+        let grpc_fd_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        let grpc_active: bool = match move grpc_listener {
+            .Some(gfd) => {
+                match grpc_fd_ch.try_send(move gfd) {
+                    .Ok(()) => true,
+                    .Err(std.sync.SendError.Full { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        false
+                    },
+                    .Err(std.sync.SendError.Closed { item }) => {
+                        std.sys.Net.close_quiet(move item)
+                        false
+                    },
+                }
+            },
+            .None => false,
+        }
+
+        scope {
+            let ingest_task = fork {
+                let i_pm: MetricsTelemetry = pm.share()
+                run_metrics_ingest(
+                    shared_engine,
+                    ingest_ch,
+                    queued_bytes,
+                    shared_spool,
+                    ingest_done,
+                    i_pm,
+                )
+                i_pm.close()
+            }
+
+            let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(cfg.workers)
+            let w: u64 = 0u64
+            while w < cfg.workers {
+                let wt = fork {
+                    let w_pm: MetricsTelemetry = pm.share()
+                    run_spool_worker(
+                        worker_routes.view_of(),
+                        shared_spool,
+                        stop_flag,
+                        ingest_done,
+                        w_pm,
+                    )
+                    w_pm.close()
+                }
+                worker_tasks.push(move wt)
+                w += 1u64
+            }
+
+            let grpc_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if grpc_active {
+                let g_max_conns: u64 = cfg.grpc_max_conns
+                let g_max_body: u64 = cfg.max_body_bytes
+                let gt = fork {
+                    let g_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+                    let g_queued: std.sync.Shared<std.sync.Atomic<u64>> = queued_bytes.share()
+                    let g_stop: std.sync.Shared<std.sync.Atomic<bool>> = stop_flag.share()
+                    let g_pm: MetricsTelemetry = pm.share()
+                    run_grpc_server_from_ch(
+                        grpc_fd_ch,
+                        g_max_conns,
+                        g_max_body,
+                        g_sink,
+                        g_queued,
+                        g_stop,
+                        g_pm,
+                    )
+                    g_pm.close()
+                    g_sink.release()
+                    std.sync.Shared.release_atomic<u64>(move g_queued)
+                    std.sync.Shared.release_atomic<bool>(move g_stop)
+                }
+                Option.Some(move gt)
+            } else {
+                Option.None
+            }
+
+            let handler: MetricsHandler = MetricsHandler.new(
+                move handler_sink,
+                queued_bytes.share(),
+                pm.share(),
+                cfg.max_body_bytes,
+            )
+            let serve_opts: http.ServeOptions = http.ServeOptions {
+                addr: listen_ip
+                config: http.Config {
+                    max_body: cfg.max_body_bytes
+                    ..http.Config {}
+                }
+                drain_ms: cfg.drain_ms
+                ..http.ServeOptions {}
+            }
+            let served: Result<(), std.sys.IoError> = try {
+                http.serve_on_signals_handler_plain(listener, mut handler, signals, serve_opts)?
+            }
+            match served {
+                .Ok(()) => (),
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bloodstream-metrics: server stopped with error: ${err.kind}")
+                    exit_code = 1u8
+                },
+            }
+
+            std.sys.Stdio.eprintln("bloodstream-metrics: shutting down...")
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
+            handler.close()
+
+            match move grpc_task {
+                .Some(gt) => {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move gt)
+                },
+                .None => (),
+            }
+
+            ingest_sink.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move ingest_task)
+
+            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move worker_tasks,
+                |move wt| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+                },
+            )
+        }
+
+        drain_fd_channel(move grpc_fd_ch)
+        ingest_sink.release()
+        release_ingest_channel(move ingest_ch)
+    }
+
+    pm.close()
+    std.sync.Shared.release_mutex<MetricsEngine>(move shared_engine)
+    std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+    std.sync.Shared.release_atomic<bool>(move ingest_done)
+    std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    match (try std.sys.Signals.close(move signals)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: signal watcher close warning: ${err.kind}")
+        },
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("bloodstream-metrics: shutdown complete")
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cfg: MetricsAppConfig = try {
+            load_config(std.os.args().view_of())?
+        } catch {
+            ConfigError { msg } => {
+                std.sys.Stdio.eprintln("bloodstream-metrics: configuration error: ${msg}")
+                return 2u8
+            },
+        }
+        run_agent(cfg)
+    }
+}

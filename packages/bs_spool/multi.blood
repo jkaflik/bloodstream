@@ -1,0 +1,318 @@
+/// Multi-route durable disk spool with a shared global byte quota and optional
+/// per-route sub-quotas. Each route owns an isolated `<base_dir>/<route>/`
+/// subdirectory managed by a `Spool`.
+namespace bs_spool
+
+/// Returns `true` when `b` is an ASCII character allowed in route names: `[A-Za-z0-9_-]`.
+priv fn is_route_name_byte(b: u8) -> bool {
+    let is_upper: bool = b >= 65u8 && b <= 90u8
+    let is_lower: bool = b >= 97u8 && b <= 122u8
+    let is_digit: bool = b >= 48u8 && b <= 57u8
+    let is_underscore: bool = b == 95u8
+    let is_hyphen: bool = b == 45u8
+    is_upper || is_lower || is_digit || is_underscore || is_hyphen
+}
+
+/// Validates that `route` is 1..=64 bytes and contains only `[A-Za-z0-9_-]`,
+/// preventing path traversal (rejects `/`, `..`, `.`, spaces, and empty names).
+pub fn is_valid_route_name(route: str) -> bool {
+    let n: u64 = route.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_route_name_byte(route.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn clamp_per_route_max_bytes(global_max_bytes: u64, per_route_max_bytes: u64) -> u64 {
+    if per_route_max_bytes == 0u64 || per_route_max_bytes > global_max_bytes {
+        global_max_bytes
+    } else {
+        per_route_max_bytes
+    }
+}
+
+priv fn contains_route_name(names: [str], candidate: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == candidate {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Route-keyed manager over per-route `Spool` subdirectories (`<base_dir>/<route>/`)
+/// sharing a single global byte quota across all routes.
+pub struct MultiSpool {
+    priv base_dir: str
+    priv global_max_bytes: u64
+    priv per_route_max_bytes: u64
+    priv route_names: Vec<str>
+    priv spools: Vec<Spool>
+}
+
+priv fn find_route_index(ms: MultiSpool, route: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ms.route_names.len() {
+        if ms.route_names[i] == route {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn global_total_bytes(ms: MultiSpool) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ms.spools.len() {
+        total = std.u64.saturating_add(total, ms.spools[i].stats().total_bytes)
+        i += 1u64
+    }
+    total
+}
+
+priv fn is_oversized_for_limits(ms: MultiSpool, bytes: u64) -> bool {
+    bytes > ms.per_route_max_bytes || bytes > ms.global_max_bytes
+}
+
+priv fn exceeds_global_quota(ms: MultiSpool, additional_bytes: u64) -> bool {
+    std.u64.saturating_add(global_total_bytes(ms), additional_bytes) > ms.global_max_bytes
+}
+
+/// Opens (or creates) a `MultiSpool` rooted at `base_dir` for the given `routes`.
+/// Validates route names, rejects duplicates, clamps `per_route_max_bytes` to
+/// `(0, global_max_bytes]` (defaulting `0` to `global_max_bytes`), and opens
+/// each `<base_dir>/<route>` spool to recover persisted segments.
+pub fn MultiSpool.open(
+    base_dir: str,
+    routes: [str],
+    global_max_bytes: u64,
+    per_route_max_bytes: u64,
+) -> MultiSpool needs { std.sys.Fs } fails { SpoolError } {
+    let effective_per_route: u64 = clamp_per_route_max_bytes(global_max_bytes, per_route_max_bytes)
+    let route_names: Vec<str> = Vec.with_capacity(routes.len())
+    let spools: Vec<Spool> = Vec.with_capacity(routes.len())
+
+    let i: u64 = 0u64
+    while i < routes.len() {
+        let route: str = routes[i]
+        if !is_valid_route_name(route) {
+            fail SpoolError { msg: "invalid spool route name: ${route}" }
+        }
+        if contains_route_name(route_names, route) {
+            fail SpoolError { msg: "duplicate spool route name: ${route}" }
+        }
+        route_names.push(route.clone())
+        i += 1u64
+    }
+
+    if route_names.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(base_dir)?
+        } catch {
+            err => fail SpoolError { msg: "failed to create multi-spool base dir ${base_dir}: ${err.kind}" },
+        }
+    }
+
+    let j: u64 = 0u64
+    while j < route_names.len() {
+        let route_dir: str = join_path(base_dir, route_names[j])
+        let spool: Spool = Spool.open(route_dir, effective_per_route)?
+        spools.push(spool)
+        j += 1u64
+    }
+
+    MultiSpool {
+        base_dir: base_dir.clone()
+        global_max_bytes: global_max_bytes
+        per_route_max_bytes: effective_per_route
+        route_names: route_names
+        spools: spools
+    }
+}
+
+/// Returns the number of registered routes.
+pub fn MultiSpool.route_count(ms: MultiSpool) -> u64 {
+    ms.route_names.len()
+}
+
+/// Returns the route name at `idx`.
+pub fn MultiSpool.route_name(ms: MultiSpool, idx: u64) -> str {
+    ms.route_names[idx].clone()
+}
+
+/// Returns aggregate stats across all routes with `max_bytes` set to `global_max_bytes`.
+pub fn MultiSpool.stats(ms: MultiSpool) -> SpoolStats {
+    let total_bytes: u64 = 0u64
+    let pending_segments: u64 = 0u64
+    let in_flight_segments: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < ms.spools.len() {
+        let st: SpoolStats = ms.spools[i].stats()
+        total_bytes = std.u64.saturating_add(total_bytes, st.total_bytes)
+        pending_segments = std.u64.saturating_add(pending_segments, st.pending_segments)
+        in_flight_segments = std.u64.saturating_add(in_flight_segments, st.in_flight_segments)
+        i += 1u64
+    }
+
+    SpoolStats {
+        total_bytes: total_bytes
+        max_bytes: ms.global_max_bytes
+        pending_segments: pending_segments
+        in_flight_segments: in_flight_segments
+    }
+}
+
+/// Returns stats for `route`, or `.None` if `route` is not registered.
+pub fn MultiSpool.route_stats(ms: MultiSpool, route: str) -> Option<SpoolStats> {
+    let .Some(idx) = find_route_index(ms, route) else { return Option.None }
+    Option.Some(ms.spools[idx].stats())
+}
+
+/// Returns `true` when `route` exists and both global and per-route quotas can
+/// accommodate `additional_bytes`.
+pub fn MultiSpool.has_capacity(ms: MultiSpool, route: str, additional_bytes: u64) -> bool {
+    let .Some(idx) = find_route_index(ms, route) else { return false }
+    if exceeds_global_quota(ms, additional_bytes) {
+        return false
+    }
+    ms.spools[idx].has_capacity(additional_bytes)
+}
+
+/// Reserves a sequence number and quota bytes in `route` without performing disk I/O.
+/// Fails with `SpoolError` when `route` is unknown.
+/// Always follow `.Reserved { seg }` with `commit(route, seg)` or `abort(route, seg)`.
+pub fn MultiSpool.reserve(
+    mut ms: MultiSpool,
+    route: str,
+    records: u64,
+    bytes: u64,
+    compression: str,
+) -> ReserveOutcome fails { SpoolError } {
+    let .Some(idx) = find_route_index(ms, route) else {
+        fail SpoolError { msg: "unknown spool route: ${route}" }
+    }
+    if is_oversized_for_limits(ms, bytes) {
+        return ReserveOutcome.Oversized
+    }
+    if exceeds_global_quota(ms, bytes) {
+        return ReserveOutcome.Full
+    }
+    ms.spools[idx].reserve(records, bytes, compression)
+}
+
+/// Publishes a previously reserved and durably written segment to `route`'s pending queue.
+pub fn MultiSpool.commit(mut ms: MultiSpool, route: str, seg: SpoolSegment) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].commit(seg)
+}
+
+/// Releases reserved quota for a segment in `route` whose disk write failed.
+pub fn MultiSpool.abort(mut ms: MultiSpool, route: str, seg: SpoolSegment) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].abort(seg)
+}
+
+/// Convenience helper: reserve + write + commit on `route` in one call.
+/// Returns `false` when global or per-route quota is temporarily full; fails on
+/// unknown route, oversized segment, or I/O error.
+pub fn MultiSpool.enqueue(
+    mut ms: MultiSpool,
+    route: str,
+    records: u64,
+    compression: str,
+    move payload: Vec<u8>,
+) -> bool needs { std.sys.Fs } fails { SpoolError } {
+    if find_route_index(ms, route) is .None {
+        fail SpoolError { msg: "unknown spool route: ${route}" }
+    }
+    let size: u64 = payload.len()
+    if records == 0u64 || size == 0u64 {
+        return true
+    }
+    match ms.reserve(route, records, size, compression)? {
+        .Full => return false,
+        .Oversized => fail SpoolError {
+            msg: "segment (${size} bytes) for route ${route} exceeds quota (per_route=${ms.per_route_max_bytes}, global=${ms.global_max_bytes})",
+        },
+        .Reserved { seg } => {
+            let wr: Result<(), SpoolError> = try {
+                write_segment_file(seg, payload)?
+            }
+            match wr {
+                .Ok(()) => {
+                    ms.commit(route, seg)
+                    true
+                },
+                .Err(err) => {
+                    ms.abort(route, seg)
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+/// Claims the oldest pending (or retried) segment for delivery on `route`.
+pub fn MultiSpool.claim_next(mut ms: MultiSpool, route: str) -> Option<SpoolSegment> {
+    let .Some(idx) = find_route_index(ms, route) else { return Option.None }
+    ms.spools[idx].claim_next()
+}
+
+/// Releases in-flight tracking and quota for an already-unlinked segment on `route`.
+pub fn MultiSpool.ack_unlinked(mut ms: MultiSpool, route: str, seq: u64) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].ack_unlinked(seq)
+}
+
+/// Moves a segment whose unlink failed out of `in_flight` into `pending_unlinks`
+/// on `route` while retaining its quota.
+pub fn MultiSpool.defer_unlink(mut ms: MultiSpool, route: str, seq: u64) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].defer_unlink(seq)
+}
+
+/// Pops one segment awaiting deferred unlink retry on `route`, if any.
+pub fn MultiSpool.take_pending_unlink(mut ms: MultiSpool, route: str) -> Option<SpoolSegment> {
+    let .Some(idx) = find_route_index(ms, route) else { return Option.None }
+    ms.spools[idx].take_pending_unlink()
+}
+
+/// Re-queues a segment on `route` whose deferred unlink retry failed again.
+pub fn MultiSpool.requeue_pending_unlink(mut ms: MultiSpool, route: str, seg: SpoolSegment) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].requeue_pending_unlink(seg)
+}
+
+/// Releases reserved quota on `route` after a deferred unlink succeeds.
+pub fn MultiSpool.release_deferred_unlink(mut ms: MultiSpool, route: str, bytes: u64) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].release_deferred_unlink(bytes)
+}
+
+/// Acknowledges successful delivery of `seq` on `route`, removing its file from
+/// disk before releasing quota.
+pub fn MultiSpool.ack(
+    mut ms: MultiSpool,
+    route: str,
+    seq: u64,
+) needs { std.sys.Fs } fails { SpoolError } {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].ack(seq)?
+}
+
+/// Returns a failed in-flight segment on `route` back to its retry queue in sequence order.
+pub fn MultiSpool.nack(mut ms: MultiSpool, route: str, seq: u64) {
+    let .Some(idx) = find_route_index(ms, route) else { return }
+    ms.spools[idx].nack(seq)
+}

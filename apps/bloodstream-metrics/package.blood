@@ -1,0 +1,22 @@
+/// `bloodstream-metrics`: Programmable, columnar OTLP/HTTP `/v1/metrics` ingestion engine for ClickHouse.
+Package {
+    name: "bloodstream-metrics"
+    entry: "bloodstream_metrics.main"
+    src: "."
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "bs_otel", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_transform" }
+        Dep { name: "bs_projection" }
+        Dep { name: "bs_clickhouse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_spool", caps: [.Fs] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "proto", source: .Blood }
+    ]
+}

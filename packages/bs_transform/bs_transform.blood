@@ -1,0 +1,1488 @@
+/// Declarative metric filtering, renames, attribute transformations, compiled execution plan,
+/// and TOML configuration parser for `bs_core.MetricBatch`.
+namespace bs_transform
+
+/// Maximum length of a CSR value array indexed by `u32` offsets.
+const MAX_CSR_LEN: u64 = 0xffff_ffffu64
+
+/// Maximum byte length produced by `replace_all_regex` to prevent chained expansion blowups.
+const MAX_REPLACE_REGEX_OUTPUT_BYTES: u64 = 65_536u64
+
+/// Error returned when compiling a transform plan or parsing TOML configuration fails.
+@derive(Eq, Show)
+pub struct TransformError {
+    pub msg: str
+}
+
+/// Attribute namespace within a metric datapoint row.
+@derive(Copy, Eq, Show)
+pub enum AttrScope {
+    Resource
+    Scope
+    Datapoint
+}
+
+/// Comparison operator for an `AttrCondition`.
+@derive(Copy, Eq, Show)
+pub enum MatchOp {
+    Equals
+    NotEquals
+    Regex
+    Exists
+    NotExists
+}
+
+/// Condition evaluated against a single attribute key in a target scope.
+pub struct AttrCondition {
+    pub scope: AttrScope
+    pub key: str
+    pub op: MatchOp
+    pub value: str = ""
+}
+
+/// Row-level filter configuration applied before renames and attribute rules.
+pub struct FilterConfig {
+    pub include_metrics: Vec<str> = []
+    pub exclude_metrics: Vec<str> = []
+    pub include_kinds: Vec<bs_core.MetricKind> = []
+    pub require_attrs: Vec<AttrCondition> = []
+    pub drop_if_attrs: Vec<AttrCondition> = []
+    pub drop_zero_values: bool = false
+}
+
+/// Metric name rewrite rule supporting exact matches and prefix substitution.
+pub struct RenameRule {
+    pub from: str = ""
+    pub to: str = ""
+    pub prefix_from: str = ""
+    pub prefix_to: str = ""
+}
+
+/// Operation executed on a row's resource, scope, or datapoint attributes.
+pub enum AttrAction {
+    Set { scope: AttrScope, key: str, value: str }
+    Copy { from_scope: AttrScope, from_key: str, to_scope: AttrScope, to_key: str, only_if_absent: bool }
+    Delete { scope: AttrScope, key: str }
+    ReplaceRegex { scope: AttrScope, key: str, pattern: str, replacement: str }
+    ExtractRegex { from_scope: AttrScope, from_key: str, pattern: str, group: u64, to_scope: AttrScope, to_key: str }
+    Lowercase { scope: AttrScope, key: str }
+    Uppercase { scope: AttrScope, key: str }
+}
+
+/// Conditional attribute transformation rule.
+pub struct AttrRule {
+    pub when: Vec<AttrCondition> = []
+    pub action: AttrAction
+}
+
+/// Complete declarative transform configuration parsed from TOML or built programmatically.
+pub struct TransformConfig {
+    pub filter: FilterConfig = FilterConfig {}
+    pub renames: Vec<RenameRule> = []
+    pub attr_rules: Vec<AttrRule> = []
+    pub delta: Option<DeltaConfig> = .None
+}
+
+/// Row accounting returned by `CompiledTransform.apply_with_stats`.
+@derive(Copy, Eq, Show)
+pub struct TransformStats {
+    pub input_rows: u64 = 0u64
+    pub kept_rows: u64 = 0u64
+    pub dropped_rows: u64 = 0u64
+}
+
+priv struct MetricPattern {
+    text: str
+    is_prefix: bool
+}
+
+priv struct CompiledCondition {
+    scope: AttrScope
+    key: str
+    op: MatchOp
+    value: str
+    matcher: Option<regex.Matcher>
+}
+
+priv enum CompiledAction {
+    Set { scope: AttrScope, key: str, value: str }
+    Copy { from_scope: AttrScope, from_key: str, to_scope: AttrScope, to_key: str, only_if_absent: bool }
+    Delete { scope: AttrScope, key: str }
+    ReplaceRegex { scope: AttrScope, key: str, matcher: regex.Matcher, replacement: str, has_template: bool }
+    ExtractRegex { from_scope: AttrScope, from_key: str, matcher: regex.Matcher, group: u64, to_scope: AttrScope, to_key: str }
+    Lowercase { scope: AttrScope, key: str }
+    Uppercase { scope: AttrScope, key: str }
+}
+
+priv struct CompiledAttrRule {
+    when: Vec<CompiledCondition>
+    action: CompiledAction
+}
+
+priv struct WorkingAttrs {
+    res_keys: Vec<str>
+    res_vals: Vec<str>
+    scope_keys: Vec<str>
+    scope_vals: Vec<str>
+    dp_keys: Vec<str>
+    dp_vals: Vec<str>
+}
+
+/// Pre-compiled transform execution plan with all regular expressions validated up front.
+pub struct CompiledTransform {
+    priv include_metrics: Vec<MetricPattern>
+    priv exclude_metrics: Vec<MetricPattern>
+    priv include_kinds: Vec<bs_core.MetricKind>
+    priv require_attrs: Vec<CompiledCondition>
+    priv drop_if_attrs: Vec<CompiledCondition>
+    priv drop_zero_values: bool
+    priv renames: Vec<RenameRule>
+    priv attr_rules: Vec<CompiledAttrRule>
+    pub delta: Option<DeltaConfig>
+}
+
+priv fn transform_err(msg: str) -> TransformError {
+    TransformError { msg: msg.clone() }
+}
+
+priv fn compile_regex(pattern: str) -> regex.Matcher fails { TransformError } {
+    let opts: regex.CompileOptions = regex.CompileOptions { budget: .Runtime }
+    let m: regex.Matcher = regex.Matcher.compile(pattern, opts) catch {
+        regex.Refused { why, .. } => fail transform_err("invalid regex '$pattern': $why")
+    }
+    m
+}
+
+priv fn compile_metric_pattern(pat: str, label: str) -> MetricPattern fails { TransformError } {
+    let n: u64 = pat.len()
+    if n == 0u64 {
+        fail transform_err("$label pattern must not be empty")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if pat.byte(i) == 42u8 {
+            if i != n - 1u64 {
+                fail transform_err("$label wildcard '*' is only allowed at the end: '$pat'")
+            }
+            let trimmed: view str = pat[0u64..i]
+            return MetricPattern { text: trimmed.to_owned(), is_prefix: true }
+        }
+        i += 1u64
+    }
+    MetricPattern { text: pat.clone(), is_prefix: false }
+}
+
+priv fn compile_metric_patterns(raw: [str], label: str) -> Vec<MetricPattern> fails { TransformError } {
+    let out: Vec<MetricPattern> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(compile_metric_pattern(raw[i], label)?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn validate_rename_rule(r: RenameRule, has_prefix_to: bool) fails { TransformError } {
+    let has_exact: bool = !r.from.is_empty()
+    let has_prefix: bool = !r.prefix_from.is_empty()
+    if !has_exact && !has_prefix {
+        fail transform_err("rename rule requires either 'from' or 'prefix_from'")
+    }
+    if has_exact && has_prefix {
+        fail transform_err("rename rule cannot specify both 'from' and 'prefix_from'")
+    }
+    if has_exact && r.to.is_empty() {
+        fail transform_err("rename rule with 'from' requires non-empty 'to'")
+    }
+    if has_prefix && !has_prefix_to {
+        fail transform_err("rename rule with 'prefix_from' requires 'prefix_to'")
+    }
+}
+
+priv fn compile_condition(cond: AttrCondition) -> CompiledCondition fails { TransformError } {
+    let matcher: Option<regex.Matcher> = match cond.op {
+        .Regex => .Some(compile_regex(cond.value)?)
+        _ => .None
+    }
+    CompiledCondition {
+        scope: cond.scope
+        key: cond.key.clone()
+        op: cond.op
+        value: cond.value.clone()
+        matcher: move matcher
+    }
+}
+
+priv fn compile_conditions(conds: [AttrCondition]) -> Vec<CompiledCondition> fails { TransformError } {
+    let out: Vec<CompiledCondition> = Vec.with_capacity(conds.len())
+    let i: u64 = 0u64
+    while i < conds.len() {
+        out.push(compile_condition(conds[i])?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_kinds(kinds: [bs_core.MetricKind]) -> Vec<bs_core.MetricKind> {
+    let out: Vec<bs_core.MetricKind> = Vec.with_capacity(kinds.len())
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        out.push(kinds[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_renames(renames: [RenameRule]) -> Vec<RenameRule> {
+    let out: Vec<RenameRule> = Vec.with_capacity(renames.len())
+    let i: u64 = 0u64
+    while i < renames.len() {
+        let r: RenameRule = renames[i]
+        out.push(RenameRule {
+            from: r.from.clone()
+            to: r.to.clone()
+            prefix_from: r.prefix_from.clone()
+            prefix_to: r.prefix_to.clone()
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn clone_delta_opt(opt: Option<DeltaConfig>) -> Option<DeltaConfig> {
+    match opt {
+        .None => .None
+        .Some(dc) => .Some(DeltaConfig {
+            enabled: dc.enabled
+            metrics: clone_str_vec(dc.metrics.view_of())
+            initial_value: dc.initial_value
+            max_series: dc.max_series
+            stale_ttl_ns: dc.stale_ttl_ns
+        })
+    }
+}
+
+priv fn compile_action(action: AttrAction) -> CompiledAction fails { TransformError } {
+    match action {
+        .Set { scope, key, value } => .Set {
+            scope: scope
+            key: key.clone()
+            value: value.clone()
+        }
+        .Copy { from_scope, from_key, to_scope, to_key, only_if_absent } => .Copy {
+            from_scope: from_scope
+            from_key: from_key.clone()
+            to_scope: to_scope
+            to_key: to_key.clone()
+            only_if_absent: only_if_absent
+        }
+        .Delete { scope, key } => .Delete {
+            scope: scope
+            key: key.clone()
+        }
+        .ReplaceRegex { scope, key, pattern, replacement } => {
+            let matcher: regex.Matcher = compile_regex(pattern)?
+            let has_tpl: bool = replacement.contains("$")
+            .ReplaceRegex {
+                scope: scope
+                key: key.clone()
+                matcher: move matcher
+                replacement: replacement.clone()
+                has_template: has_tpl
+            }
+        }
+        .ExtractRegex { from_scope, from_key, pattern, group, to_scope, to_key } => {
+            let matcher: regex.Matcher = compile_regex(pattern)?
+            .ExtractRegex {
+                from_scope: from_scope
+                from_key: from_key.clone()
+                matcher: move matcher
+                group: group
+                to_scope: to_scope
+                to_key: to_key.clone()
+            }
+        }
+        .Lowercase { scope, key } => .Lowercase {
+            scope: scope
+            key: key.clone()
+        }
+        .Uppercase { scope, key } => .Uppercase {
+            scope: scope
+            key: key.clone()
+        }
+    }
+}
+
+/// Compiles a declarative `TransformConfig` into a reusable `CompiledTransform` execution plan.
+pub fn CompiledTransform.compile(cfg: TransformConfig) -> CompiledTransform fails { TransformError } {
+    let include_patterns: Vec<MetricPattern> = compile_metric_patterns(cfg.filter.include_metrics.view_of(), "include_metrics")?
+    let exclude_patterns: Vec<MetricPattern> = compile_metric_patterns(cfg.filter.exclude_metrics.view_of(), "exclude_metrics")?
+    let r_idx: u64 = 0u64
+    while r_idx < cfg.renames.len() {
+        validate_rename_rule(cfg.renames[r_idx], true)?
+        r_idx += 1u64
+    }
+    let compiled_rules: Vec<CompiledAttrRule> = Vec.with_capacity(cfg.attr_rules.len())
+    let i: u64 = 0u64
+    while i < cfg.attr_rules.len() {
+        let rule: AttrRule = cfg.attr_rules[i]
+        compiled_rules.push(CompiledAttrRule {
+            when: compile_conditions(rule.when.view_of())?
+            action: compile_action(rule.action)?
+        })
+        i += 1u64
+    }
+    CompiledTransform {
+        include_metrics: move include_patterns
+        exclude_metrics: move exclude_patterns
+        include_kinds: clone_kinds(cfg.filter.include_kinds.view_of())
+        require_attrs: compile_conditions(cfg.filter.require_attrs.view_of())?
+        drop_if_attrs: compile_conditions(cfg.filter.drop_if_attrs.view_of())?
+        drop_zero_values: cfg.filter.drop_zero_values
+        renames: clone_renames(cfg.renames.view_of())
+        attr_rules: move compiled_rules
+        delta: clone_delta_opt(cfg.delta)
+    }
+}
+
+priv fn matches_any_pattern(patterns: [MetricPattern], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        let p: MetricPattern = patterns[i]
+        if p.is_prefix {
+            if name.starts_with(p.text) {
+                return true
+            }
+        } else {
+            if name == p.text {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn matches_any_kind(kinds: [bs_core.MetricKind], kind: bs_core.MetricKind) -> bool {
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        if kinds[i] == kind {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_exact_zero_numeric(src: bs_core.MetricBatch, row: u64) -> bool {
+    let kind: bs_core.MetricKind = src.kinds[row]
+    if kind != bs_core.MetricKind.Gauge && kind != bs_core.MetricKind.Sum {
+        return false
+    }
+    match src.value_kinds[row] {
+        .Int64 => src.values_i64[row] == 0i64
+        .Float64 => src.values_f64[row] == 0.0
+    }
+}
+
+priv fn find_batch_attr(src: bs_core.MetricBatch, row: u64, scope: AttrScope, key: str) -> Option<str> {
+    match scope {
+        .Resource => src.find_res_attr(row, key)
+        .Scope => src.find_scope_attr(row, key)
+        .Datapoint => src.find_attr(row, key)
+    }
+}
+
+priv fn eval_condition(cond: CompiledCondition, found: Option<str>) -> bool {
+    match cond.op {
+        .Exists => found.is_some()
+        .NotExists => found.is_none()
+        .Equals => match found {
+            .Some(v) => v == cond.value
+            .None => false
+        }
+        .NotEquals => match found {
+            .Some(v) => v != cond.value
+            .None => false
+        }
+        .Regex => match found {
+            .Some(v) => match cond.matcher {
+                .Some(m) => regex.is_match(m, v)
+                .None => false
+            }
+            .None => false
+        }
+    }
+}
+
+priv fn all_batch_conditions_match(conds: [CompiledCondition], src: bs_core.MetricBatch, row: u64) -> bool {
+    let i: u64 = 0u64
+    while i < conds.len() {
+        let cond: CompiledCondition = conds[i]
+        let found: Option<str> = find_batch_attr(src, row, cond.scope, cond.key)
+        if !eval_condition(cond, found) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn row_passes_filter(plan: CompiledTransform, src: bs_core.MetricBatch, row: u64) -> bool {
+    let name: str = src.metric_name(row)
+    if !plan.include_metrics.is_empty() && !matches_any_pattern(plan.include_metrics.view_of(), name) {
+        return false
+    }
+    if !plan.exclude_metrics.is_empty() && matches_any_pattern(plan.exclude_metrics.view_of(), name) {
+        return false
+    }
+    if !plan.include_kinds.is_empty() && !matches_any_kind(plan.include_kinds.view_of(), src.kinds[row]) {
+        return false
+    }
+    if plan.drop_zero_values && is_exact_zero_numeric(src, row) {
+        return false
+    }
+    if !plan.require_attrs.is_empty() && !all_batch_conditions_match(plan.require_attrs.view_of(), src, row) {
+        return false
+    }
+    if !plan.drop_if_attrs.is_empty() && all_batch_conditions_match(plan.drop_if_attrs.view_of(), src, row) {
+        return false
+    }
+    true
+}
+
+/// Applies the first matching exact or prefix rename rule to `name`.
+priv fn apply_renames(renames: [RenameRule], name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < renames.len() {
+        let r: RenameRule = renames[i]
+        if !r.from.is_empty() && name == r.from {
+            return .Some(r.to.clone())
+        }
+        if !r.prefix_from.is_empty() && name.starts_with(r.prefix_from) {
+            let tail: view str = name[r.prefix_from.len()..]
+            let out: str = r.prefix_to.clone()
+            out.push(tail)
+            return .Some(out)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn load_attr_scope(
+    pool: bs_core.StringPool,
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    row: u64,
+    mut out_keys: Vec<str>,
+    mut out_vals: Vec<str>,
+) {
+    out_keys.clear()
+    out_vals.clear()
+    if row >= offsets.len() {
+        return
+    }
+    let start: u64 = if row == 0u64 { 0u64 } else { offsets[row - 1u64].to_u64() }
+    let end: u64 = offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        out_keys.push(pool.get_str(key_ids[i]))
+        out_vals.push(pool.get_str(val_ids[i]))
+        i += 1u64
+    }
+}
+
+priv fn load_working_attrs(src: bs_core.MetricBatch, row: u64, mut w: WorkingAttrs) {
+    load_attr_scope(
+        src.strings,
+        src.res_attr_offsets.view_of(),
+        src.res_attr_key_ids.view_of(),
+        src.res_attr_val_ids.view_of(),
+        row,
+        mut w.res_keys,
+        mut w.res_vals,
+    )
+    load_attr_scope(
+        src.strings,
+        src.scope_attr_offsets.view_of(),
+        src.scope_attr_key_ids.view_of(),
+        src.scope_attr_val_ids.view_of(),
+        row,
+        mut w.scope_keys,
+        mut w.scope_vals,
+    )
+    load_attr_scope(
+        src.strings,
+        src.attr_offsets.view_of(),
+        src.attr_key_ids.view_of(),
+        src.attr_val_ids.view_of(),
+        row,
+        mut w.dp_keys,
+        mut w.dp_vals,
+    )
+}
+
+priv fn find_in_vecs(keys: [str], vals: [str], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            return .Some(vals[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn get_working_attr(w: WorkingAttrs, scope: AttrScope, key: str) -> Option<str> {
+    match scope {
+        .Resource => find_in_vecs(w.res_keys.view_of(), w.res_vals.view_of(), key)
+        .Scope => find_in_vecs(w.scope_keys.view_of(), w.scope_vals.view_of(), key)
+        .Datapoint => find_in_vecs(w.dp_keys.view_of(), w.dp_vals.view_of(), key)
+    }
+}
+
+priv fn set_in_vecs(mut keys: Vec<str>, mut vals: Vec<str>, key: str, move val: str, only_if_absent: bool) {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            if !only_if_absent {
+                vals[i] = move val
+            }
+            return
+        }
+        i += 1u64
+    }
+    keys.push(key.clone())
+    vals.push(move val)
+}
+
+priv fn set_working_attr(mut w: WorkingAttrs, scope: AttrScope, key: str, move val: str, only_if_absent: bool) {
+    match scope {
+        .Resource => set_in_vecs(mut w.res_keys, mut w.res_vals, key, move val, only_if_absent)
+        .Scope => set_in_vecs(mut w.scope_keys, mut w.scope_vals, key, move val, only_if_absent)
+        .Datapoint => set_in_vecs(mut w.dp_keys, mut w.dp_vals, key, move val, only_if_absent)
+    }
+}
+
+priv fn delete_in_vecs(mut keys: Vec<str>, mut vals: Vec<str>, key: str) {
+    let write: u64 = 0u64
+    let read: u64 = 0u64
+    while read < keys.len() {
+        if keys[read] != key {
+            if write != read {
+                keys.swap(write, read)
+                vals.swap(write, read)
+            }
+            write += 1u64
+        }
+        read += 1u64
+    }
+    keys.truncate(write)
+    vals.truncate(write)
+}
+
+priv fn delete_working_attr(mut w: WorkingAttrs, scope: AttrScope, key: str) {
+    match scope {
+        .Resource => delete_in_vecs(mut w.res_keys, mut w.res_vals, key)
+        .Scope => delete_in_vecs(mut w.scope_keys, mut w.scope_vals, key)
+        .Datapoint => delete_in_vecs(mut w.dp_keys, mut w.dp_vals, key)
+    }
+}
+
+priv fn all_working_conditions_match(conds: [CompiledCondition], w: WorkingAttrs) -> bool {
+    let i: u64 = 0u64
+    while i < conds.len() {
+        let cond: CompiledCondition = conds[i]
+        let found: Option<str> = get_working_attr(w, cond.scope, cond.key)
+        if !eval_condition(cond, found) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn utf8_floor_boundary(bytes: [u8], max_len: u64) -> u64 {
+    if bytes.len() <= max_len {
+        return bytes.len()
+    }
+    let end: u64 = max_len
+    while end > 0u64 && (bytes[end] & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn finalize_capped_output(move out: std.bytes.Bytes, fallback: str, cap: u64) -> str {
+    if out.len() <= cap {
+        return out.to_str() ?? fallback.clone()
+    }
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let end: u64 = utf8_floor_boundary(raw.view_of(), cap)
+    let trimmed: Vec<u8> = Vec.with_capacity_u8(end)
+    let i: u64 = 0u64
+    while i < end {
+        trimmed.push(raw[i])
+        i += 1u64
+    }
+    (try std.text.from_utf8(trimmed)).ok() ?? fallback.clone()
+}
+
+priv fn push_bytes_capped(mut out: std.bytes.Bytes, chunk: [u8], cap: u64) -> bool {
+    if out.len() >= cap {
+        return true
+    }
+    let rem: u64 = cap - out.len()
+    if chunk.len() <= rem {
+        out.push_bytes(chunk)
+        return false
+    }
+    let end: u64 = utf8_floor_boundary(chunk, rem)
+    out.push_bytes(chunk[0u64..end])
+    true
+}
+
+priv fn push_zero_match_step(mut out: std.bytes.Bytes, hay: [u8], sp_hi: u64, cap: u64) -> (u64, bool) {
+    if sp_hi >= hay.len {
+        return (hay.len, false)
+    }
+    let step: u64 = std.text.scalar_len(hay[sp_hi])
+    let next_end: u64 = std.num.min<u64>(sp_hi + step, hay.len)
+    let capped: bool = push_bytes_capped(mut out, hay[sp_hi..next_end], cap)
+    (next_end, capped)
+}
+
+priv fn replace_all_regex(matcher: regex.Matcher, input: str, replacement: str, has_template: bool) -> str {
+    let hay: [u8] = input
+    let cap: u64 = MAX_REPLACE_REGEX_OUTPUT_BYTES
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min<u64>(input.len(), cap))
+    let pos: u64 = 0u64
+    let matched_any: bool = false
+    let hit_cap: bool = false
+    loop {
+        if out.len() >= cap {
+            hit_cap = true
+            break
+        }
+        if has_template {
+            let opt_caps: Option<regex.Captures> = matcher.captures_at(input, pos)
+            let .Some(caps) = opt_caps else {
+                break
+            }
+            let .Some(sp) = caps.get(0u64) else {
+                break
+            }
+            matched_any = true
+            if sp.lo > pos && push_bytes_capped(mut out, hay[pos..sp.lo], cap) {
+                hit_cap = true
+                break
+            }
+            regex.expand_template_into(replacement, hay, caps, mut out)
+            if out.len() >= cap {
+                hit_cap = true
+                break
+            }
+            if sp.lo == sp.hi {
+                let (next_pos, capped) = push_zero_match_step(mut out, hay, sp.hi, cap)
+                pos = next_pos
+                if sp.hi >= hay.len || capped {
+                    hit_cap = capped
+                    break
+                }
+            } else {
+                pos = sp.hi
+            }
+        } else {
+            let opt_sp: Option<regex.Span> = matcher.find_bytes_at(hay, pos)
+            let .Some(sp) = opt_sp else {
+                break
+            }
+            matched_any = true
+            if sp.lo > pos && push_bytes_capped(mut out, hay[pos..sp.lo], cap) {
+                hit_cap = true
+                break
+            }
+            let repl_bytes: [u8] = replacement
+            if push_bytes_capped(mut out, repl_bytes, cap) {
+                hit_cap = true
+                break
+            }
+            if sp.lo == sp.hi {
+                let (next_pos, capped) = push_zero_match_step(mut out, hay, sp.hi, cap)
+                pos = next_pos
+                if sp.hi >= hay.len || capped {
+                    hit_cap = capped
+                    break
+                }
+            } else {
+                pos = sp.hi
+            }
+        }
+    }
+    if !matched_any {
+        return input.clone()
+    }
+    if !hit_cap && pos < hay.len {
+        let _ = push_bytes_capped(mut out, hay[pos..hay.len], cap)
+    }
+    finalize_capped_output(move out, input, cap)
+}
+
+priv fn apply_attr_action(action: CompiledAction, mut w: WorkingAttrs) {
+    match action {
+        .Set { scope, key, value } => {
+            set_working_attr(mut w, scope, key, value.clone(), false)
+        }
+        .Copy { from_scope, from_key, to_scope, to_key, only_if_absent } => {
+            if get_working_attr(w, from_scope, from_key) is .Some(v) {
+                set_working_attr(mut w, to_scope, to_key, move v, only_if_absent)
+            }
+        }
+        .Delete { scope, key } => {
+            delete_working_attr(mut w, scope, key)
+        }
+        .ReplaceRegex { scope, key, matcher, replacement, has_template } => {
+            if get_working_attr(w, scope, key) is .Some(v) {
+                let replaced: str = replace_all_regex(matcher, v, replacement, has_template)
+                set_working_attr(mut w, scope, key, move replaced, false)
+            }
+        }
+        .ExtractRegex { from_scope, from_key, matcher, group, to_scope, to_key } => {
+            if get_working_attr(w, from_scope, from_key) is .Some(v) {
+                if matcher.captures(v) is .Some(caps) {
+                    if caps.text(v, group) is .Some(captured) {
+                        set_working_attr(mut w, to_scope, to_key, move captured, false)
+                    }
+                }
+            }
+        }
+        .Lowercase { scope, key } => {
+            if get_working_attr(w, scope, key) is .Some(v) {
+                let lowered: str = std.text.lower(v)
+                set_working_attr(mut w, scope, key, move lowered, false)
+            }
+        }
+        .Uppercase { scope, key } => {
+            if get_working_attr(w, scope, key) is .Some(v) {
+                let uppered: str = std.text.upper(v)
+                set_working_attr(mut w, scope, key, move uppered, false)
+            }
+        }
+    }
+}
+
+priv fn apply_attr_rules(rules: [CompiledAttrRule], mut w: WorkingAttrs) {
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let rule: CompiledAttrRule = rules[i]
+        if rule.when.is_empty() || all_working_conditions_match(rule.when.view_of(), w) {
+            apply_attr_action(rule.action, mut w)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_strs_to_csr(
+    mut pool: bs_core.StringPool,
+    mut offsets: Vec<u32>,
+    mut dst_keys: Vec<u32>,
+    mut dst_vals: Vec<u32>,
+    keys: [str],
+    vals: [str],
+) -> u64 {
+    let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+    assert n <= std.u64.saturating_sub(MAX_CSR_LEN, dst_keys.len())
+    let added: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        dst_keys.push(pool.intern(keys[i]))
+        dst_vals.push(pool.intern(vals[i]))
+        added = std.u64.saturating_add(added, vals[i].len())
+        i += 1u64
+    }
+    offsets.push(dst_keys.len().to_u32())
+    added
+}
+
+priv fn intern_pool_str_bytes(
+    src_pool: bs_core.StringPool,
+    id: u32,
+    mut dst_pool: bs_core.StringPool,
+) -> (u32, u64) {
+    let raw: [u8] = src_pool.get_bytes(id)
+    (dst_pool.intern_bytes(raw), raw.len())
+}
+
+priv fn copy_row_attr_range_csr(
+    src_pool: bs_core.StringPool,
+    src_offsets: [u32],
+    src_keys: [u32],
+    src_vals: [u32],
+    row: u64,
+    mut dst_pool: bs_core.StringPool,
+    mut dst_offsets: Vec<u32>,
+    mut dst_keys: Vec<u32>,
+    mut dst_vals: Vec<u32>,
+) -> u64 {
+    let start: u64 = if row == 0u64 || row >= src_offsets.len() { 0u64 } else { src_offsets[row - 1u64].to_u64() }
+    let end: u64 = if row >= src_offsets.len() { 0u64 } else { src_offsets[row].to_u64() }
+    let count: u64 = std.u64.saturating_sub(end, start)
+    assert count <= std.u64.saturating_sub(MAX_CSR_LEN, dst_keys.len())
+    let added: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let (k_id, _) = intern_pool_str_bytes(src_pool, src_keys[i], mut dst_pool)
+        let (v_id, v_len) = intern_pool_str_bytes(src_pool, src_vals[i], mut dst_pool)
+        dst_keys.push(k_id)
+        dst_vals.push(v_id)
+        added = std.u64.saturating_add(added, v_len)
+        i += 1u64
+    }
+    dst_offsets.push(dst_keys.len().to_u32())
+    added
+}
+
+priv fn copy_u64_csr_range(
+    src_offsets: [u32],
+    src_vals: [u64],
+    row: u64,
+    mut dst_offsets: Vec<u32>,
+    mut dst_vals: Vec<u64>,
+) {
+    let start: u64 = if row == 0u64 || row >= src_offsets.len() { 0u64 } else { src_offsets[row - 1u64].to_u64() }
+    let end: u64 = if row >= src_offsets.len() { 0u64 } else { src_offsets[row].to_u64() }
+    assert (end - start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst_vals.len())
+    let i: u64 = start
+    while i < end {
+        dst_vals.push(src_vals[i])
+        i += 1u64
+    }
+    dst_offsets.push(dst_vals.len().to_u32())
+}
+
+priv fn copy_row_scalars_and_dists(
+    src: bs_core.MetricBatch,
+    row: u64,
+    mn_id: u32,
+    mn_len: u64,
+    mut dst: bs_core.MetricBatch,
+) -> u64 {
+    let (desc_id, desc_len) = intern_pool_str_bytes(src.strings, src.description_ids[row], mut dst.strings)
+    let (unit_id, unit_len) = intern_pool_str_bytes(src.strings, src.unit_ids[row], mut dst.strings)
+    let (svc_id, svc_len) = intern_pool_str_bytes(src.strings, src.service_name_ids[row], mut dst.strings)
+    let (rs_id, rs_len) = intern_pool_str_bytes(src.strings, src.resource_schema_url_ids[row], mut dst.strings)
+    let (ss_id, ss_len) = intern_pool_str_bytes(src.strings, src.scope_schema_url_ids[row], mut dst.strings)
+    let (sn_id, sn_len) = intern_pool_str_bytes(src.strings, src.scope_name_ids[row], mut dst.strings)
+    let (sv_id, sv_len) = intern_pool_str_bytes(src.strings, src.scope_version_ids[row], mut dst.strings)
+
+    dst.metric_name_ids.push(mn_id)
+    dst.description_ids.push(desc_id)
+    dst.unit_ids.push(unit_id)
+    dst.service_name_ids.push(svc_id)
+    dst.resource_schema_url_ids.push(rs_id)
+    dst.scope_schema_url_ids.push(ss_id)
+    dst.scope_name_ids.push(sn_id)
+    dst.scope_version_ids.push(sv_id)
+    dst.kinds.push(src.kinds[row])
+    dst.temporalities.push(src.temporalities[row])
+    dst.is_monotonic.push(src.is_monotonic[row])
+    dst.start_time_ns.push(src.start_time_ns[row])
+    dst.time_ns.push(src.time_ns[row])
+    dst.flags.push(src.flags[row])
+
+    dst.value_kinds.push(src.value_kinds[row])
+    dst.values_f64.push(src.values_f64[row])
+    dst.values_i64.push(src.values_i64[row])
+
+    dst.hist_counts.push(src.hist_counts[row])
+    dst.hist_sums.push(src.hist_sums[row])
+    dst.hist_has_sum.push(src.hist_has_sum[row])
+    dst.hist_mins.push(src.hist_mins[row])
+    dst.hist_has_min.push(src.hist_has_min[row])
+    dst.hist_maxs.push(src.hist_maxs[row])
+    dst.hist_has_max.push(src.hist_has_max[row])
+
+    let (hb_start, hb_end) = src.hist_bucket_range(row)
+    assert (hb_end - hb_start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst.hist_bucket_counts.len())
+    let bi: u64 = hb_start
+    while bi < hb_end {
+        dst.hist_bucket_counts.push(src.hist_bucket_counts[bi])
+        bi += 1u64
+    }
+    dst.hist_bucket_offsets.push(dst.hist_bucket_counts.len().to_u32())
+
+    let (he_start, he_end) = src.hist_bound_range(row)
+    assert (he_end - he_start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst.hist_explicit_bounds.len())
+    let ei: u64 = he_start
+    while ei < he_end {
+        dst.hist_explicit_bounds.push(src.hist_explicit_bounds[ei])
+        ei += 1u64
+    }
+    dst.hist_bound_offsets.push(dst.hist_explicit_bounds.len().to_u32())
+
+    dst.exp_hist_counts.push(src.exp_hist_counts[row])
+    dst.exp_hist_sums.push(src.exp_hist_sums[row])
+    dst.exp_hist_has_sum.push(src.exp_hist_has_sum[row])
+    dst.exp_hist_mins.push(src.exp_hist_mins[row])
+    dst.exp_hist_has_min.push(src.exp_hist_has_min[row])
+    dst.exp_hist_maxs.push(src.exp_hist_maxs[row])
+    dst.exp_hist_has_max.push(src.exp_hist_has_max[row])
+    dst.exp_hist_scales.push(src.exp_hist_scales[row])
+    dst.exp_hist_zero_counts.push(src.exp_hist_zero_counts[row])
+    dst.exp_hist_zero_thresholds.push(src.exp_hist_zero_thresholds[row])
+    dst.exp_hist_pos_offsets.push(src.exp_hist_pos_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_pos_bucket_offsets.view_of(),
+        src.exp_hist_pos_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_pos_bucket_offsets,
+        mut dst.exp_hist_pos_bucket_counts,
+    )
+    dst.exp_hist_neg_offsets.push(src.exp_hist_neg_offsets[row])
+    copy_u64_csr_range(
+        src.exp_hist_neg_bucket_offsets.view_of(),
+        src.exp_hist_neg_bucket_counts.view_of(),
+        row,
+        mut dst.exp_hist_neg_bucket_offsets,
+        mut dst.exp_hist_neg_bucket_counts,
+    )
+
+    dst.summary_counts.push(src.summary_counts[row])
+    dst.summary_sums.push(src.summary_sums[row])
+    let (sq_start, sq_end) = src.summary_quantile_range(row)
+    assert (sq_end - sq_start) <= std.u64.saturating_sub(MAX_CSR_LEN, dst.summary_quantiles.len())
+    let qi: u64 = sq_start
+    while qi < sq_end {
+        dst.summary_quantiles.push(src.summary_quantiles[qi])
+        dst.summary_quantile_values.push(src.summary_quantile_values[qi])
+        qi += 1u64
+    }
+    dst.summary_quantile_offsets.push(dst.summary_quantiles.len().to_u32())
+
+    mn_len + desc_len + unit_len + svc_len + rs_len + ss_len + sn_len + sv_len
+}
+
+priv fn finalize_copied_row(mut dst: bs_core.MetricBatch, meta_bytes: u64, rb: u64, sb: u64, ab: u64) {
+    let added: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(meta_bytes, rb),
+        std.u64.saturating_add(sb, ab),
+    )
+    dst.expanded_str_bytes = std.u64.saturating_add(dst.expanded_str_bytes, added)
+    dst.rows += 1u64
+}
+
+priv fn copy_row_with_metric_name(
+    src: bs_core.MetricBatch,
+    row: u64,
+    new_name: str,
+    mut dst: bs_core.MetricBatch,
+) {
+    let mn_id: u32 = dst.strings.intern(new_name)
+    let meta_bytes: u64 = copy_row_scalars_and_dists(src, row, mn_id, new_name.len(), mut dst)
+    let rb: u64 = copy_row_attr_range_csr(
+        src.strings,
+        src.res_attr_offsets.view_of(),
+        src.res_attr_key_ids.view_of(),
+        src.res_attr_val_ids.view_of(),
+        row,
+        mut dst.strings,
+        mut dst.res_attr_offsets,
+        mut dst.res_attr_key_ids,
+        mut dst.res_attr_val_ids,
+    )
+    let sb: u64 = copy_row_attr_range_csr(
+        src.strings,
+        src.scope_attr_offsets.view_of(),
+        src.scope_attr_key_ids.view_of(),
+        src.scope_attr_val_ids.view_of(),
+        row,
+        mut dst.strings,
+        mut dst.scope_attr_offsets,
+        mut dst.scope_attr_key_ids,
+        mut dst.scope_attr_val_ids,
+    )
+    let ab: u64 = copy_row_attr_range_csr(
+        src.strings,
+        src.attr_offsets.view_of(),
+        src.attr_key_ids.view_of(),
+        src.attr_val_ids.view_of(),
+        row,
+        mut dst.strings,
+        mut dst.attr_offsets,
+        mut dst.attr_key_ids,
+        mut dst.attr_val_ids,
+    )
+    finalize_copied_row(mut dst, meta_bytes, rb, sb, ab)
+}
+
+priv fn copy_row_with_attrs(
+    src: bs_core.MetricBatch,
+    row: u64,
+    renamed: Option<str>,
+    w: WorkingAttrs,
+    mut dst: bs_core.MetricBatch,
+) {
+    let (mn_id, mn_len) = match renamed {
+        .Some(new_name) => (dst.strings.intern(new_name), new_name.len())
+        .None => intern_pool_str_bytes(src.strings, src.metric_name_ids[row], mut dst.strings)
+    }
+    let meta_bytes: u64 = copy_row_scalars_and_dists(src, row, mn_id, mn_len, mut dst)
+
+    let rb: u64 = push_strs_to_csr(
+        mut dst.strings,
+        mut dst.res_attr_offsets,
+        mut dst.res_attr_key_ids,
+        mut dst.res_attr_val_ids,
+        w.res_keys.view_of(),
+        w.res_vals.view_of(),
+    )
+    let sb: u64 = push_strs_to_csr(
+        mut dst.strings,
+        mut dst.scope_attr_offsets,
+        mut dst.scope_attr_key_ids,
+        mut dst.scope_attr_val_ids,
+        w.scope_keys.view_of(),
+        w.scope_vals.view_of(),
+    )
+    let ab: u64 = push_strs_to_csr(
+        mut dst.strings,
+        mut dst.attr_offsets,
+        mut dst.attr_key_ids,
+        mut dst.attr_val_ids,
+        w.dp_keys.view_of(),
+        w.dp_vals.view_of(),
+    )
+    finalize_copied_row(mut dst, meta_bytes, rb, sb, ab)
+}
+
+/// Applies compiled filters, renames, and attribute rules to `src` and returns the frozen batch with stats.
+pub fn CompiledTransform.apply_with_stats(
+    plan: CompiledTransform,
+    src: bs_core.MetricBatch,
+) -> (bs_core.MetricBatch, TransformStats) {
+    let dst: bs_core.MetricBatch = bs_core.MetricBatch.with_capacity(src.rows)
+    let kept: u64 = 0u64
+    let dropped: u64 = 0u64
+    let has_renames: bool = !plan.renames.is_empty()
+    let has_attr_rules: bool = !plan.attr_rules.is_empty()
+
+    let work: WorkingAttrs = WorkingAttrs {
+        res_keys: []
+        res_vals: []
+        scope_keys: []
+        scope_vals: []
+        dp_keys: []
+        dp_vals: []
+    }
+
+    let row: u64 = 0u64
+    while row < src.rows {
+        if !row_passes_filter(plan, src, row) {
+            dropped += 1u64
+            row += 1u64
+            continue
+        }
+        let renamed: Option<str> = if has_renames {
+            apply_renames(plan.renames.view_of(), src.metric_name(row))
+        } else {
+            .None
+        }
+        if !has_attr_rules {
+            match renamed {
+                .Some(new_name) => copy_row_with_metric_name(src, row, new_name, mut dst)
+                .None => src.copy_row_into(row, mut dst)
+            }
+        } else {
+            load_working_attrs(src, row, mut work)
+            apply_attr_rules(plan.attr_rules.view_of(), mut work)
+            copy_row_with_attrs(src, row, renamed, work, mut dst)
+        }
+        kept += 1u64
+        row += 1u64
+    }
+
+    dst.freeze()
+    let stats: TransformStats = TransformStats {
+        input_rows: src.rows
+        kept_rows: kept
+        dropped_rows: dropped
+    }
+    (dst, stats)
+}
+
+/// Applies compiled filters, renames, and attribute rules to `src`, returning a frozen `MetricBatch`.
+pub fn CompiledTransform.apply(plan: CompiledTransform, src: bs_core.MetricBatch) -> bs_core.MetricBatch {
+    let (dst, _) = plan.apply_with_stats(src)
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// TOML configuration parser
+// ---------------------------------------------------------------------------
+
+priv fn toml_find_entry(entries: [toml.Entry], key: str) -> Option<view toml.Value> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn toml_expect_table(val: toml.Value, ctx: str) -> [toml.Entry] fails { TransformError } {
+    match val {
+        .Table { entries } => entries.view_of()
+        _ => fail transform_err("$ctx must be a TOML table")
+    }
+}
+
+priv fn toml_expect_str(val: toml.Value, ctx: str) -> str fails { TransformError } {
+    match val {
+        .Str { v } => v.clone()
+        _ => fail transform_err("$ctx must be a string")
+    }
+}
+
+priv fn toml_expect_bool(val: toml.Value, ctx: str) -> bool fails { TransformError } {
+    match val {
+        .Bool { v } => v
+        _ => fail transform_err("$ctx must be a boolean")
+    }
+}
+
+priv fn toml_expect_u64(val: toml.Value, ctx: str) -> u64 fails { TransformError } {
+    match val {
+        .Int { v } => {
+            if v < 0i64 {
+                fail transform_err("$ctx must be a non-negative integer")
+            }
+            v.to_u64()
+        }
+        _ => fail transform_err("$ctx must be a non-negative integer")
+    }
+}
+
+priv fn toml_expect_str_vec(val: toml.Value, ctx: str) -> Vec<str> fails { TransformError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(toml_expect_str(items[i], ctx)?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail transform_err("$ctx must be an array of strings")
+    }
+}
+
+priv fn toml_opt_str(entries: [toml.Entry], key: str, ctx: str) -> Option<str> fails { TransformError } {
+    let .Some(v) = toml_find_entry(entries, key) else {
+        return .None
+    }
+    .Some(toml_expect_str(v, "$ctx.$key")?)
+}
+
+priv fn toml_req_str(entries: [toml.Entry], key: str, ctx: str) -> str fails { TransformError } {
+    let .Some(v) = toml_find_entry(entries, key) else {
+        fail transform_err("missing required field $ctx.$key")
+    }
+    toml_expect_str(v, "$ctx.$key")?
+}
+
+priv fn parse_attr_scope(s: str, ctx: str) -> AttrScope fails { TransformError } {
+    let low: str = std.text.ascii_lower_str(s)
+    if low == "resource" {
+        .Resource
+    } else if low == "scope" {
+        .Scope
+    } else if low == "datapoint" {
+        .Datapoint
+    } else {
+        fail transform_err("invalid $ctx '$s': expected resource, scope, or datapoint")
+    }
+}
+
+priv fn parse_match_op(s: str, ctx: str) -> MatchOp fails { TransformError } {
+    let low: str = std.text.ascii_lower_str(s)
+    if low == "equals" {
+        .Equals
+    } else if low == "not_equals" {
+        .NotEquals
+    } else if low == "regex" {
+        .Regex
+    } else if low == "exists" {
+        .Exists
+    } else if low == "not_exists" {
+        .NotExists
+    } else {
+        fail transform_err("invalid $ctx '$s': expected equals, not_equals, regex, exists, or not_exists")
+    }
+}
+
+priv fn parse_metric_kind(s: str, ctx: str) -> bs_core.MetricKind fails { TransformError } {
+    let low: str = std.text.ascii_lower_str(s)
+    if low == "gauge" {
+        .Gauge
+    } else if low == "sum" {
+        .Sum
+    } else if low == "histogram" {
+        .Histogram
+    } else if low == "exponential_histogram" || low == "exp_histogram" {
+        .ExponentialHistogram
+    } else if low == "summary" {
+        .Summary
+    } else {
+        fail transform_err("invalid $ctx '$s': expected gauge, sum, histogram, exponential_histogram, or summary")
+    }
+}
+
+priv fn parse_initial_value_mode(s: str, ctx: str) -> InitialValueMode fails { TransformError } {
+    let low: str = std.text.ascii_lower_str(s)
+    if low == "auto" {
+        .Auto
+    } else if low == "drop" {
+        .Drop
+    } else if low == "keep" {
+        .Keep
+    } else {
+        fail transform_err("invalid $ctx '$s': expected auto, drop, or keep")
+    }
+}
+
+priv fn parse_condition(val: toml.Value, ctx: str) -> AttrCondition fails { TransformError } {
+    let entries: [toml.Entry] = toml_expect_table(val, ctx)?
+    let scope_s: str = toml_req_str(entries, "scope", ctx)?
+    let key: str = toml_req_str(entries, "key", ctx)?
+    let op_s: str = toml_req_str(entries, "op", ctx)?
+    let op: MatchOp = parse_match_op(op_s, "$ctx.op")?
+    let value: str = toml_opt_str(entries, "value", ctx)? ?? ""
+    AttrCondition {
+        scope: parse_attr_scope(scope_s, "$ctx.scope")?
+        key: key
+        op: op
+        value: value
+    }
+}
+
+priv fn parse_condition_list(val: toml.Value, ctx: str) -> Vec<AttrCondition> fails { TransformError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<AttrCondition> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(parse_condition(items[i], ctx)?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail transform_err("$ctx must be an array of condition tables")
+    }
+}
+
+priv fn parse_filter_section(val: toml.Value) -> FilterConfig fails { TransformError } {
+    let entries: [toml.Entry] = toml_expect_table(val, "filter")?
+    let cfg: FilterConfig = FilterConfig {}
+    if toml_find_entry(entries, "include_metrics") is .Some(v) {
+        cfg.include_metrics = toml_expect_str_vec(v, "filter.include_metrics")?
+    }
+    if toml_find_entry(entries, "exclude_metrics") is .Some(v) {
+        cfg.exclude_metrics = toml_expect_str_vec(v, "filter.exclude_metrics")?
+    }
+    if toml_find_entry(entries, "include_kinds") is .Some(v) {
+        let kind_strs: Vec<str> = toml_expect_str_vec(v, "filter.include_kinds")?
+        let i: u64 = 0u64
+        while i < kind_strs.len() {
+            cfg.include_kinds.push(parse_metric_kind(kind_strs[i], "filter.include_kinds")?)
+            i += 1u64
+        }
+    }
+    if toml_find_entry(entries, "drop_zero_values") is .Some(v) {
+        cfg.drop_zero_values = toml_expect_bool(v, "filter.drop_zero_values")?
+    }
+    if toml_find_entry(entries, "require_attrs") is .Some(v) {
+        cfg.require_attrs = parse_condition_list(v, "filter.require_attrs")?
+    }
+    if toml_find_entry(entries, "drop_if_attrs") is .Some(v) {
+        cfg.drop_if_attrs = parse_condition_list(v, "filter.drop_if_attrs")?
+    }
+    cfg
+}
+
+priv fn parse_rename_section(val: toml.Value) -> Vec<RenameRule> fails { TransformError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<RenameRule> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entries: [toml.Entry] = toml_expect_table(items[i], "rename")?
+                let from_opt: Option<str> = toml_opt_str(entries, "from", "rename")?
+                let to_opt: Option<str> = toml_opt_str(entries, "to", "rename")?
+                let pf_opt: Option<str> = toml_opt_str(entries, "prefix_from", "rename")?
+                let pt_opt: Option<str> = toml_opt_str(entries, "prefix_to", "rename")?
+                let has_pt: bool = pt_opt.is_some()
+                let from_s: str = (move from_opt).unwrap_or("")
+                let to_s: str = (move to_opt).unwrap_or("")
+                let pf_s: str = (move pf_opt).unwrap_or("")
+                let pt_s: str = (move pt_opt).unwrap_or("")
+                let rule: RenameRule = RenameRule {
+                    from: from_s
+                    to: to_s
+                    prefix_from: pf_s
+                    prefix_to: pt_s
+                }
+                validate_rename_rule(rule, has_pt)?
+                out.push(move rule)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail transform_err("rename must be an array of tables ([[rename]])")
+    }
+}
+
+priv fn parse_attr_rule_item(val: toml.Value) -> AttrRule fails { TransformError } {
+    let entries: [toml.Entry] = toml_expect_table(val, "attr_rule")?
+    let op: str = std.text.ascii_lower_str(toml_req_str(entries, "op", "attr_rule")?)
+    let when: Vec<AttrCondition> = match toml_find_entry(entries, "when") {
+        .Some(v) => parse_condition_list(v, "attr_rule.when")?
+        .None => []
+    }
+    let action: AttrAction = if op == "set" {
+        let scope: AttrScope = parse_attr_scope(toml_req_str(entries, "scope", "attr_rule")?, "attr_rule.scope")?
+        let key: str = toml_req_str(entries, "key", "attr_rule")?
+        let value: str = toml_req_str(entries, "value", "attr_rule")?
+        .Set { scope: scope, key: key, value: value }
+    } else if op == "copy" {
+        let from_scope: AttrScope = parse_attr_scope(toml_req_str(entries, "from_scope", "attr_rule")?, "attr_rule.from_scope")?
+        let from_key: str = toml_req_str(entries, "from_key", "attr_rule")?
+        let to_scope: AttrScope = parse_attr_scope(toml_req_str(entries, "to_scope", "attr_rule")?, "attr_rule.to_scope")?
+        let to_key: str = toml_req_str(entries, "to_key", "attr_rule")?
+        let only_if_absent: bool = match toml_find_entry(entries, "only_if_absent") {
+            .Some(v) => toml_expect_bool(v, "attr_rule.only_if_absent")?
+            .None => false
+        }
+        .Copy {
+            from_scope: from_scope
+            from_key: from_key
+            to_scope: to_scope
+            to_key: to_key
+            only_if_absent: only_if_absent
+        }
+    } else if op == "delete" {
+        let scope: AttrScope = parse_attr_scope(toml_req_str(entries, "scope", "attr_rule")?, "attr_rule.scope")?
+        let key: str = toml_req_str(entries, "key", "attr_rule")?
+        .Delete { scope: scope, key: key }
+    } else if op == "replace_regex" {
+        let scope: AttrScope = parse_attr_scope(toml_req_str(entries, "scope", "attr_rule")?, "attr_rule.scope")?
+        let key: str = toml_req_str(entries, "key", "attr_rule")?
+        let pattern: str = toml_req_str(entries, "pattern", "attr_rule")?
+        let replacement: str = toml_opt_str(entries, "replacement", "attr_rule")? ?? ""
+        .ReplaceRegex { scope: scope, key: key, pattern: pattern, replacement: replacement }
+    } else if op == "extract_regex" {
+        let from_scope: AttrScope = parse_attr_scope(toml_req_str(entries, "from_scope", "attr_rule")?, "attr_rule.from_scope")?
+        let from_key: str = toml_req_str(entries, "from_key", "attr_rule")?
+        let pattern: str = toml_req_str(entries, "pattern", "attr_rule")?
+        let group: u64 = match toml_find_entry(entries, "group") {
+            .Some(v) => toml_expect_u64(v, "attr_rule.group")?
+            .None => 0u64
+        }
+        let to_scope: AttrScope = parse_attr_scope(toml_req_str(entries, "to_scope", "attr_rule")?, "attr_rule.to_scope")?
+        let to_key: str = toml_req_str(entries, "to_key", "attr_rule")?
+        .ExtractRegex {
+            from_scope: from_scope
+            from_key: from_key
+            pattern: pattern
+            group: group
+            to_scope: to_scope
+            to_key: to_key
+        }
+    } else if op == "lowercase" {
+        let scope: AttrScope = parse_attr_scope(toml_req_str(entries, "scope", "attr_rule")?, "attr_rule.scope")?
+        let key: str = toml_req_str(entries, "key", "attr_rule")?
+        .Lowercase { scope: scope, key: key }
+    } else if op == "uppercase" {
+        let scope: AttrScope = parse_attr_scope(toml_req_str(entries, "scope", "attr_rule")?, "attr_rule.scope")?
+        let key: str = toml_req_str(entries, "key", "attr_rule")?
+        .Uppercase { scope: scope, key: key }
+    } else {
+        fail transform_err("invalid attr_rule.op '$op': expected set, copy, delete, replace_regex, extract_regex, lowercase, or uppercase")
+    }
+    AttrRule {
+        when: move when
+        action: move action
+    }
+}
+
+priv fn parse_attr_rules_section(val: toml.Value) -> Vec<AttrRule> fails { TransformError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<AttrRule> = Vec.with_capacity(items.len())
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(parse_attr_rule_item(items[i])?)
+                i += 1u64
+            }
+            out
+        }
+        _ => fail transform_err("attr_rule must be an array of tables ([[attr_rule]])")
+    }
+}
+
+priv fn parse_delta_section(val: toml.Value) -> DeltaConfig fails { TransformError } {
+    let entries: [toml.Entry] = toml_expect_table(val, "delta")?
+    let cfg: DeltaConfig = DeltaConfig {}
+    if toml_find_entry(entries, "enabled") is .Some(v) {
+        cfg.enabled = toml_expect_bool(v, "delta.enabled")?
+    }
+    if toml_find_entry(entries, "metrics") is .Some(v) {
+        cfg.metrics = toml_expect_str_vec(v, "delta.metrics")?
+    }
+    if toml_find_entry(entries, "initial_value") is .Some(v) {
+        let mode_s: str = toml_expect_str(v, "delta.initial_value")?
+        cfg.initial_value = parse_initial_value_mode(mode_s, "delta.initial_value")?
+    }
+    if toml_find_entry(entries, "max_series") is .Some(v) {
+        cfg.max_series = toml_expect_u64(v, "delta.max_series")?
+    }
+    if toml_find_entry(entries, "stale_ttl_ns") is .Some(v) {
+        cfg.stale_ttl_ns = toml_expect_u64(v, "delta.stale_ttl_ns")?
+    }
+    cfg
+}
+
+/// Parses a declarative `TransformConfig` from a root TOML table value.
+///
+/// Supported sections: `[filter]`, `[[rename]]`, `[[attr_rule]]`, and `[delta]`.
+pub fn parse_transform_toml(table: toml.Value) -> TransformConfig fails { TransformError } {
+    let entries: [toml.Entry] = toml_expect_table(table, "transform config")?
+    let cfg: TransformConfig = TransformConfig {}
+    if toml_find_entry(entries, "filter") is .Some(v) {
+        cfg.filter = parse_filter_section(v)?
+    }
+    if toml_find_entry(entries, "rename") is .Some(v) {
+        cfg.renames = parse_rename_section(v)?
+    }
+    if toml_find_entry(entries, "attr_rule") is .Some(v) {
+        cfg.attr_rules = parse_attr_rules_section(v)?
+    }
+    if toml_find_entry(entries, "delta") is .Some(v) {
+        cfg.delta = .Some(parse_delta_section(v)?)
+    }
+    cfg
+}

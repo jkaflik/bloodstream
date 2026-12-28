@@ -1,0 +1,1812 @@
+/// Schema-driven ClickHouse table projection for `bs_core.MetricBatch`.
+namespace bs_projection
+
+const MAX_IDENT_LEN: u64 = 128u64
+const NS_PER_SEC: i64 = 1_000_000_000i64
+const MAX_U32_I64: i64 = 4_294_967_295i64
+const MIN_I32_I64: i64 = -2_147_483_648i64
+const MAX_I32_I64: i64 = 2_147_483_647i64
+const MAX_U8_I64: i64 = 255i64
+const MAX_U8_U64: u64 = 255u64
+const MAX_U32_U64: u64 = 4_294_967_295u64
+const MAX_I64_U64: u64 = 9_223_372_036_854_775_807u64
+const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0
+const MAX_I64_EXCL_F64: f64 = 9_223_372_036_854_775_808.0
+const MAX_U64_EXCL_F64: f64 = 18_446_744_073_709_551_616.0
+
+/// Error raised when compiling a projection spec, parsing an expression, or loading TOML config.
+@derive(Eq, Show)
+pub struct ProjectionError {
+    pub msg: str
+}
+
+/// Controls how a row is handled when evaluating or converting one of its columns fails.
+@derive(Copy, Eq, Show)
+pub enum RowErrorPolicy {
+    DropRow
+    DefaultValue
+}
+
+/// Row counters produced by one `CompiledProjection.project` call.
+@derive(Copy, Eq, Show)
+pub struct ProjectionStats {
+    pub matched_rows: u64
+    pub projected_rows: u64
+    pub dropped_error_rows: u64
+}
+
+/// Compiled typed expression AST evaluated per metric row with zero runtime parsing.
+@derive(Eq, Show)
+pub enum ColumnExpr {
+    MetricName
+    MetricType
+    MetricTypeCounterOrGauge
+    Description
+    Unit
+    ServiceName
+    ScopeName
+    ScopeVersion
+    TimestampNs
+    TimestampSec
+    StartTimestampNs
+    StartTimestampSec
+    ValueFloat64
+    ValueInt64
+    Flags
+    Temporality
+    IsMonotonic
+    Attr(str)
+    ResourceAttr(str)
+    ScopeAttr(str)
+    AnyAttr(str)
+    LiteralStr(str)
+    LiteralInt(i64)
+    LiteralFloat(f64)
+    LiteralBool(bool)
+    Coalesce(Vec<ColumnExpr>)
+    Uuid(std.Box<ColumnExpr>)
+    LabelsMap
+    LabelKeys
+    LabelValues
+    ResourceAttrsMap
+    DatapointAttrsMap
+    ScopeAttrsMap
+}
+
+/// Declarative mapping for a single target ClickHouse column.
+@derive(Eq, Show)
+pub struct ColumnSpec {
+    pub name: str
+    pub ch_type: str
+    pub expr: str
+}
+
+/// Declarative table projection specification from a `bs_core.MetricBatch` to a ClickHouse table.
+@derive(Eq, Show)
+pub struct ProjectionSpec {
+    pub name: str
+    pub database: str
+    pub table: str
+    pub match_metrics: Vec<str>
+    pub match_kinds: Vec<bs_core.MetricKind>
+    pub on_error: RowErrorPolicy = RowErrorPolicy.DropRow
+    pub columns: Vec<ColumnSpec>
+}
+
+/// Closed set of ClickHouse target column types supported by the projection engine.
+@derive(Copy, Eq, Show)
+priv enum TargetKind {
+    TString
+    TLowCardinalityString
+    TFloat64
+    TFloat32
+    TInt64
+    TInt32
+    TUInt64
+    TUInt32
+    TUInt8
+    TBool
+    TDateTime
+    TDateTime64 { scale: u8 }
+    TUuid
+    TArrayString
+    TArrayLcString
+    TMapStringString
+    TMapLcStringString
+}
+
+@derive(Eq, Show)
+priv struct MetricMatcher {
+    prefix: str
+    is_prefix: bool
+}
+
+@derive(Eq, Show)
+priv struct CompiledColumn {
+    name: str
+    dtype: bh_types.DataType
+    kind: TargetKind
+    expr: ColumnExpr
+    tz: str
+}
+
+/// Compiled, validated projection plan ready to project `bs_core.MetricBatch` instances.
+@derive(Eq, Show)
+pub struct CompiledProjection {
+    priv name: str
+    priv database: str
+    priv table: str
+    priv matchers: Vec<MetricMatcher>
+    priv match_kinds: Vec<bs_core.MetricKind>
+    priv on_error: RowErrorPolicy
+    priv columns: Vec<CompiledColumn>
+}
+
+// ---------------------------------------------------------------------------
+// Character & validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8
+}
+
+priv fn is_attr_key_char(b: u8) -> bool {
+    is_ident_continue(b) || b == 46u8 || b == 45u8 || b == 47u8 || b == 58u8
+}
+
+priv fn validate_sql_ident(ident: str, label: str) fails { ProjectionError } {
+    let n = ident.len()
+    if n == 0u64 {
+        fail ProjectionError { msg: "$label must not be empty" }
+    }
+    if n > MAX_IDENT_LEN {
+        fail ProjectionError { msg: "$label exceeds $MAX_IDENT_LEN bytes: '$ident'" }
+    }
+    if !is_ident_start(ident.byte(0u64)) {
+        fail ProjectionError { msg: "$label '$ident' must start with ASCII letter or '_'" }
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if !is_ident_continue(ident.byte(i)) {
+            fail ProjectionError { msg: "$label '$ident' contains invalid character at byte $i" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_attr_key(key: str) fails { ProjectionError } {
+    let n = key.len()
+    if n == 0u64 {
+        fail ProjectionError { msg: "attribute key must not be empty" }
+    }
+    if key.byte(0u64) == 46u8 || key.byte(n - 1u64) == 46u8 {
+        fail ProjectionError { msg: "attribute key '$key' cannot start or end with '.'" }
+    }
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = key.byte(i)
+        if !is_attr_key_char(b) {
+            fail ProjectionError { msg: "attribute key '$key' contains invalid character at byte $i" }
+        }
+        if b == 46u8 {
+            if prev_dot {
+                fail ProjectionError { msg: "attribute key '$key' cannot contain empty segment '..'" }
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+}
+
+priv fn compile_metric_matcher(pat: str) -> MetricMatcher fails { ProjectionError } {
+    let n = pat.len()
+    if n == 0u64 {
+        fail ProjectionError { msg: "match_metrics pattern must not be empty" }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if pat.byte(i) == 42u8 {
+            if i != n - 1u64 {
+                fail ProjectionError { msg: "match_metrics wildcard '*' is only allowed at the end: '$pat'" }
+            }
+            let prefix_slice: view str = pat[0u64..i]
+            return MetricMatcher { prefix: prefix_slice.to_owned(), is_prefix: true }
+        }
+        i += 1u64
+    }
+    MetricMatcher { prefix: pat.clone(), is_prefix: false }
+}
+
+priv fn classify_target_type(dt: bh_types.DataType) -> (TargetKind, str) fails { ProjectionError } {
+    match dt {
+        .String => (.TString, "")
+        .Float64 => (.TFloat64, "")
+        .Float32 => (.TFloat32, "")
+        .Int64 => (.TInt64, "")
+        .Int32 => (.TInt32, "")
+        .UInt64 => (.TUInt64, "")
+        .UInt32 => (.TUInt32, "")
+        .UInt8 => (.TUInt8, "")
+        .Bool => (.TBool, "")
+        .DateTime => (.TDateTime, "")
+        .DateTime64 { scale, tz } => (.TDateTime64 { scale }, tz.clone())
+        .UUID => (.TUuid, "")
+        .LowCardinality(inner) => {
+            match std.Box.view(inner) {
+                .String => (.TLowCardinalityString, "")
+                _ => {
+                    let name = bh_types.type_name(dt)
+                    fail ProjectionError { msg: "unsupported projection target type: $name" }
+                }
+            }
+        }
+        .Array(inner) => {
+            match std.Box.view(inner) {
+                .String => (.TArrayString, "")
+                .LowCardinality(lc_inner) => {
+                    match std.Box.view(lc_inner) {
+                        .String => (.TArrayLcString, "")
+                        _ => {
+                            let name = bh_types.type_name(dt)
+                            fail ProjectionError { msg: "unsupported projection target type: $name" }
+                        }
+                    }
+                }
+                _ => {
+                    let name = bh_types.type_name(dt)
+                    fail ProjectionError { msg: "unsupported projection target type: $name" }
+                }
+            }
+        }
+        .Map { key, value } => {
+            let val_ok = std.Box.view(value) is .String
+            if !val_ok {
+                let name = bh_types.type_name(dt)
+                fail ProjectionError { msg: "unsupported projection target type: $name" }
+            }
+            match std.Box.view(key) {
+                .String => (.TMapStringString, "")
+                .LowCardinality(lc_inner) => {
+                    match std.Box.view(lc_inner) {
+                        .String => (.TMapLcStringString, "")
+                        _ => {
+                            let name = bh_types.type_name(dt)
+                            fail ProjectionError { msg: "unsupported projection target type: $name" }
+                        }
+                    }
+                }
+                _ => {
+                    let name = bh_types.type_name(dt)
+                    fail ProjectionError { msg: "unsupported projection target type: $name" }
+                }
+            }
+        }
+        _ => {
+            let name = bh_types.type_name(dt)
+            fail ProjectionError { msg: "unsupported projection target type: $name" }
+        }
+    }
+}
+
+priv fn is_map_target(kind: TargetKind) -> bool {
+    kind is .TMapStringString || kind is .TMapLcStringString
+}
+
+priv fn is_array_target(kind: TargetKind) -> bool {
+    kind is .TArrayString || kind is .TArrayLcString
+}
+
+priv fn is_map_expr(expr: ColumnExpr) -> bool {
+    expr is .LabelsMap || expr is .ResourceAttrsMap || expr is .DatapointAttrsMap || expr is .ScopeAttrsMap
+}
+
+priv fn is_array_expr(expr: ColumnExpr) -> bool {
+    expr is .LabelKeys || expr is .LabelValues
+}
+
+priv fn validate_tz(tz: str, col_name: str) fails { ProjectionError } {
+    let n = tz.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = tz.byte(i)
+        if b == 39u8 || b == 34u8 || b == 92u8 || b < 32u8 || b == 127u8 {
+            fail ProjectionError { msg: "column '$col_name': DateTime64 timezone '$tz' contains invalid character at byte $i" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_scalar_expr(expr: ColumnExpr, col_name: str) fails { ProjectionError } {
+    if is_map_expr(expr) {
+        fail ProjectionError { msg: "column '$col_name': map expression cannot be used in scalar context" }
+    }
+    if is_array_expr(expr) {
+        fail ProjectionError { msg: "column '$col_name': array expression cannot be used in scalar context" }
+    }
+    match expr {
+        .Uuid(inner) => validate_scalar_expr(std.Box.view(inner), col_name)?
+        .Coalesce(items) => {
+            for item in items {
+                validate_scalar_expr(item, col_name)?
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn validate_expr_for_target(expr: ColumnExpr, kind: TargetKind, col_name: str) fails { ProjectionError } {
+    if is_map_expr(expr) && !is_map_target(kind) {
+        fail ProjectionError { msg: "column '$col_name': map expression requires Map target type" }
+    }
+    if is_map_target(kind) && !is_map_expr(expr) {
+        fail ProjectionError { msg: "column '$col_name': Map target type requires a map expression" }
+    }
+    if is_array_expr(expr) && !is_array_target(kind) {
+        fail ProjectionError { msg: "column '$col_name': array expression requires Array target type" }
+    }
+    if is_array_target(kind) && !is_array_expr(expr) {
+        fail ProjectionError { msg: "column '$col_name': Array target type requires label_keys() or label_values()" }
+    }
+    if !is_map_target(kind) && !is_array_target(kind) {
+        validate_scalar_expr(expr, col_name)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent expression parser
+// ---------------------------------------------------------------------------
+
+priv struct ExprParser {
+    src: str
+    pos: u64
+}
+
+priv fn ExprParser.skip_ws(mut p: ExprParser) {
+    let n = p.src.len()
+    while p.pos < n && is_ascii_ws(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn ExprParser.peek(p: ExprParser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src.byte(p.pos))
+    } else {
+        .None
+    }
+}
+
+priv fn ExprParser.parse_string(mut p: ExprParser, quote: u8) -> str fails { ProjectionError } {
+    let start = p.pos
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == quote {
+            p.pos += 1u64
+            let s = out.to_str() catch {
+                std.Malformed { .. } => fail ProjectionError { msg: "invalid UTF-8 in string literal at byte $start" }
+            }
+            return s
+        }
+        if b == 92u8 {
+            p.pos += 1u64
+            if p.pos >= n {
+                fail ProjectionError { msg: "unterminated escape in string literal at byte $start" }
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos += 1u64
+            if esc == 92u8 || esc == 39u8 || esc == 34u8 {
+                out.push_byte(esc)
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+            } else {
+                fail ProjectionError { msg: "unsupported escape sequence in string literal at byte ${p.pos}" }
+            }
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    fail ProjectionError { msg: "unterminated string literal at byte $start" }
+}
+
+priv fn ExprParser.parse_number(mut p: ExprParser) -> ColumnExpr fails { ProjectionError } {
+    let start = p.pos
+    let n = p.src.len()
+    if p.pos < n && p.src.byte(p.pos) == 45u8 {
+        p.pos += 1u64
+    }
+    let digits_start = p.pos
+    while p.pos < n && is_ascii_digit(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    if p.pos == digits_start {
+        fail ProjectionError { msg: "invalid numeric literal at byte $start" }
+    }
+    let is_float = false
+    if p.pos < n && p.src.byte(p.pos) == 46u8 {
+        is_float = true
+        p.pos += 1u64
+        let frac_start = p.pos
+        while p.pos < n && is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        }
+        if p.pos == frac_start {
+            fail ProjectionError { msg: "expected digit after '.' in float literal at byte $start" }
+        }
+    }
+    if p.pos < n && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        is_float = true
+        p.pos += 1u64
+        if p.pos < n && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos += 1u64
+        }
+        let exp_start = p.pos
+        while p.pos < n && is_ascii_digit(p.src.byte(p.pos)) {
+            p.pos += 1u64
+        }
+        if p.pos == exp_start {
+            fail ProjectionError { msg: "expected digit in exponent at byte $start" }
+        }
+    }
+    let slice: view str = p.src[start..p.pos]
+    let tok = slice.to_owned()
+    if is_float {
+        let v = std.num.parse_f64(tok) catch {
+            std.Malformed { .. } => fail ProjectionError { msg: "invalid float literal '$tok'" }
+        }
+        .LiteralFloat(v)
+    } else {
+        let v = std.num.parse_i64(tok) catch {
+            std.Malformed { .. } => fail ProjectionError { msg: "invalid integer literal '$tok'" }
+            std.Overflow { .. } => fail ProjectionError { msg: "integer literal out of range '$tok'" }
+        }
+        .LiteralInt(v)
+    }
+}
+
+priv fn ExprParser.parse_ident(mut p: ExprParser) -> str fails { ProjectionError } {
+    let start = p.pos
+    let n = p.src.len()
+    if p.pos >= n || !is_ident_start(p.src.byte(p.pos)) {
+        fail ProjectionError { msg: "expected identifier at byte $start" }
+    }
+    p.pos += 1u64
+    while p.pos < n && is_ident_continue(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    let slice: view str = p.src[start..p.pos]
+    slice.to_owned()
+}
+
+priv fn ExprParser.parse_attr_key(mut p: ExprParser) -> str fails { ProjectionError } {
+    let start = p.pos
+    let n = p.src.len()
+    while p.pos < n && is_attr_key_char(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    let slice: view str = p.src[start..p.pos]
+    let key = slice.to_owned()
+    validate_attr_key(key)?
+    key
+}
+
+priv fn parse_zero_arg_builtin(name: str) -> Option<ColumnExpr> {
+    if name == "metric_name" { return .Some(.MetricName) }
+    if name == "metric_type" { return .Some(.MetricType) }
+    if name == "metric_kind_short" { return .Some(.MetricTypeCounterOrGauge) }
+    if name == "description" { return .Some(.Description) }
+    if name == "unit" { return .Some(.Unit) }
+    if name == "service_name" { return .Some(.ServiceName) }
+    if name == "scope_name" { return .Some(.ScopeName) }
+    if name == "scope_version" { return .Some(.ScopeVersion) }
+    if name == "timestamp_ns" { return .Some(.TimestampNs) }
+    if name == "timestamp_sec" { return .Some(.TimestampSec) }
+    if name == "start_timestamp_ns" { return .Some(.StartTimestampNs) }
+    if name == "start_timestamp_sec" { return .Some(.StartTimestampSec) }
+    if name == "value" { return .Some(.ValueFloat64) }
+    if name == "value_int" { return .Some(.ValueInt64) }
+    if name == "flags" { return .Some(.Flags) }
+    if name == "temporality" { return .Some(.Temporality) }
+    if name == "is_monotonic" { return .Some(.IsMonotonic) }
+    if name == "labels_map" { return .Some(.LabelsMap) }
+    if name == "label_keys" { return .Some(.LabelKeys) }
+    if name == "label_values" { return .Some(.LabelValues) }
+    if name == "resource_attrs" { return .Some(.ResourceAttrsMap) }
+    if name == "datapoint_attrs" { return .Some(.DatapointAttrsMap) }
+    if name == "scope_attrs" { return .Some(.ScopeAttrsMap) }
+    .None
+}
+
+priv fn ExprParser.expect_rparen(mut p: ExprParser, fn_name: str) fails { ProjectionError } {
+    p.skip_ws()
+    let .Some(b) = p.peek() else {
+        fail ProjectionError { msg: "unclosed '(' in call to '$fn_name'" }
+    }
+    if b != 41u8 {
+        fail ProjectionError { msg: "expected ')' in call to '$fn_name' at byte ${p.pos}" }
+    }
+    p.pos += 1u64
+}
+
+priv fn ExprParser.parse_call_args(mut p: ExprParser, fn_name: str) -> Vec<ColumnExpr> fails { ProjectionError } {
+    let args: Vec<ColumnExpr> = []
+    p.skip_ws()
+    if p.peek() == .Some(41u8) {
+        p.pos += 1u64
+        return args
+    }
+    loop {
+        args.push(p.parse_expr()?)
+        p.skip_ws()
+        let .Some(b) = p.peek() else {
+            fail ProjectionError { msg: "unclosed '(' in call to '$fn_name'" }
+        }
+        if b == 44u8 {
+            p.pos += 1u64
+            continue
+        }
+        if b == 41u8 {
+            p.pos += 1u64
+            return args
+        }
+        fail ProjectionError { msg: "expected ',' or ')' in call to '$fn_name' at byte ${p.pos}" }
+    }
+}
+
+priv fn ExprParser.parse_call(mut p: ExprParser, name: str) -> ColumnExpr fails { ProjectionError } {
+    p.pos += 1u64
+    if name == "uuid" {
+        let args = p.parse_call_args(name)?
+        if args.len() != 1u64 {
+            fail ProjectionError { msg: "uuid() expects exactly 1 argument, got ${args.len()}" }
+        }
+        let inner = args.pop() catch {
+            std.NotFound { .. } => fail ProjectionError { msg: "uuid() missing argument" }
+        }
+        return .Uuid(std.Box.new(inner))
+    }
+    if name == "coalesce" {
+        let args = p.parse_call_args(name)?
+        if args.is_empty() {
+            fail ProjectionError { msg: "coalesce() expects at least 1 argument" }
+        }
+        return .Coalesce(args)
+    }
+    let .Some(expr) = parse_zero_arg_builtin(name) else {
+        fail ProjectionError { msg: "unknown function '$name()'" }
+    }
+    p.expect_rparen(name)?
+    expr
+}
+
+priv fn ExprParser.parse_expr(mut p: ExprParser) -> ColumnExpr fails { ProjectionError } {
+    p.skip_ws()
+    let .Some(b) = p.peek() else {
+        fail ProjectionError { msg: "unexpected end of expression at byte ${p.pos}" }
+    }
+    if b == 39u8 || b == 34u8 {
+        return .LiteralStr(p.parse_string(b)?)
+    }
+    if b == 45u8 || is_ascii_digit(b) {
+        return p.parse_number()?
+    }
+    if !is_ident_start(b) {
+        fail ProjectionError { msg: "unexpected character at byte ${p.pos}" }
+    }
+    let name = p.parse_ident()?
+    let next = p.peek()
+    if next == .Some(46u8) {
+        p.pos += 1u64
+        let key = p.parse_attr_key()?
+        if name == "attr" { return .Attr(key) }
+        if name == "resource" { return .ResourceAttr(key) }
+        if name == "scope" { return .ScopeAttr(key) }
+        if name == "any_attr" { return .AnyAttr(key) }
+        fail ProjectionError { msg: "unknown attribute prefix '$name' in '$name.$key'" }
+    }
+    p.skip_ws()
+    if p.peek() == .Some(40u8) {
+        return p.parse_call(name)?
+    }
+    if name == "true" { return .LiteralBool(true) }
+    if name == "false" { return .LiteralBool(false) }
+    fail ProjectionError { msg: "unknown identifier '$name' (did you mean '$name()'?)" }
+}
+
+/// Parses a declarative column expression string into a compiled `ColumnExpr` AST.
+pub fn parse_column_expr(src: str) -> ColumnExpr fails { ProjectionError } {
+    let p = ExprParser { src: src.clone(), pos: 0u64 }
+    let expr = p.parse_expr()?
+    p.skip_ws()
+    if p.pos != p.src.len() {
+        fail ProjectionError { msg: "unexpected trailing input at byte ${p.pos} in '$src'" }
+    }
+    expr
+}
+
+// ---------------------------------------------------------------------------
+// Compilation & accessors
+// ---------------------------------------------------------------------------
+
+/// Validates and compiles a `ProjectionSpec` into a `CompiledProjection`.
+pub fn CompiledProjection.compile(spec: ProjectionSpec) -> CompiledProjection fails { ProjectionError } {
+    if spec.name.is_empty() {
+        fail ProjectionError { msg: "projection name must not be empty" }
+    }
+    validate_sql_ident(spec.database, "database")?
+    validate_sql_ident(spec.table, "table")?
+    if spec.columns.is_empty() {
+        fail ProjectionError { msg: "projection '${spec.name}' must define at least one column" }
+    }
+    let matchers: Vec<MetricMatcher> = Vec.with_capacity(spec.match_metrics.len())
+    for pat in spec.match_metrics {
+        matchers.push(compile_metric_matcher(pat)?)
+    }
+    let seen_names: Set<str> = Set.new()
+    let compiled_cols: Vec<CompiledColumn> = Vec.with_capacity(spec.columns.len())
+    for col in spec.columns {
+        validate_sql_ident(col.name, "column name")?
+        if seen_names.contains(col.name) {
+            fail ProjectionError { msg: "duplicate column name '${col.name}' in projection '${spec.name}'" }
+        }
+        seen_names.insert(col.name.clone())
+        let dt = bh_types.parse_type(col.ch_type) catch {
+            bh_types.Error { msg } => {
+                fail ProjectionError { msg: "column '${col.name}': invalid ClickHouse type '${col.ch_type}': $msg" }
+            }
+        }
+        let (kind, tz) = classify_target_type(dt)?
+        if kind is .TDateTime64 { .. } {
+            validate_tz(tz, col.name)?
+        }
+        let expr = parse_column_expr(col.expr)?
+        validate_expr_for_target(expr, kind, col.name)?
+        compiled_cols.push(CompiledColumn {
+            name: col.name.clone()
+            dtype: dt
+            kind: kind
+            expr: expr
+            tz: tz
+        })
+    }
+    CompiledProjection {
+        name: spec.name.clone()
+        database: spec.database.clone()
+        table: spec.table.clone()
+        matchers: matchers
+        match_kinds: spec.match_kinds.clone()
+        on_error: spec.on_error
+        columns: compiled_cols
+    }
+}
+
+/// Returns the ordered list of target column names.
+pub fn CompiledProjection.column_names(p: CompiledProjection) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(p.columns.len())
+    for col in p.columns {
+        out.push(col.name.clone())
+    }
+    out
+}
+
+/// Returns the target ClickHouse database name.
+pub fn CompiledProjection.database(p: CompiledProjection) -> str {
+    p.database.clone()
+}
+
+/// Returns the target ClickHouse table name.
+pub fn CompiledProjection.table(p: CompiledProjection) -> str {
+    p.table.clone()
+}
+
+/// Returns the projection name.
+pub fn CompiledProjection.name(p: CompiledProjection) -> str {
+    p.name.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Matching & numeric conversion helpers
+// ---------------------------------------------------------------------------
+
+priv fn row_matches(p: CompiledProjection, batch: bs_core.MetricBatch, row: u64) -> bool {
+    if !p.match_kinds.is_empty() {
+        let rk = batch.kinds[row]
+        let kind_ok = for mk in p.match_kinds {
+            if mk == rk {
+                break true
+            }
+        } else {
+            false
+        }
+        if !kind_ok {
+            return false
+        }
+    }
+    if !p.matchers.is_empty() {
+        let mname = batch.metric_name(row)
+        let name_ok = for m in p.matchers {
+            if m.is_prefix {
+                if mname.starts_with(m.prefix) {
+                    break true
+                }
+            } else {
+                if mname == m.prefix {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !name_ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ns_to_sec_u32(ns: i64) -> u32 {
+    if ns <= 0i64 {
+        return 0u32
+    }
+    let secs = ns / NS_PER_SEC
+    if secs > MAX_U32_I64 {
+        return 0xffff_ffffu32
+    }
+    secs.to_u32()
+}
+
+priv fn ns_to_dt64(ns: i64, scale: u8) -> i64 {
+    if scale >= 9u8 {
+        return ns
+    }
+    let divisor = bh_types.pow10_i64(9u8 - scale)
+    bh_types.floor_div_i64(ns, divisor)
+}
+
+priv fn sec_to_dt64(sec: u32, scale: u8) -> i64 {
+    if scale == 0u8 {
+        return sec.to_i64()
+    }
+    let factor = bh_types.pow10_i64(scale)
+    std.i64.saturating_mul(sec.to_i64(), factor)
+}
+
+priv fn clamp_i64_to_i32(v: i64) -> i32 {
+    if v < MIN_I32_I64 {
+        return -2_147_483_648i32
+    }
+    if v > MAX_I32_I64 {
+        return 2_147_483_647i32
+    }
+    v.to_i32()
+}
+
+priv fn clamp_i64_to_u32_checked(v: i64) -> u32 fails { ProjectionError } {
+    if v < 0i64 {
+        fail ProjectionError { msg: "negative value $v cannot convert to UInt32/DateTime" }
+    }
+    if v > MAX_U32_I64 {
+        return 0xffff_ffffu32
+    }
+    v.to_u32()
+}
+
+priv fn clamp_i64_to_u8_checked(v: i64) -> u8 fails { ProjectionError } {
+    if v < 0i64 {
+        fail ProjectionError { msg: "negative value $v cannot convert to UInt8" }
+    }
+    if v > MAX_U8_I64 {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn clamp_u64_to_u32(v: u64) -> u32 {
+    if v > MAX_U32_U64 {
+        return 0xffff_ffffu32
+    }
+    v.to_u32()
+}
+
+priv fn clamp_u64_to_u8(v: u64) -> u8 {
+    if v > MAX_U8_U64 {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn metric_type_str(kind: bs_core.MetricKind) -> str {
+    match kind {
+        .Gauge => "gauge"
+        .Sum => "sum"
+        .Histogram => "histogram"
+        .ExponentialHistogram => "exponential_histogram"
+        .Summary => "summary"
+    }
+}
+
+priv fn metric_kind_short_str(kind: bs_core.MetricKind, is_monotonic: bool) -> str {
+    match kind {
+        .Sum => if is_monotonic { "counter" } else { "gauge" }
+        .Gauge => "gauge"
+        .Histogram => "histogram"
+        .ExponentialHistogram => "exponential_histogram"
+        .Summary => "summary"
+    }
+}
+
+priv fn temporality_i32(t: bs_core.Temporality) -> i32 {
+    match t {
+        .Unspecified => 0i32
+        .Delta => 1i32
+        .Cumulative => 2i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar & attribute evaluation
+// ---------------------------------------------------------------------------
+
+priv enum EvalValue {
+    Str(str)
+    Int(i64)
+    UInt(u64)
+    Float(f64)
+    Bool(bool)
+    Uuid(uint.U128)
+    TsNs(i64)
+    TsSec(u32)
+}
+
+priv fn find_any_attr(batch: bs_core.MetricBatch, row: u64, key: str) -> str {
+    if batch.find_attr(row, key) is .Some(v) {
+        return v
+    }
+    if batch.find_res_attr(row, key) is .Some(v) {
+        return v
+    }
+    if batch.find_scope_attr(row, key) is .Some(v) {
+        return v
+    }
+    ""
+}
+
+priv fn eval_to_string(v: EvalValue) -> str {
+    match v {
+        .Str(s) => s.clone()
+        .Int(i) => {
+            let s = ""
+            std.text.push_i64(mut s, i)
+            s
+        }
+        .UInt(u) => {
+            let s = ""
+            std.text.push_u64(mut s, u)
+            s
+        }
+        .Float(f) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, f)
+            s
+        }
+        .Bool(b) => if b { "true" } else { "false" }
+        .Uuid(u) => bh_types.format_uuid(u)
+        .TsNs(ns) => {
+            let s = ""
+            std.text.push_i64(mut s, ns)
+            s
+        }
+        .TsSec(sec) => {
+            let s = ""
+            std.text.push_u64(mut s, sec.to_u64())
+            s
+        }
+    }
+}
+
+priv fn eval_scalar(expr: ColumnExpr, batch: bs_core.MetricBatch, row: u64) -> EvalValue fails { ProjectionError } {
+    match expr {
+        .MetricName => .Str(batch.metric_name(row))
+        .MetricType => .Str(metric_type_str(batch.kinds[row]))
+        .MetricTypeCounterOrGauge => .Str(metric_kind_short_str(batch.kinds[row], batch.is_monotonic[row] != 0u8))
+        .Description => .Str(batch.description(row))
+        .Unit => .Str(batch.unit(row))
+        .ServiceName => .Str(batch.service_name(row))
+        .ScopeName => .Str(batch.scope_name(row))
+        .ScopeVersion => .Str(batch.scope_version(row))
+        .TimestampNs => .TsNs(batch.time_ns[row])
+        .TimestampSec => .TsSec(ns_to_sec_u32(batch.time_ns[row]))
+        .StartTimestampNs => .TsNs(batch.start_time_ns[row])
+        .StartTimestampSec => .TsSec(ns_to_sec_u32(batch.start_time_ns[row]))
+        .ValueFloat64 => .Float(batch.value_as_f64(row))
+        .ValueInt64 => .Int(batch.value_as_i64(row))
+        .Flags => .UInt(batch.flags[row].to_u64())
+        .Temporality => .Int(temporality_i32(batch.temporalities[row]).to_i64())
+        .IsMonotonic => .Bool(batch.is_monotonic[row] != 0u8)
+        .Attr(key) => .Str(batch.find_attr(row, key) ?? "")
+        .ResourceAttr(key) => .Str(batch.find_res_attr(row, key) ?? "")
+        .ScopeAttr(key) => .Str(batch.find_scope_attr(row, key) ?? "")
+        .AnyAttr(key) => .Str(find_any_attr(batch, row, key))
+        .LiteralStr(s) => .Str(s.clone())
+        .LiteralInt(i) => .Int(i)
+        .LiteralFloat(f) => .Float(f)
+        .LiteralBool(b) => .Bool(b)
+        .Coalesce(items) => {
+            for item in items {
+                let s = eval_to_string(eval_scalar(item, batch, row)?)
+                if !s.is_empty() {
+                    return .Str(s)
+                }
+            }
+            .Str("")
+        }
+        .Uuid(inner) => {
+            let s = eval_to_string(eval_scalar(std.Box.view(inner), batch, row)?)
+            let u = bh_types.parse_uuid(s) catch {
+                bh_types.Error { msg } => {
+                    fail ProjectionError { msg: "invalid UUID '$s': $msg" }
+                }
+            }
+            .Uuid(u)
+        }
+        .LabelsMap | .LabelKeys | .LabelValues | .ResourceAttrsMap | .DatapointAttrsMap | .ScopeAttrsMap => {
+            fail ProjectionError { msg: "collection expression cannot be evaluated as scalar" }
+        }
+    }
+}
+
+priv fn append_attr_range_dedup(
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    row: u64,
+    mut seen: Map<u32, u64>,
+    mut out: Vec<(u32, u32)>,
+) {
+    if row >= offsets.len() {
+        return
+    }
+    let start: u64 = if row == 0u64 { 0u64 } else { offsets[row - 1u64].to_u64() }
+    let end: u64 = offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        let kid = key_ids[i]
+        let vid = val_ids[i]
+        match seen.lookup(kid) {
+            .Some(idx) => {
+                let _ = std.mem.replace(mut out[idx], (kid, vid))
+            }
+            .None => {
+                let idx = out.len()
+                out.push((kid, vid))
+                seen.insert(kid, idx)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn collect_merged_label_ids(batch: bs_core.MetricBatch, row: u64) -> Vec<(u32, u32)> {
+    let seen: Map<u32, u64> = Map.new()
+    let out: Vec<(u32, u32)> = []
+    append_attr_range_dedup(
+        batch.res_attr_offsets.view_of(),
+        batch.res_attr_key_ids.view_of(),
+        batch.res_attr_val_ids.view_of(),
+        row,
+        mut seen,
+        mut out,
+    )
+    append_attr_range_dedup(
+        batch.attr_offsets.view_of(),
+        batch.attr_key_ids.view_of(),
+        batch.attr_val_ids.view_of(),
+        row,
+        mut seen,
+        mut out,
+    )
+    out
+}
+
+priv fn collect_single_attr_ids(
+    batch: bs_core.MetricBatch,
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    row: u64,
+) -> Vec<(u32, u32)> {
+    let seen: Map<u32, u64> = Map.new()
+    let out: Vec<(u32, u32)> = []
+    append_attr_range_dedup(offsets, key_ids, val_ids, row, mut seen, mut out)
+    out
+}
+
+priv fn eval_map_pairs(expr: ColumnExpr, batch: bs_core.MetricBatch, row: u64) -> Vec<(str, str)> {
+    let ids: Vec<(u32, u32)> = match expr {
+        .LabelsMap => collect_merged_label_ids(batch, row)
+        .ResourceAttrsMap => collect_single_attr_ids(
+            batch,
+            batch.res_attr_offsets.view_of(),
+            batch.res_attr_key_ids.view_of(),
+            batch.res_attr_val_ids.view_of(),
+            row,
+        )
+        .DatapointAttrsMap => collect_single_attr_ids(
+            batch,
+            batch.attr_offsets.view_of(),
+            batch.attr_key_ids.view_of(),
+            batch.attr_val_ids.view_of(),
+            row,
+        )
+        .ScopeAttrsMap => collect_single_attr_ids(
+            batch,
+            batch.scope_attr_offsets.view_of(),
+            batch.scope_attr_key_ids.view_of(),
+            batch.scope_attr_val_ids.view_of(),
+            row,
+        )
+        _ => []
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(ids.len())
+    for pair in ids {
+        let (kid, vid) = pair
+        out.push((batch.strings.get_str(kid), batch.strings.get_str(vid)))
+    }
+    out
+}
+
+priv fn eval_label_array(expr: ColumnExpr, batch: bs_core.MetricBatch, row: u64) -> Vec<str> {
+    let ids = collect_merged_label_ids(batch, row)
+    let out: Vec<str> = Vec.with_capacity(ids.len())
+    let want_keys = expr is .LabelKeys
+    for pair in ids {
+        let (kid, vid) = pair
+        if want_keys {
+            out.push(batch.strings.get_str(kid))
+        } else {
+            out.push(batch.strings.get_str(vid))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// LowCardinality string dictionary builder
+// ---------------------------------------------------------------------------
+
+priv struct LcStringBuilder {
+    dict: bh_types.StringColumn
+    indices: Vec<u32>
+    seen: Map<str, u32>
+}
+
+priv fn LcStringBuilder.new() -> LcStringBuilder {
+    let dict = bh_types.StringColumn.new()
+    // ClickHouse non-nullable LowCardinality places the default value "" at index 0.
+    dict.push_str("")
+    let seen: Map<str, u32> = Map.new()
+    seen.insert("", 0u32)
+    LcStringBuilder {
+        dict: dict
+        indices: []
+        seen: seen
+    }
+}
+
+priv fn LcStringBuilder.push(mut b: LcStringBuilder, s: str) {
+    match b.seen.lookup(s) {
+        .Some(idx) => {
+            b.indices.push(idx)
+        }
+        .None => {
+            let idx = b.dict.len().to_u32()
+            b.dict.push_str(s)
+            b.seen.insert(s.clone(), idx)
+            b.indices.push(idx)
+        }
+    }
+}
+
+priv fn LcStringBuilder.finish(move b: LcStringBuilder) -> bh_types.LowCardinalityColumn {
+    bh_types.LowCardinalityColumn {
+        dict: std.Box.new(.String(b.dict))
+        indices: b.indices
+        is_nullable: false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed cell staging (for atomic row commit) & column builders
+// ---------------------------------------------------------------------------
+
+priv enum ResolvedCell {
+    Str(str)
+    F64(f64)
+    F32(f32)
+    I64(i64)
+    I32(i32)
+    U64(u64)
+    U32(u32)
+    U8(u8)
+    Bool(u8)
+    DateTime(u32)
+    DateTime64(i64)
+    Uuid(uint.U128)
+    ArrStr(Vec<str>)
+    MapStr(Vec<(str, str)>)
+}
+
+priv fn default_cell(kind: TargetKind) -> ResolvedCell {
+    match kind {
+        .TString | .TLowCardinalityString => .Str("")
+        .TFloat64 => .F64(0.0)
+        .TFloat32 => .F32(0.0)
+        .TInt64 => .I64(0i64)
+        .TInt32 => .I32(0i32)
+        .TUInt64 => .U64(0u64)
+        .TUInt32 => .U32(0u32)
+        .TUInt8 => .U8(0u8)
+        .TBool => .Bool(0u8)
+        .TDateTime => .DateTime(0u32)
+        .TDateTime64 { .. } => .DateTime64(0i64)
+        .TUuid => .Uuid(uint.U128 { limbs: [0u64, 0u64] })
+        .TArrayString | .TArrayLcString => .ArrStr([])
+        .TMapStringString | .TMapLcStringString => .MapStr([])
+    }
+}
+
+priv fn coerce_f64(v: EvalValue) -> f64 fails { ProjectionError } {
+    match v {
+        .Float(f) => f
+        .Int(i) => i.to_f64()
+        .UInt(u) => u.to_f64()
+        .TsNs(ns) => ns.to_f64()
+        .TsSec(sec) => sec.to_f64()
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Str(s) => {
+            std.num.parse_f64(s) catch {
+                std.Malformed { .. } => fail ProjectionError { msg: "cannot parse '$s' as Float64" }
+            }
+        }
+        .Uuid(_) => fail ProjectionError { msg: "cannot convert UUID to Float64" }
+    }
+}
+
+priv fn u64_to_i64_checked(u: u64, target: str) -> i64 fails { ProjectionError } {
+    if u > MAX_I64_U64 {
+        fail ProjectionError { msg: "UInt64 value $u overflows $target" }
+    }
+    u.to_i64()
+}
+
+priv fn f64_to_i64_checked(f: f64, target: str) -> i64 fails { ProjectionError } {
+    if f != f || f < MIN_I64_F64 || f >= MAX_I64_EXCL_F64 {
+        fail ProjectionError { msg: "non-finite or out-of-range float cannot convert to $target" }
+    }
+    f.to_i64()
+}
+
+priv fn f64_to_u64_checked(f: f64, target: str) -> u64 fails { ProjectionError } {
+    if f != f || f < 0.0 || f >= MAX_U64_EXCL_F64 {
+        fail ProjectionError { msg: "non-finite, negative, or out-of-range float cannot convert to $target" }
+    }
+    f.to_u64()
+}
+
+priv fn parse_datetime_str_checked(s: str) -> u32 fails { ProjectionError } {
+    let n = s.len()
+    let normalized = if n == 10u64 || n == 19u64 {
+        s.clone()
+    } else if n == 20u64 && s.byte(10u64) == 84u8 && s.byte(19u64) == 90u8 {
+        let base: view str = s[0u64..19u64]
+        base.to_owned()
+    } else {
+        fail ProjectionError { msg: "cannot parse '$s' as DateTime: invalid datetime format" }
+    }
+    bh_types.parse_datetime_checked(normalized) catch {
+        bh_types.Error { msg } => {
+            fail ProjectionError { msg: "cannot parse '$s' as DateTime: $msg" }
+        }
+    }
+}
+
+priv fn coerce_i64(v: EvalValue) -> i64 fails { ProjectionError } {
+    match v {
+        .Int(i) => i
+        .UInt(u) => u64_to_i64_checked(u, "Int64")?
+        .Float(f) => f64_to_i64_checked(f, "Int64")?
+        .TsNs(ns) => ns
+        .TsSec(sec) => sec.to_i64()
+        .Bool(b) => if b { 1i64 } else { 0i64 }
+        .Str(s) => {
+            std.num.parse_i64(s) catch {
+                std.Malformed { .. } => fail ProjectionError { msg: "cannot parse '$s' as Int64" }
+                std.Overflow { .. } => fail ProjectionError { msg: "Int64 overflow for '$s'" }
+            }
+        }
+        .Uuid(_) => fail ProjectionError { msg: "cannot convert UUID to Int64" }
+    }
+}
+
+priv fn coerce_u64(v: EvalValue) -> u64 fails { ProjectionError } {
+    match v {
+        .UInt(u) => u
+        .Int(i) => {
+            if i < 0i64 {
+                fail ProjectionError { msg: "negative value $i cannot convert to UInt64" }
+            }
+            i.to_u64()
+        }
+        .Float(f) => f64_to_u64_checked(f, "UInt64")?
+        .TsNs(ns) => {
+            if ns < 0i64 {
+                fail ProjectionError { msg: "negative timestamp cannot convert to UInt64" }
+            }
+            ns.to_u64()
+        }
+        .TsSec(sec) => sec.to_u64()
+        .Bool(b) => if b { 1u64 } else { 0u64 }
+        .Str(s) => {
+            std.num.parse_u64(s) catch {
+                std.Malformed { .. } => fail ProjectionError { msg: "cannot parse '$s' as UInt64" }
+                std.Overflow { .. } => fail ProjectionError { msg: "UInt64 overflow for '$s'" }
+            }
+        }
+        .Uuid(_) => fail ProjectionError { msg: "cannot convert UUID to UInt64" }
+    }
+}
+
+priv fn coerce_bool(v: EvalValue) -> u8 fails { ProjectionError } {
+    match v {
+        .Bool(b) => if b { 1u8 } else { 0u8 }
+        .Int(i) => if i != 0i64 { 1u8 } else { 0u8 }
+        .UInt(u) => if u != 0u64 { 1u8 } else { 0u8 }
+        .Float(f) => if f != 0.0 { 1u8 } else { 0u8 }
+        .TsNs(ns) => if ns != 0i64 { 1u8 } else { 0u8 }
+        .TsSec(sec) => if sec != 0u32 { 1u8 } else { 0u8 }
+        .Str(s) => {
+            let b = std.num.parse_bool(s) catch {
+                std.Malformed { .. } => fail ProjectionError { msg: "cannot parse '$s' as Bool" }
+            }
+            if b { 1u8 } else { 0u8 }
+        }
+        .Uuid(_) => fail ProjectionError { msg: "cannot convert UUID to Bool" }
+    }
+}
+
+priv fn coerce_datetime(v: EvalValue) -> u32 fails { ProjectionError } {
+    match v {
+        .TsSec(sec) => sec
+        .TsNs(ns) => ns_to_sec_u32(ns)
+        .Int(i) => clamp_i64_to_u32_checked(i)?
+        .UInt(u) => clamp_u64_to_u32(u)
+        .Float(f) => clamp_i64_to_u32_checked(f64_to_i64_checked(f, "DateTime")?)?
+        .Str(s) => {
+            let parsed_u64: Option<u64> = try std.num.parse_u64(s)
+            if parsed_u64 is .Some(u) {
+                return clamp_u64_to_u32(u)
+            }
+            parse_datetime_str_checked(s)?
+        }
+        .Bool(_) | .Uuid(_) => fail ProjectionError { msg: "cannot convert value to DateTime" }
+    }
+}
+
+priv fn coerce_datetime64(v: EvalValue, scale: u8) -> i64 fails { ProjectionError } {
+    match v {
+        .TsNs(ns) => ns_to_dt64(ns, scale)
+        .TsSec(sec) => sec_to_dt64(sec, scale)
+        .Int(i) => i
+        .UInt(u) => u64_to_i64_checked(u, "DateTime64")?
+        .Float(f) => f64_to_i64_checked(f, "DateTime64")?
+        .Str(s) => {
+            let parsed_i64: Option<i64> = try std.num.parse_i64(s)
+            if parsed_i64 is .Some(i) {
+                return i
+            }
+            bh_types.parse_datetime64_utc(s, scale) catch {
+                bh_types.Error { msg } => {
+                    fail ProjectionError { msg: "cannot parse '$s' as DateTime64($scale): $msg" }
+                }
+            }
+        }
+        .Bool(_) | .Uuid(_) => fail ProjectionError { msg: "cannot convert value to DateTime64" }
+    }
+}
+
+priv fn coerce_uuid(v: EvalValue) -> uint.U128 fails { ProjectionError } {
+    match v {
+        .Uuid(u) => u
+        .Str(s) => {
+            bh_types.parse_uuid(s) catch {
+                bh_types.Error { msg } => {
+                    fail ProjectionError { msg: "invalid UUID '$s': $msg" }
+                }
+            }
+        }
+        _ => fail ProjectionError { msg: "cannot convert non-string value to UUID" }
+    }
+}
+
+priv fn resolve_cell(col: CompiledColumn, batch: bs_core.MetricBatch, row: u64) -> ResolvedCell fails { ProjectionError } {
+    if is_map_target(col.kind) {
+        return .MapStr(eval_map_pairs(col.expr, batch, row))
+    }
+    if is_array_target(col.kind) {
+        return .ArrStr(eval_label_array(col.expr, batch, row))
+    }
+    let val = eval_scalar(col.expr, batch, row)?
+    match col.kind {
+        .TString | .TLowCardinalityString => .Str(eval_to_string(val))
+        .TFloat64 => .F64(coerce_f64(val)?)
+        .TFloat32 => .F32(coerce_f64(val)?.to_f32())
+        .TInt64 => .I64(coerce_i64(val)?)
+        .TInt32 => .I32(clamp_i64_to_i32(coerce_i64(val)?))
+        .TUInt64 => .U64(coerce_u64(val)?)
+        .TUInt32 => .U32(clamp_u64_to_u32(coerce_u64(val)?))
+        .TUInt8 => .U8(clamp_u64_to_u8(coerce_u64(val)?))
+        .TBool => .Bool(coerce_bool(val)?)
+        .TDateTime => .DateTime(coerce_datetime(val)?)
+        .TDateTime64 { scale } => .DateTime64(coerce_datetime64(val, scale)?)
+        .TUuid => .Uuid(coerce_uuid(val)?)
+        .TArrayString | .TArrayLcString | .TMapStringString | .TMapLcStringString => {
+            fail ProjectionError { msg: "unreachable collection target" }
+        }
+    }
+}
+
+priv enum ColumnBuilder {
+    BStr(bh_types.StringColumn)
+    BLcStr(LcStringBuilder)
+    BF64(Vec<f64>)
+    BF32(Vec<f32>)
+    BI64(Vec<i64>)
+    BI32(Vec<i32>)
+    BU64(Vec<u64>)
+    BU32(Vec<u32>)
+    BU8(Vec<u8>)
+    BBool(Vec<u8>)
+    BDateTime(Vec<u32>)
+    BDateTime64 { values: Vec<i64>, scale: u8, tz: str }
+    BUuid(Vec<uint.U128>)
+    BArrStr { offsets: Vec<u64>, elements: bh_types.StringColumn }
+    BArrLcStr { offsets: Vec<u64>, elements: LcStringBuilder }
+    BMapStr { offsets: Vec<u64>, keys: bh_types.StringColumn, values: bh_types.StringColumn }
+    BMapLcStr { offsets: Vec<u64>, keys: LcStringBuilder, values: bh_types.StringColumn }
+}
+
+priv fn new_column_builder(col: CompiledColumn) -> ColumnBuilder {
+    match col.kind {
+        .TString => .BStr(bh_types.StringColumn.new())
+        .TLowCardinalityString => .BLcStr(LcStringBuilder.new())
+        .TFloat64 => .BF64([])
+        .TFloat32 => .BF32([])
+        .TInt64 => .BI64([])
+        .TInt32 => .BI32([])
+        .TUInt64 => .BU64([])
+        .TUInt32 => .BU32([])
+        .TUInt8 => .BU8([])
+        .TBool => .BBool([])
+        .TDateTime => .BDateTime([])
+        .TDateTime64 { scale } => .BDateTime64 { values: [], scale: scale, tz: col.tz.clone() }
+        .TUuid => .BUuid([])
+        .TArrayString => .BArrStr { offsets: [0u64], elements: bh_types.StringColumn.new() }
+        .TArrayLcString => .BArrLcStr { offsets: [0u64], elements: LcStringBuilder.new() }
+        .TMapStringString => .BMapStr {
+            offsets: [0u64]
+            keys: bh_types.StringColumn.new()
+            values: bh_types.StringColumn.new()
+        }
+        .TMapLcStringString => .BMapLcStr {
+            offsets: [0u64]
+            keys: LcStringBuilder.new()
+            values: bh_types.StringColumn.new()
+        }
+    }
+}
+
+priv fn push_cell(move builder: ColumnBuilder, move cell: ResolvedCell) -> ColumnBuilder {
+    match move builder {
+        .BStr(col) => {
+            if cell is .Str(s) {
+                col.push_str(s)
+            }
+            .BStr(col)
+        }
+        .BLcStr(lc) => {
+            if cell is .Str(s) {
+                lc.push(s)
+            }
+            .BLcStr(lc)
+        }
+        .BF64(vs) => {
+            if cell is .F64(v) {
+                vs.push(v)
+            }
+            .BF64(vs)
+        }
+        .BF32(vs) => {
+            if cell is .F32(v) {
+                vs.push(v)
+            }
+            .BF32(vs)
+        }
+        .BI64(vs) => {
+            if cell is .I64(v) {
+                vs.push(v)
+            }
+            .BI64(vs)
+        }
+        .BI32(vs) => {
+            if cell is .I32(v) {
+                vs.push(v)
+            }
+            .BI32(vs)
+        }
+        .BU64(vs) => {
+            if cell is .U64(v) {
+                vs.push(v)
+            }
+            .BU64(vs)
+        }
+        .BU32(vs) => {
+            if cell is .U32(v) {
+                vs.push(v)
+            }
+            .BU32(vs)
+        }
+        .BU8(vs) => {
+            if cell is .U8(v) {
+                vs.push(v)
+            }
+            .BU8(vs)
+        }
+        .BBool(vs) => {
+            if cell is .Bool(v) {
+                vs.push(v)
+            }
+            .BBool(vs)
+        }
+        .BDateTime(vs) => {
+            if cell is .DateTime(v) {
+                vs.push(v)
+            }
+            .BDateTime(vs)
+        }
+        .BDateTime64 { values, scale, tz } => {
+            if cell is .DateTime64(v) {
+                values.push(v)
+            }
+            .BDateTime64 { values, scale, tz }
+        }
+        .BUuid(vs) => {
+            if cell is .Uuid(v) {
+                vs.push(v)
+            }
+            .BUuid(vs)
+        }
+        .BArrStr { offsets, elements } => {
+            if cell is .ArrStr(items) {
+                for item in items {
+                    elements.push_str(item)
+                }
+            }
+            offsets.push(elements.len())
+            .BArrStr { offsets, elements }
+        }
+        .BArrLcStr { offsets, elements } => {
+            if cell is .ArrStr(items) {
+                for item in items {
+                    elements.push(item)
+                }
+            }
+            offsets.push(elements.indices.len())
+            .BArrLcStr { offsets, elements }
+        }
+        .BMapStr { offsets, keys, values } => {
+            if cell is .MapStr(pairs) {
+                for pair in pairs {
+                    let (k, v) = pair
+                    keys.push_str(k)
+                    values.push_str(v)
+                }
+            }
+            offsets.push(keys.len())
+            .BMapStr { offsets, keys, values }
+        }
+        .BMapLcStr { offsets, keys, values } => {
+            if cell is .MapStr(pairs) {
+                for pair in pairs {
+                    let (k, v) = pair
+                    keys.push(k)
+                    values.push_str(v)
+                }
+            }
+            offsets.push(keys.indices.len())
+            .BMapLcStr { offsets, keys, values }
+        }
+    }
+}
+
+priv fn finish_builder(move builder: ColumnBuilder) -> bh_types.ColumnData {
+    match move builder {
+        .BStr(col) => .String(col)
+        .BLcStr(lc) => .LowCardinality(lc.finish())
+        .BF64(vs) => .Float64(vs)
+        .BF32(vs) => .Float32(vs)
+        .BI64(vs) => .Int64(vs)
+        .BI32(vs) => .Int32(vs)
+        .BU64(vs) => .UInt64(vs)
+        .BU32(vs) => .UInt32(vs)
+        .BU8(vs) => .UInt8(vs)
+        .BBool(vs) => .Bool(vs)
+        .BDateTime(vs) => .DateTime(vs)
+        .BDateTime64 { values, scale, tz } => .DateTime64 { values, scale, tz }
+        .BUuid(vs) => .UUID(vs)
+        .BArrStr { offsets, elements } => {
+            .Array(bh_types.ArrayColumn {
+                offsets: offsets
+                elements: std.Box.new(.String(elements))
+            })
+        }
+        .BArrLcStr { offsets, elements } => {
+            .Array(bh_types.ArrayColumn {
+                offsets: offsets
+                elements: std.Box.new(.LowCardinality(elements.finish()))
+            })
+        }
+        .BMapStr { offsets, keys, values } => {
+            .Map(bh_types.MapColumn {
+                offsets: offsets
+                keys: std.Box.new(.String(keys))
+                values: std.Box.new(.String(values))
+            })
+        }
+        .BMapLcStr { offsets, keys, values } => {
+            .Map(bh_types.MapColumn {
+                offsets: offsets
+                keys: std.Box.new(.LowCardinality(keys.finish()))
+                values: std.Box.new(.String(values))
+            })
+        }
+    }
+}
+
+/// Projects matching rows from `batch` into a `bh_types.Block` matching `p`'s compiled schema.
+///
+/// Row atomicity is guaranteed: under `RowErrorPolicy.DropRow`, any column evaluation or
+/// conversion failure discards the entire row without mutating any output column buffer.
+pub fn CompiledProjection.project(p: CompiledProjection, batch: bs_core.MetricBatch) -> (bh_types.Block, ProjectionStats) {
+    let col_count = p.columns.len()
+    let builders: Vec<ColumnBuilder> = Vec.with_capacity(col_count)
+    for col in p.columns {
+        builders.push(new_column_builder(col))
+    }
+
+    let stats = ProjectionStats {
+        matched_rows: 0u64
+        projected_rows: 0u64
+        dropped_error_rows: 0u64
+    }
+    let staged: Vec<ResolvedCell> = Vec.with_capacity(col_count)
+    let row: u64 = 0u64
+    while row < batch.rows {
+        if !row_matches(p, batch, row) {
+            row += 1u64
+            continue
+        }
+        stats.matched_rows += 1u64
+        staged.clear()
+        let row_failed = false
+        let ci: u64 = 0u64
+        while ci < col_count {
+            let col = p.columns[ci]
+            let res = try resolve_cell(col, batch, row)
+            match res {
+                .Ok(cell) => staged.push(move cell)
+                .Err(_) => {
+                    if p.on_error == .DropRow {
+                        row_failed = true
+                        break
+                    }
+                    staged.push(default_cell(col.kind))
+                }
+            }
+            ci += 1u64
+        }
+        if row_failed {
+            stats.dropped_error_rows += 1u64
+        } else {
+            // Commit in reverse order using pop() to move each ResolvedCell without cloning.
+            let bi: u64 = col_count
+            while bi > 0u64 {
+                bi -= 1u64
+                let cell = staged.pop() catch {
+                    std.NotFound { .. } => default_cell(p.columns[bi].kind)
+                }
+                let taken = std.mem.replace(mut builders[bi], .BF64([]))
+                let updated = push_cell(move taken, move cell)
+                let _ = std.mem.replace(mut builders[bi], move updated)
+            }
+            stats.projected_rows += 1u64
+        }
+        row += 1u64
+    }
+
+    let out_cols: Vec<bh_types.Column> = Vec.with_capacity(col_count)
+    builders.reverse()
+    let oi: u64 = 0u64
+    while oi < col_count {
+        let builder = builders.pop() catch {
+            std.NotFound { .. } => new_column_builder(p.columns[oi])
+        }
+        out_cols.push(bh_types.Column {
+            name: p.columns[oi].name.clone()
+            dtype: p.columns[oi].dtype.clone()
+            data: finish_builder(move builder)
+        })
+        oi += 1u64
+    }
+    let block = bh_types.Block {
+        columns: out_cols
+        rows: stats.projected_rows
+    }
+    (block, stats)
+}
+
+// ---------------------------------------------------------------------------
+// TOML specification parser
+// ---------------------------------------------------------------------------
+
+priv fn find_toml_entry_idx(entries: [toml.Entry], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn require_toml_str(entries: [toml.Entry], key: str, ctx: str) -> str fails { ProjectionError } {
+    let .Some(i) = find_toml_entry_idx(entries, key) else {
+        fail ProjectionError { msg: "$ctx: missing required string field '$key'" }
+    }
+    if entries[i].value is toml.Value.Str { v: s } {
+        return s.clone()
+    }
+    fail ProjectionError { msg: "$ctx: field '$key' must be a string" }
+}
+
+priv fn optional_toml_str(entries: [toml.Entry], key: str, ctx: str) -> Option<str> fails { ProjectionError } {
+    let .Some(i) = find_toml_entry_idx(entries, key) else {
+        return .None
+    }
+    if entries[i].value is toml.Value.Str { v: s } {
+        return .Some(s.clone())
+    }
+    fail ProjectionError { msg: "$ctx: field '$key' must be a string" }
+}
+
+priv fn optional_toml_str_array(entries: [toml.Entry], key: str, ctx: str) -> Vec<str> fails { ProjectionError } {
+    let out: Vec<str> = []
+    let .Some(i) = find_toml_entry_idx(entries, key) else {
+        return out
+    }
+    match entries[i].value {
+        toml.Value.Array { items } => {
+            for item in items {
+                if item is toml.Value.Str { v: s } {
+                    out.push(s.clone())
+                } else {
+                    fail ProjectionError { msg: "$ctx: field '$key' entries must be strings" }
+                }
+            }
+            out
+        }
+        _ => fail ProjectionError { msg: "$ctx: field '$key' must be an array of strings" }
+    }
+}
+
+priv fn parse_row_error_policy(raw: str) -> RowErrorPolicy fails { ProjectionError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "drop_row" { return .DropRow }
+    if lower == "default_value" { return .DefaultValue }
+    fail ProjectionError { msg: "invalid on_error policy '$raw' (expected 'drop_row' or 'default_value')" }
+}
+
+priv fn parse_metric_kind_name(raw: str) -> bs_core.MetricKind fails { ProjectionError } {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower == "gauge" { return .Gauge }
+    if lower == "sum" { return .Sum }
+    if lower == "histogram" { return .Histogram }
+    if lower == "exponential_histogram" || lower == "exp_histogram" { return .ExponentialHistogram }
+    if lower == "summary" { return .Summary }
+    fail ProjectionError { msg: "invalid match_kinds entry '$raw' (expected gauge, sum, histogram, exponential_histogram, or summary)" }
+}
+
+/// Parses a `ProjectionSpec` from a decoded TOML table value.
+pub fn parse_projection_toml(table: toml.Value) -> ProjectionSpec fails { ProjectionError } {
+    let toml.Value.Table { entries } = table else {
+        fail ProjectionError { msg: "projection config must be a TOML table" }
+    }
+    let name = require_toml_str(entries, "name", "projection")?
+    let database = require_toml_str(entries, "database", "projection '$name'")?
+    let tbl = require_toml_str(entries, "table", "projection '$name'")?
+    let on_error = match optional_toml_str(entries, "on_error", "projection '$name'")? {
+        .Some(raw) => parse_row_error_policy(raw)?
+        .None => RowErrorPolicy.DropRow
+    }
+    let match_metrics = optional_toml_str_array(entries, "match_metrics", "projection '$name'")?
+    let raw_kinds = optional_toml_str_array(entries, "match_kinds", "projection '$name'")?
+    let match_kinds: Vec<bs_core.MetricKind> = Vec.with_capacity(raw_kinds.len())
+    for rk in raw_kinds {
+        match_kinds.push(parse_metric_kind_name(rk)?)
+    }
+    let .Some(cols_idx) = find_toml_entry_idx(entries, "column") else {
+        fail ProjectionError { msg: "projection '$name': missing required [[column]] entries" }
+    }
+    let columns: Vec<ColumnSpec> = []
+    match entries[cols_idx].value {
+        toml.Value.Array { items } => {
+            if items.is_empty() {
+                fail ProjectionError { msg: "projection '$name': [[column]] must not be empty" }
+            }
+            let ci: u64 = 0u64
+            for item in items {
+                match item {
+                    toml.Value.Table { entries: col_entries } => {
+                        let ctx = "projection '$name' column[$ci]"
+                        let col_name = require_toml_str(col_entries, "name", ctx)?
+                        let col_type = require_toml_str(col_entries, "type", ctx)?
+                        let col_expr = require_toml_str(col_entries, "expr", ctx)?
+                        columns.push(ColumnSpec {
+                            name: col_name
+                            ch_type: col_type
+                            expr: col_expr
+                        })
+                    }
+                    _ => fail ProjectionError { msg: "projection '$name': [[column]] entry $ci must be a table" }
+                }
+                ci += 1u64
+            }
+        }
+        _ => fail ProjectionError { msg: "projection '$name': 'column' must be an array of tables" }
+    }
+    ProjectionSpec {
+        name: name
+        database: database
+        table: tbl
+        match_metrics: match_metrics
+        match_kinds: match_kinds
+        on_error: on_error
+        columns: columns
+    }
+}

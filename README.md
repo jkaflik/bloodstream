@@ -6,9 +6,10 @@
 
 Experimental, high-efficiency telemetry ingestion suite for **ClickHouse** implemented in 100% pure [Blood](https://github.com/anomalyco/blood) — zero FFI, zero `unsafe`.
 
-Ships two purpose-built binaries targeting OpenTelemetry ClickHouse schemas directly:
+Ships three purpose-built binaries targeting OpenTelemetry ClickHouse schemas directly:
 - **`bloodstream-prw`** — Prometheus Remote Write 2.0 metrics writer (`otel_metrics_gauge`)
 - **`bloodstream-otel`** — Kubernetes node log collector (CRI `filelog` + `journald` + K8s pod enrichment) and OTLP/HTTP `/v1/logs` receiver with a durable `fsync` disk spool (`otel_logs` v2)
+- **`bloodstream-metrics`** — programmable, columnar OTLP/gRPC (`:4317`) and OTLP/HTTP (`:4318` `/v1/metrics`) ingestion engine with 5 typed OTel tables (including `ExponentialHistogram`), declarative transforms, transactional stateful cumulative-to-delta conversion, schema-driven ClickHouse table projection, and a durable multi-route `fsync` disk spool
 
 ClickHouse wire encoding and block compression framing interoperate with [BloodHouse](https://github.com/sdairs/bloodhouse) (`bh_types`, `bh_codec`).
 
@@ -25,27 +26,33 @@ Traditional general-purpose collectors decode incoming telemetry into rich per-r
 Bloodstream uses flat, columnar batches backed by interned string pools and encodes directly to compressed ClickHouse wire blocks:
 
 ```text
-  bloodstream-prw (:9090)                      bloodstream-otel (:4318)
-  ───────────────────────────────────────      ───────────────────────────────────────────────
-  Prometheus Remote Write 2.0                  CRI /var/log/pods + K8s Pod Metadata
-    POST /api/v1/write (Snappy+Proto)          systemd journald (JSON stream + cursor)
-             │                                 OTLP/HTTP POST /v1/logs (Protobuf + gzip/zstd)
-             ▼                                                    │
-    Interned StringPool + SampleBatch                             ▼
-    (u32 IDs + CSR offsets)                        Interned StringPool + LogBatch
-             │                                     (u32 IDs + CSR attribute maps)
-             ▼                                                    │
-    Single-Buffer Native/RowBinary                                ▼
-    Pre-Encoder (zstd / LZ4)                       Single-Buffer Native Encoder (zstd / LZ4)
-             │                                                    │
-             ▼                                                    ▼
-    Bounded Channel + Worker Pool                  Durable fsync Disk Spool (bs_spool)
-    (jittered retries, backpressure)               + Parallel ClickHouse Delivery Workers
-             │                                                    │
-             └─────────────────────────┬──────────────────────────┘
-                                       ▼
-                        ClickHouse HTTP/HTTPS (:8123 / :8443)
-                         otel_metrics_gauge  •  otel_logs
+  bloodstream-prw (:9090)          bloodstream-otel (:4318)             bloodstream-metrics (:4317 / :4318)
+  ───────────────────────────────  ───────────────────────────────────  ─────────────────────────────────────
+  Prometheus Remote Write 2.0      CRI /var/log/pods + K8s Pod Meta     OTLP/gRPC MetricsService.Export (:4317)
+    POST /api/v1/write             systemd journald (JSON + cursor)     OTLP/HTTP POST /v1/metrics (:4318)
+    (Snappy + Protobuf)            OTLP/HTTP POST /v1/logs (gzip/zstd)    (Protobuf, identity/gzip/zstd)
+                 │                                  │                                    ▼
+                 ▼                                  ▼                   Interned StringPool + MetricBatch
+  Interned StringPool              Interned StringPool                  (Gauge / Sum / Histogram /
+    + SampleBatch                    + LogBatch                           ExponentialHistogram / Summary)
+    (u32 IDs + CSR offsets)          (u32 IDs + CSR attribute maps)                      │
+                 │                                  │                                    ▼
+                 ▼                                  ▼                   [[pipeline]] bs_transform + Delta
+  Single-Buffer Native/RowBinary   Single-Buffer Native Encoder         + bs_projection (bh_types.Block)
+    Pre-Encoder (zstd / LZ4)         (zstd / LZ4)                                        │
+                 │                                  │                                    ▼
+                 ▼                                  ▼                   Single-Buffer Native Encoder
+  Bounded Channel + Worker Pool    Durable fsync Disk Spool               (typed OTel + projected tables)
+    (jittered retries,               (bs_spool) + Delivery Workers                       │
+     backpressure)                                  │                                    ▼
+                 │                                  │                   Multi-Route fsync Disk Spool
+                 │                                  │                     (bs_spool.MultiSpool)
+                 │                                  │                     + Per-Route Backoff Workers
+                 └──────────────────────────────────┴────────────────────────────────────┘
+                                                    ▼
+                                  ClickHouse HTTP/HTTPS (:8123 / :8443)
+           otel_metrics_{gauge,sum,histogram,exponential_histogram,summary}  •  custom tables
+                                               otel_logs
 ```
 
 ---
@@ -75,16 +82,34 @@ Bloodstream uses flat, columnar batches backed by interned string pools and enco
   - OTLP `/v1/logs` returns HTTP `200` only after durable spool persistence (`503` when full); `filelog` and `journald` checkpoints advance only after segment commit.
   - Bounded disk quota with `block_on_overflow` backpressure; network, TLS, auth, and `5xx` errors retain segments on disk with interruptible exponential backoff (`400`/`413`/`415`/`422` poison payloads are isolated).
 
+### `bloodstream-metrics` — Programmable OTLP/gRPC & OTLP/HTTP Metrics Ingestion Engine
+
+- **OTLP/gRPC (`:4317`) & OTLP/HTTP `POST /v1/metrics` (`:4318`) (`bs_otel` + `bs_core.MetricBatch`)**
+  - Protobuf `ExportMetricsServiceRequest` decoder supporting `identity`, `gzip`, and `zstd` request encodings over HTTP and `identity`/`gzip` over gRPC (`opentelemetry.proto.collector.metrics.v1.MetricsService/Export`), with bounded decompression and admission memory limits.
+  - Typed columnar `MetricBatch` covering `Gauge`, `Sum` (preserving exact `Int64` above `2^53` alongside `Float64`), `Histogram`, `ExponentialHistogram`, and `Summary`.
+- **Default 5-table typed OTel routing**
+  - When no `[[pipeline]]` is defined (or for pipelines without `[pipeline.projection]`), metrics route directly to `otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, and `otel_metrics_summary`.
+- **Declarative `[[pipeline]]` transforms & stateful delta conversion (`bs_transform`)**
+  - Pre-compiled per-pipeline filters (`include_metrics`, `exclude_metrics`, `include_kinds`, `drop_zero_values`, `require_attrs`, `drop_if_attrs`), exact/prefix metric renames, and conditional attribute rules (`set`, `copy`, `delete`, compiled `replace_regex`/`extract_regex`, `lowercase`, `uppercase`).
+  - Transactional stateful `DeltaConverter` for cumulative-to-delta `Sum` conversion: bounded keyed `std.SecureMap` series state, lossless `BSD1` checkpoint serialization, exact `Int64` deltas, monotonic counter reset detection vs non-monotonic signed deltas, and staged patches (`convert_batch_staged` / `apply_patch`) so `503` spool retries cause zero state mutation.
+- **Schema-driven ClickHouse projection (`bs_projection`)**
+  - Compiles declarative TOML column expressions (`[[pipeline.projection.column]]`) into typed ASTs evaluated into `bh_types.Block` for Native encoding into arbitrary ClickHouse tables.
+  - Configurable atomic per-row error policies (`drop_row` or `default_value`).
+- **Durable multi-route FIFO `fsync` disk spool (`bs_spool.MultiSpool`)**
+  - Isolated per-route spool subdirectories sharing a global byte quota (with optional per-route sub-quota) and atomic all-or-nothing multi-route reservation/commit before returning HTTP `200` (`503` when full, `413` when oversized).
+  - Round-robin delivery workers apply per-route exponential backoff so a failing destination route never blocks healthy routes; segment unlinking runs outside the spool mutex with deferred-unlink retry.
+
 ### Direct ClickHouse Integration (`bs_clickhouse`)
 
 - Direct ClickHouse **`Native`** (`encode_native_batch` / `encode_native_log_batch`, O(1) `LowCardinality` dictionary remapping) and **`RowBinary`** encoders targeting standard 12-column `otel_metrics_gauge` and 15-column `otel_logs` v2 schemas (`TimestampTime` populated by ClickHouse default).
+- Typed OTLP metric table encoders (`otel_metrics_gauge`, `otel_metrics_sum`, `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, `otel_metrics_summary`) plus generic arbitrary-schema `Native` encoding from `bh_types.Block` projections.
 - Exact-sized `zstd` (`Content-Encoding: zstd`) or ClickHouse native block framing (`bh_codec` LZ4 + CityHash128) over pooled keep-alive HTTP/HTTPS connections (`pkg/http` + `pkg/http/tls`).
 - Configurable `async_insert` and `wait_for_async_insert`.
 
 ### Observability
 
 - Native Prometheus `/metrics` endpoint (`pkg/metrics`) exposing received/written/failed counters, queue/spool bytes and segments, batch sizes, and ClickHouse flush latency histograms.
-- `/healthz` and `/readyz` probes on both binaries.
+- `/healthz` and `/readyz` probes on all three binaries.
 
 ---
 
@@ -171,15 +196,19 @@ The key takeaway is methodological: **good systems engineering still comes down 
 
 | Path | Description |
 |---|---|
-| `packages/bs_core` | Shared columnar `SampleBatch` and `LogBatch`, interned `StringPool`, `Sink` trait, error and stats types (`caps: []`). |
+| `packages/bs_core` | Shared columnar `SampleBatch`, `LogBatch`, and typed `MetricBatch` (`Gauge`, `Sum`, `Histogram`, `ExponentialHistogram`, `Summary`), interned `StringPool`, `Sink` trait, error and stats types (`caps: []`). |
 | `packages/bs_prw` | Prometheus Remote Write 2.0 Snappy + Protobuf decoder (`caps: []`). |
-| `packages/bs_otel` | CRI container log tailer, Kubernetes pod metadata enricher, `journald` JSON receiver, and OTLP/HTTP `/v1/logs` protobuf decoder. |
-| `packages/bs_spool` | Durable, crash-safe FIFO disk spool with atomic `fsync` segments and bounded byte quota. |
+| `packages/bs_otel` | CRI container log tailer, Kubernetes pod metadata enricher, `journald` JSON receiver, OTLP/HTTP `/v1/logs` protobuf decoder, and OTLP/gRPC + OTLP/HTTP `/v1/metrics` protobuf decoder. |
+| `packages/bs_transform` | Declarative metric filtering, renames, compiled attribute rules, and transactional stateful cumulative-to-delta converter (`BSD1` checkpoints) for `MetricBatch` (`caps: []`). |
+| `packages/bs_projection` | Schema-driven projection of typed `MetricBatch` rows into arbitrary ClickHouse `bh_types.Block` tables with TOML column expressions and atomic error policies (`caps: []`). |
+| `packages/bs_spool` | Durable, crash-safe FIFO disk spool (`Spool` and multi-route `MultiSpool`) with atomic `fsync` segments, shared global quota, and optional per-route sub-quotas. |
 | `packages/bs_pipeline` | Batcher, bounded channel queue, worker pool, retry loop, and Prometheus metrics. |
-| `packages/bs_clickhouse` | ClickHouse HTTP destination (`Native` + `RowBinary`, `zstd` / `bh_codec` LZ4) for `otel_metrics_gauge` and `otel_logs` v2. |
+| `packages/bs_clickhouse` | ClickHouse HTTP destination (`Native` + `RowBinary`, `zstd` / `bh_codec` LZ4) for `otel_metrics_{gauge,sum,histogram,exponential_histogram,summary}`, `otel_logs` v2, and arbitrary-schema `bh_types.Block` projections. |
 | `apps/bloodstream-prw` | Prometheus Remote Write 2.0 metrics writer (`ghcr.io/jkaflik/bloodstream-prw`, legacy alias `ghcr.io/jkaflik/bloodstream`). |
 | `apps/bloodstream-otel` | OpenTelemetry log agent & OTLP/HTTP receiver (`ghcr.io/jkaflik/bloodstream-otel`). |
-| `tools/bs_chaos` | Deterministic PRW 2.0 fuzz, backpressure, and live load/chaos driver. |
+| `apps/bloodstream-metrics` | Programmable OTLP/gRPC (`:4317`) and OTLP/HTTP (`:4318` `/v1/metrics`) ingestion engine (`ghcr.io/jkaflik/bloodstream-metrics`). |
+| `config.metrics.example.toml` | Example TOML configuration for `bloodstream-metrics` (server, spool, ClickHouse tables, `[[pipeline]]` transforms, delta conversion, and projection). |
+| `tools/bs_chaos` | Deterministic PRW 2.0, OTLP/HTTP (`--mode otlp-metrics`), and OTLP/gRPC (`--mode otlp-grpc`) fuzz, backpressure, and live load/chaos driver. |
 
 ---
 
@@ -252,6 +281,36 @@ Configured entirely via environment variables.
 - **Kubernetes DaemonSet (node log collector):** Mount `/var/log/pods` (`readOnly`), host `/` at `/host` (`readOnly`, for `chroot /host /usr/bin/journalctl`), a persistent `hostPath` at `BLOODSTREAM_STATE_DIR`, inject `K8S_NODE_NAME` from `spec.nodeName`, and grant a ServiceAccount `pods: get, list, watch` RBAC.
 - **Standalone OTLP/HTTP receiver (non-root):** Set `BLOODSTREAM_FILELOG_ENABLED=false`, `BLOODSTREAM_JOURNALD_ENABLED=false`, `BLOODSTREAM_K8S_ENABLED=false`, mount a writable volume at `BLOODSTREAM_STATE_DIR`, and run as an unprivileged user.
 
+### `bloodstream-metrics`
+
+Reads an optional TOML configuration file (`--config path/to/config.toml` or `BLOODSTREAM_CONFIG`) and allows overriding runtime settings via `BLOODSTREAM_*` environment variables (recommended for secrets). See [`config.metrics.example.toml`](config.metrics.example.toml) for a full example covering `[server]`, `[spool]`, `[clickhouse]`, and declarative `[[pipeline]]` sections (`[pipeline.filter]`, `[[pipeline.rename]]`, `[[pipeline.attr_rule]]`, `[pipeline.delta]`, `[pipeline.projection]`, and `[[pipeline.projection.column]]`).
+
+| Variable | Default | Description |
+|---|---|---|
+| `BLOODSTREAM_CONFIG` | `""` | Path to TOML configuration file (overridden by `--config <path>`). |
+| `BLOODSTREAM_LISTEN_ADDR` | `0.0.0.0` | IPv4 listen address (`[server].addr`). |
+| `BLOODSTREAM_LISTEN_PORT` | `4318` | HTTP listen port (`POST /v1/metrics`, `/metrics`, `/healthz`, `/readyz`; `[server].port`). |
+| `BLOODSTREAM_GRPC_ENABLED` | `true` | Enable the OTLP/gRPC `MetricsService.Export` listener (`[server].grpc_enabled`). |
+| `BLOODSTREAM_GRPC_PORT` | `4317` | OTLP/gRPC listen port (must differ from `port`; `[server].grpc_port`). |
+| `BLOODSTREAM_GRPC_MAX_CONNS` | `128` | Maximum concurrent OTLP/gRPC connections (`1..=4096`; `[server].grpc_max_conns`). |
+| `BLOODSTREAM_MAX_BODY_BYTES` | `16777216` | Maximum request body size in bytes (`1024..=67108864`; `[server].max_body_bytes`). |
+| `BLOODSTREAM_DRAIN_MS` | `10000` | Graceful shutdown drain budget in milliseconds (`[server].drain_ms`). |
+| `BLOODSTREAM_STATE_DIR` | `/var/lib/bloodstream-metrics` | Persistent directory for multi-route disk spool segments and delta checkpoints (`[spool].state_dir`). |
+| `BLOODSTREAM_SPOOL_MAX_BYTES` | `536870912` | Shared global durable disk spool quota in bytes (512 MiB default; `[spool].max_bytes`). |
+| `BLOODSTREAM_SPOOL_PER_ROUTE_MAX_BYTES` | `0` | Optional per-route spool byte cap (`0` shares the global `max_bytes`; `[spool].per_route_max_bytes`). |
+| `BLOODSTREAM_CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP/HTTPS endpoint URL (`[clickhouse].url`). |
+| `BLOODSTREAM_CLICKHOUSE_DATABASE` | `default` | Target ClickHouse database (`[clickhouse].database`). |
+| `BLOODSTREAM_CLICKHOUSE_USER` | `default` | ClickHouse username (`X-ClickHouse-User`; `[clickhouse].username`). |
+| `BLOODSTREAM_CLICKHOUSE_PASSWORD` | `""` | ClickHouse password (`X-ClickHouse-Key`; `[clickhouse].password`). |
+| `BLOODSTREAM_CLICKHOUSE_COMPRESSION` | `zstd` | Request compression: `zstd`, `lz4`, or `none` (`[clickhouse].compression`). |
+| `BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT` | `true` | Send `async_insert=1` query parameter (`[clickhouse].async_insert`). |
+| `BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT` | `true` | Send `wait_for_async_insert=1` (`[clickhouse].wait_for_async_insert`). |
+| `BLOODSTREAM_TIMEOUT_MS` | `15000` | Per-request ClickHouse HTTP timeout in milliseconds (`[clickhouse].timeout_ms`). |
+| `BLOODSTREAM_ALLOW_PRIVATE_IPS` | `false` | Allow RFC1918 / loopback destination IPs (required for local ClickHouse; `[clickhouse].allow_private_ips`). |
+| `BLOODSTREAM_WORKERS` | `2` | Concurrent round-robin ClickHouse spool delivery workers (`1..=64`; `[clickhouse].workers`). |
+
+Default typed OTel table names are configured under `[clickhouse]` in TOML (`otel_gauge_table = "otel_metrics_gauge"`, `otel_sum_table = "otel_metrics_sum"`, `otel_histogram_table = "otel_metrics_histogram"`, `otel_exp_histogram_table = "otel_metrics_exponential_histogram"`, `otel_summary_table = "otel_metrics_summary"`). When `allow_private_ips` is `false`, `clickhouse.url` must not target loopback addresses and must use `https://` whenever `password` is set.
+
 ---
 
 ## Building and Running
@@ -276,6 +335,28 @@ BLOODSTREAM_K8S_ENABLED=false \
 BLOODSTREAM_ALLOW_PRIVATE_IPS=true \
 BLOODSTREAM_STATE_DIR=/tmp/bloodstream-otel \
   ./bloodstream-otel
+
+# Build OTLP/gRPC & OTLP/HTTP metrics ingestion engine
+blood build bloodstream_metrics.main --release -o bloodstream-metrics
+BLOODSTREAM_ALLOW_PRIVATE_IPS=true \
+BLOODSTREAM_STATE_DIR=/tmp/bloodstream-metrics \
+  ./bloodstream-metrics --config config.metrics.example.toml
+```
+
+### Chaos & Integration Testing
+
+```sh
+# Build and run the live OTLP/HTTP metrics chaos driver (valid + hostile payloads)
+blood build bs_chaos.main --release -o bs_chaos
+./bs_chaos --mode otlp-metrics --url http://127.0.0.1:4318/v1/metrics \
+  --workers 4 --requests 200 --fault-pct 25
+
+# Run the live OTLP/gRPC metrics chaos driver (:4317)
+./bs_chaos --mode otlp-grpc --url http://127.0.0.1:4317 \
+  --workers 6 --requests 150 --fault-pct 30
+
+# Run the real ClickHouse container E2E, chaos, and SIGKILL crash-recovery suite (5 scenarios)
+./tests/integration/run_clickhouse_e2e.sh
 ```
 
 ### Docker
@@ -297,6 +378,15 @@ docker run --rm -p 4318:4318 \
   -e BLOODSTREAM_CLICKHOUSE_USER=otel \
   -e BLOODSTREAM_CLICKHOUSE_PASSWORD=secret \
   ghcr.io/jkaflik/bloodstream-otel:latest
+
+# Programmable OTLP/gRPC & OTLP/HTTP metrics ingestion engine
+docker run --rm -p 4317:4317 -p 4318:4318 \
+  -v "$PWD/config.metrics.example.toml:/etc/bloodstream/config.toml:ro" \
+  -e BLOODSTREAM_CONFIG=/etc/bloodstream/config.toml \
+  -e BLOODSTREAM_CLICKHOUSE_URL=https://your-clickhouse-host:8443 \
+  -e BLOODSTREAM_CLICKHOUSE_USER=otel \
+  -e BLOODSTREAM_CLICKHOUSE_PASSWORD=secret \
+  ghcr.io/jkaflik/bloodstream-metrics:latest
 ```
 
 ---

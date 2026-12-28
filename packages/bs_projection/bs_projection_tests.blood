@@ -1,0 +1,1164 @@
+namespace bs_projection
+
+priv fn check_expr_ok(src: str, expected: ColumnExpr) {
+    let got = parse_column_expr(src) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert got == expected
+}
+
+priv fn check_expr_err(src: str, want_substr: str) {
+    let res = try parse_column_expr(src)
+    match res {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => {
+            assert msg.contains(want_substr)
+        }
+    }
+}
+
+priv fn check_compile_err(spec: ProjectionSpec, want_substr: str) {
+    let res = try CompiledProjection.compile(spec)
+    match res {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => {
+            assert msg.contains(want_substr)
+        }
+    }
+}
+
+priv fn read_str_col(col: bh_types.ColumnData, row: u64) -> str {
+    match col {
+        .String(sc) => std.text.from_utf8_lossy(sc.get_view(row))
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn read_lc_str_col(col: bh_types.ColumnData, row: u64) -> str {
+    match col {
+        .LowCardinality(lc) => {
+            match lc.get_field(row) {
+                .String(s) => s
+                _ => {
+                    assert false
+                    ""
+                }
+            }
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn read_arr_str_row(col: bh_types.ColumnData, row: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    match col {
+        .Array(ac) => {
+            match ac.get_field(row) {
+                .Array(items) => {
+                    for item in items {
+                        match item {
+                            .String(s) => out.push(s.clone())
+                            _ => assert false
+                        }
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    out
+}
+
+priv fn read_map_str_row(col: bh_types.ColumnData, row: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match col {
+        .Map(mc) => {
+            match mc.get_field(row) {
+                .Map(entries) => {
+                    for entry in entries {
+                        let (k, v) = entry
+                        match (k, v) {
+                            (.String(ks), .String(vs)) => out.push((ks.clone(), vs.clone()))
+                            _ => assert false
+                        }
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    out
+}
+
+priv fn read_block_col(block: bh_types.Block, name: str) -> bh_types.ColumnData {
+    let .Some(idx) = block.column_index(name) else {
+        assert false
+        return .Nothing(0u64)
+    }
+    block.columns[idx].data.clone_data()
+}
+
+test "parse_column_expr handles all builtins" {
+    check_expr_ok("metric_name()", .MetricName)
+    check_expr_ok("metric_type()", .MetricType)
+    check_expr_ok("metric_kind_short()", .MetricTypeCounterOrGauge)
+    check_expr_ok("description()", .Description)
+    check_expr_ok("unit()", .Unit)
+    check_expr_ok("service_name()", .ServiceName)
+    check_expr_ok("scope_name()", .ScopeName)
+    check_expr_ok("scope_version()", .ScopeVersion)
+    check_expr_ok("timestamp_ns()", .TimestampNs)
+    check_expr_ok("timestamp_sec()", .TimestampSec)
+    check_expr_ok("start_timestamp_ns()", .StartTimestampNs)
+    check_expr_ok("start_timestamp_sec()", .StartTimestampSec)
+    check_expr_ok("value()", .ValueFloat64)
+    check_expr_ok("value_int()", .ValueInt64)
+    check_expr_ok("flags()", .Flags)
+    check_expr_ok("temporality()", .Temporality)
+    check_expr_ok("is_monotonic()", .IsMonotonic)
+    check_expr_ok("labels_map()", .LabelsMap)
+    check_expr_ok("label_keys()", .LabelKeys)
+    check_expr_ok("label_values()", .LabelValues)
+    check_expr_ok("resource_attrs()", .ResourceAttrsMap)
+    check_expr_ok("datapoint_attrs()", .DatapointAttrsMap)
+    check_expr_ok("scope_attrs()", .ScopeAttrsMap)
+}
+
+test "parse_column_expr handles attributes, literals, and nesting" {
+    check_expr_ok("attr.foo.bar", .Attr("foo.bar"))
+    check_expr_ok("resource.k8s.pod.name", .ResourceAttr("k8s.pod.name"))
+    check_expr_ok("scope.otel.library", .ScopeAttr("otel.library"))
+    check_expr_ok("any_attr.tenant-id", .AnyAttr("tenant-id"))
+    check_expr_ok("'hello'", .LiteralStr("hello"))
+    check_expr_ok("\"hi\\nthere\"", .LiteralStr("hi\nthere"))
+    check_expr_ok("42", .LiteralInt(42i64))
+    check_expr_ok("-7", .LiteralInt(-7i64))
+    check_expr_ok("3.25", .LiteralFloat(3.25))
+    check_expr_ok("true", .LiteralBool(true))
+    check_expr_ok("false", .LiteralBool(false))
+
+    let nested = parse_column_expr("  uuid( coalesce( attr.id , resource.id , 'fallback' ) )  ") catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let expected: ColumnExpr = .Uuid(std.Box.new(.Coalesce([
+        .Attr("id"),
+        .ResourceAttr("id"),
+        .LiteralStr("fallback"),
+    ])))
+    assert nested == expected
+}
+
+test "parse_column_expr rejects malformed expressions" {
+    check_expr_err("", "unexpected end")
+    check_expr_err("   ", "unexpected end")
+    check_expr_err("'unterminated", "unterminated string")
+    check_expr_err("unknown_fn()", "unknown function")
+    check_expr_err("metric_name(1)", "expected ')'")
+    check_expr_err("uuid()", "exactly 1 argument")
+    check_expr_err("uuid(attr.a, attr.b)", "exactly 1 argument")
+    check_expr_err("coalesce()", "at least 1 argument")
+    check_expr_err("foo.bar", "unknown attribute prefix")
+    check_expr_err("attr..bad", "cannot start or end with '.'")
+    check_expr_err("attr.a..b", "empty segment")
+    check_expr_err("attr.bad.", "cannot start or end with '.'")
+    check_expr_err("metric_name() extra", "unexpected trailing input")
+    check_expr_err("bare_name", "unknown identifier")
+}
+
+test "CompiledProjection.compile validates identifiers, types, duplicates, and shapes" {
+    let bad_db = ProjectionSpec {
+        name: "bad-db"
+        database: "1invalid"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "name", ch_type: "String", expr: "metric_name()" }]
+    }
+    check_compile_err(bad_db, "must start with ASCII letter or '_'")
+
+    let bad_table = ProjectionSpec {
+        name: "bad-table"
+        database: "default"
+        table: "bad-table-name"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "name", ch_type: "String", expr: "metric_name()" }]
+    }
+    check_compile_err(bad_table, "invalid character")
+
+    let empty_cols = ProjectionSpec {
+        name: "empty"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: []
+    }
+    check_compile_err(empty_cols, "at least one column")
+
+    let dup_cols = ProjectionSpec {
+        name: "dup"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [
+            ColumnSpec { name: "m", ch_type: "String", expr: "metric_name()" },
+            ColumnSpec { name: "m", ch_type: "String", expr: "service_name()" },
+        ]
+    }
+    check_compile_err(dup_cols, "duplicate column name")
+
+    let bad_type = ProjectionSpec {
+        name: "bad-type"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "x", ch_type: "NotAType", expr: "metric_name()" }]
+    }
+    check_compile_err(bad_type, "invalid ClickHouse type")
+
+    let unsupported_type = ProjectionSpec {
+        name: "unsup"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "x", ch_type: "Array(Int64)", expr: "label_keys()" }]
+    }
+    check_compile_err(unsupported_type, "unsupported projection target type")
+
+    let bad_wildcard = ProjectionSpec {
+        name: "wild"
+        database: "default"
+        table: "metrics"
+        match_metrics: ["app.*.total"]
+        match_kinds: []
+        columns: [ColumnSpec { name: "m", ch_type: "String", expr: "metric_name()" }]
+    }
+    check_compile_err(bad_wildcard, "only allowed at the end")
+
+    let bad_shape = ProjectionSpec {
+        name: "shape"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "m", ch_type: "Map(String, String)", expr: "metric_name()" }]
+    }
+    check_compile_err(bad_shape, "requires a map expression")
+}
+
+priv fn make_sample_batch() -> bs_core.MetricBatch {
+    let b = bs_core.MetricBatch.new()
+    // Row 0: monotonic Sum, UUID in datapoint attr, overrides res "env"
+    b.push_number_i64(
+        bs_core.MetricRowMeta {
+            metric_name: "app.bytes_sent"
+            description: "Total bytes sent"
+            unit: "By"
+            service_name: "gateway"
+            scope_name: "meter"
+            scope_version: "1.0"
+            kind: .Sum
+            temporality: .Cumulative
+            is_monotonic: true
+            start_time_ns: 1_700_000_000_000_000_000i64
+            time_ns: 1_700_000_010_123_456_789i64
+            flags: 3u32
+        },
+        1024i64,
+        ["env", "region"],
+        ["prod-res", "us-east"],
+        ["scope_tag"],
+        ["s1"],
+        ["entity_id", "env", "proto"],
+        ["11111111-2222-3333-4444-555555555555", "prod-dp", "tcp"],
+    )
+    // Row 1: Gauge, UUID falls back to resource attr
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: "app.bytes_inflight"
+            service_name: "gateway"
+            scope_name: "meter"
+            scope_version: "1.0"
+            kind: .Gauge
+            temporality: .Unspecified
+            is_monotonic: false
+            start_time_ns: 0i64
+            time_ns: 1_700_000_020_000_000_500i64
+            flags: 0u32
+        },
+        42.5,
+        ["entity_id", "env"],
+        ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "staging"],
+        ["owner"],
+        ["team-a"],
+        ["worker"],
+        ["w1"],
+    )
+    // Row 2: non-matching metric name (filtered out by match_metrics)
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: "sys.cpu_usage"
+            service_name: "gateway"
+            kind: .Gauge
+            time_ns: 1_700_000_030_000_000_000i64
+        },
+        0.75,
+        ["env"],
+        ["prod"],
+        [],
+        [],
+        [],
+        [],
+    )
+    b
+}
+
+test "CompiledProjection projects mixed MetricBatch into full structured schema" {
+    let spec = ProjectionSpec {
+        name: "structured-metrics"
+        database: "analytics"
+        table: "custom_metrics"
+        match_metrics: ["app.bytes_*"]
+        match_kinds: [.Sum, .Gauge]
+        on_error: .DropRow
+        columns: [
+            ColumnSpec { name: "event_time", ch_type: "DateTime", expr: "timestamp_sec()" },
+            ColumnSpec { name: "event_ts_ns", ch_type: "DateTime64(9)", expr: "timestamp_ns()" },
+            ColumnSpec { name: "entity_id", ch_type: "UUID", expr: "uuid(coalesce(attr.entity_id, resource.entity_id))" },
+            ColumnSpec { name: "metric_name", ch_type: "LowCardinality(String)", expr: "metric_name()" },
+            ColumnSpec { name: "kind_short", ch_type: "LowCardinality(String)", expr: "metric_kind_short()" },
+            ColumnSpec { name: "val_f64", ch_type: "Float64", expr: "value()" },
+            ColumnSpec { name: "val_i64", ch_type: "Int64", expr: "value_int()" },
+            ColumnSpec { name: "label_keys", ch_type: "Array(LowCardinality(String))", expr: "label_keys()" },
+            ColumnSpec { name: "label_vals", ch_type: "Array(LowCardinality(String))", expr: "label_values()" },
+            ColumnSpec { name: "labels", ch_type: "Map(LowCardinality(String), String)", expr: "labels_map()" },
+            ColumnSpec { name: "temporality", ch_type: "Int32", expr: "temporality()" },
+            ColumnSpec { name: "monotonic", ch_type: "Bool", expr: "is_monotonic()" },
+            ColumnSpec { name: "flags", ch_type: "UInt32", expr: "flags()" },
+            ColumnSpec { name: "owner_tag", ch_type: "String", expr: "any_attr.owner" },
+        ]
+    }
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert proj.name() == "structured-metrics"
+    assert proj.database() == "analytics"
+    assert proj.table() == "custom_metrics"
+    assert proj.column_names().len() == 14u64
+
+    let batch = make_sample_batch()
+    let (block, stats) = proj.project(batch)
+    assert stats.matched_rows == 2u64
+    assert stats.projected_rows == 2u64
+    assert stats.dropped_error_rows == 0u64
+    assert block.rows == 2u64
+
+    // Every output column must match block.rows.
+    for col in block.columns {
+        assert col.data.len() == block.rows
+    }
+
+    let dt_col = read_block_col(block, "event_time")
+    match dt_col {
+        .DateTime(vs) => {
+            assert vs[0u64] == 1_700_000_010u32
+            assert vs[1u64] == 1_700_000_020u32
+        }
+        _ => assert false
+    }
+
+    let dt64_col = read_block_col(block, "event_ts_ns")
+    match dt64_col {
+        .DateTime64 { values, scale, tz: _ } => {
+            assert scale == 9u8
+            assert values[0u64] == 1_700_000_010_123_456_789i64
+            assert values[1u64] == 1_700_000_020_000_000_500i64
+        }
+        _ => assert false
+    }
+
+    let uuid_col = read_block_col(block, "entity_id")
+    match uuid_col {
+        .UUID(us) => {
+            assert bh_types.format_uuid(us[0u64]) == "11111111-2222-3333-4444-555555555555"
+            assert bh_types.format_uuid(us[1u64]) == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        }
+        _ => assert false
+    }
+
+    let name_col = read_block_col(block, "metric_name")
+    assert read_lc_str_col(name_col, 0u64) == "app.bytes_sent"
+    assert read_lc_str_col(name_col, 1u64) == "app.bytes_inflight"
+
+    let kind_col = read_block_col(block, "kind_short")
+    assert read_lc_str_col(kind_col, 0u64) == "counter"
+    assert read_lc_str_col(kind_col, 1u64) == "gauge"
+
+    let f64_col = read_block_col(block, "val_f64")
+    match f64_col {
+        .Float64(vs) => {
+            assert vs[0u64] == 1024.0
+            assert vs[1u64] == 42.5
+        }
+        _ => assert false
+    }
+
+    let i64_col = read_block_col(block, "val_i64")
+    match i64_col {
+        .Int64(vs) => {
+            assert vs[0u64] == 1024i64
+            assert vs[1u64] == 42i64
+        }
+        _ => assert false
+    }
+
+    // Verify aligned label_keys / label_values and datapoint overriding resource on "env".
+    let keys_col = read_block_col(block, "label_keys")
+    let vals_col = read_block_col(block, "label_vals")
+    let k0 = read_arr_str_row(keys_col, 0u64)
+    let v0 = read_arr_str_row(vals_col, 0u64)
+    assert k0.len() == v0.len()
+    assert k0.len() == 4u64
+    assert k0 == ["env", "region", "entity_id", "proto"]
+    assert v0 == ["prod-dp", "us-east", "11111111-2222-3333-4444-555555555555", "tcp"]
+
+    // Verify labels_map matches label_keys/label_values in exact same order and deduplicates keys.
+    let map_col = read_block_col(block, "labels")
+    let m0 = read_map_str_row(map_col, 0u64)
+    assert m0.len() == 4u64
+    assert m0[0u64] == ("env", "prod-dp")
+    assert m0[1u64] == ("region", "us-east")
+    assert m0[2u64] == ("entity_id", "11111111-2222-3333-4444-555555555555")
+    assert m0[3u64] == ("proto", "tcp")
+    match map_col {
+        .Map(mc) => {
+            match std.Box.view(mc.keys) {
+                .LowCardinality(lc) => {
+                    // dict contains "" + env, region, entity_id, proto, worker (5 unique keys + "")
+                    assert lc.indices.len() == 7u64
+                    assert std.Box.view(lc.dict).len() == 6u64
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+
+    let temp_col = read_block_col(block, "temporality")
+    match temp_col {
+        .Int32(vs) => {
+            assert vs[0u64] == 2i32
+            assert vs[1u64] == 0i32
+        }
+        _ => assert false
+    }
+
+    let mono_col = read_block_col(block, "monotonic")
+    match mono_col {
+        .Bool(vs) => {
+            assert vs[0u64] == 1u8
+            assert vs[1u64] == 0u8
+        }
+        _ => assert false
+    }
+
+    let owner_col = read_block_col(block, "owner_tag")
+    assert read_str_col(owner_col, 0u64) == ""
+    assert read_str_col(owner_col, 1u64) == "team-a"
+}
+
+test "RowErrorPolicy DropRow drops entire row atomically without corrupting columns" {
+    let spec = ProjectionSpec {
+        name: "drop-test"
+        database: "default"
+        table: "events"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DropRow
+        columns: [
+            ColumnSpec { name: "metric", ch_type: "LowCardinality(String)", expr: "metric_name()" },
+            ColumnSpec { name: "val", ch_type: "Float64", expr: "value()" },
+            ColumnSpec { name: "id", ch_type: "UUID", expr: "uuid(attr.id)" },
+        ]
+    }
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "ok_first", kind: .Gauge },
+        1.0,
+        [], [], [], [],
+        ["id"], ["11111111-1111-1111-1111-111111111111"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "bad_uuid_row", kind: .Gauge },
+        2.0,
+        [], [], [], [],
+        ["id"], ["not-a-uuid"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "ok_last", kind: .Gauge },
+        3.0,
+        [], [], [], [],
+        ["id"], ["22222222-2222-2222-2222-222222222222"],
+    )
+
+    let (block, stats) = proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 3u64, projected_rows: 2u64, dropped_error_rows: 1u64 }
+    assert block.rows == 2u64
+    for col in block.columns {
+        assert col.data.len() == 2u64
+    }
+    let mcol = read_block_col(block, "metric")
+    assert read_lc_str_col(mcol, 0u64) == "ok_first"
+    assert read_lc_str_col(mcol, 1u64) == "ok_last"
+    // Dropped row's metric name must not pollute the LowCardinality dictionary.
+    match mcol {
+        .LowCardinality(lc) => assert std.Box.view(lc.dict).len() == 3u64
+        _ => assert false
+    }
+}
+
+test "RowErrorPolicy DefaultValue emits zero UUID on failure" {
+    let spec = ProjectionSpec {
+        name: "default-test"
+        database: "default"
+        table: "events"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DefaultValue
+        columns: [
+            ColumnSpec { name: "metric", ch_type: "String", expr: "metric_name()" },
+            ColumnSpec { name: "id", ch_type: "UUID", expr: "uuid(attr.id)" },
+        ]
+    }
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "bad_uuid_row", kind: .Gauge },
+        1.0,
+        [], [], [], [],
+        ["id"], ["invalid"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "good_row", kind: .Gauge },
+        2.0,
+        [], [], [], [],
+        ["id"], ["33333333-3333-3333-3333-333333333333"],
+    )
+
+    let (block, stats) = proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 2u64, projected_rows: 2u64, dropped_error_rows: 0u64 }
+    assert block.rows == 2u64
+
+    let mcol = read_block_col(block, "metric")
+    assert read_str_col(mcol, 0u64) == "bad_uuid_row"
+    assert read_str_col(mcol, 1u64) == "good_row"
+
+    let ucol = read_block_col(block, "id")
+    match ucol {
+        .UUID(us) => {
+            assert bh_types.format_uuid(us[0u64]) == "00000000-0000-0000-0000-000000000000"
+            assert bh_types.format_uuid(us[1u64]) == "33333333-3333-3333-3333-333333333333"
+        }
+        _ => assert false
+    }
+}
+
+test "parse_projection_toml parses and compiles config end-to-end" {
+    let raw = """
+name = "structured-metrics"
+database = "default"
+table = "custom_metrics"
+on_error = "default_value"
+match_metrics = ["app.bytes_*"]
+match_kinds = ["sum", "gauge"]
+
+[[column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[column]]
+name = "entity_id"
+type = "UUID"
+expr = "uuid(coalesce(attr.entity_id, resource.entity_id))"
+
+[[column]]
+name = "metric"
+type = "LowCardinality(String)"
+expr = "metric_name()"
+"""
+    let doc = toml.parse(raw) catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let spec = parse_projection_toml(doc) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert spec.name == "structured-metrics"
+    assert spec.database == "default"
+    assert spec.table == "custom_metrics"
+    assert spec.on_error == .DefaultValue
+    assert spec.match_metrics == ["app.bytes_*"]
+    assert spec.match_kinds == [.Sum, .Gauge]
+    assert spec.columns.len() == 3u64
+
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let b = make_sample_batch()
+    let (block, stats) = proj.project(b)
+    assert stats.projected_rows == 2u64
+    assert block.rows == 2u64
+    assert block.columns.len() == 3u64
+}
+
+test "parse_projection_toml reports errors on invalid config" {
+    let bad_policy = toml.parse("""
+name = "bad"
+database = "default"
+table = "t"
+on_error = "explode"
+
+[[column]]
+name = "x"
+type = "String"
+expr = "metric_name()"
+""") catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let res = try parse_projection_toml(bad_policy)
+    match res {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => assert msg.contains("invalid on_error policy")
+    }
+
+    let bad_kind = toml.parse("""
+name = "bad"
+database = "default"
+table = "t"
+match_kinds = ["counter"]
+
+[[column]]
+name = "x"
+type = "String"
+expr = "metric_name()"
+""") catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let res2 = try parse_projection_toml(bad_kind)
+    match res2 {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => assert msg.contains("invalid match_kinds entry")
+    }
+}
+
+test "CompiledProjection covers non-monotonic sum, DateTime64(3), scalar casts, and separate attr maps" {
+    let spec = ProjectionSpec {
+        name: "extra-types"
+        database: "default"
+        table: "extra_metrics"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DropRow
+        columns: [
+            ColumnSpec { name: "ts_ms", ch_type: "DateTime64(3)", expr: "timestamp_ns()" },
+            ColumnSpec { name: "mtype", ch_type: "String", expr: "metric_type()" },
+            ColumnSpec { name: "kind_short", ch_type: "String", expr: "metric_kind_short()" },
+            ColumnSpec { name: "v_f32", ch_type: "Float32", expr: "value()" },
+            ColumnSpec { name: "v_u64", ch_type: "UInt64", expr: "value_int()" },
+            ColumnSpec { name: "v_u8", ch_type: "UInt8", expr: "flags()" },
+            ColumnSpec { name: "keys_plain", ch_type: "Array(String)", expr: "label_keys()" },
+            ColumnSpec { name: "res_map", ch_type: "Map(String, String)", expr: "resource_attrs()" },
+            ColumnSpec { name: "dp_map", ch_type: "Map(String, String)", expr: "datapoint_attrs()" },
+            ColumnSpec { name: "scope_map", ch_type: "Map(String, String)", expr: "scope_attrs()" },
+        ]
+    }
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let b = bs_core.MetricBatch.new()
+    b.push_number_i64(
+        bs_core.MetricRowMeta {
+            metric_name: "queue.depth"
+            kind: .Sum
+            is_monotonic: false
+            time_ns: 1_700_000_010_987_654_321i64
+            flags: 5u32
+        },
+        77i64,
+        ["r1"], ["rv1"],
+        ["s1"], ["sv1"],
+        ["d1"], ["dv1"],
+    )
+    let (block, stats) = proj.project(b)
+    assert stats.projected_rows == 1u64
+    assert block.rows == 1u64
+
+    match read_block_col(block, "ts_ms") {
+        .DateTime64 { values, scale, tz: _ } => {
+            assert scale == 3u8
+            assert values[0u64] == 1_700_000_010_987i64
+        }
+        _ => assert false
+    }
+    assert read_str_col(read_block_col(block, "mtype"), 0u64) == "sum"
+    assert read_str_col(read_block_col(block, "kind_short"), 0u64) == "gauge"
+    match read_block_col(block, "v_f32") {
+        .Float32(vs) => assert vs[0u64] == 77.0
+        _ => assert false
+    }
+    match read_block_col(block, "v_u64") {
+        .UInt64(vs) => assert vs[0u64] == 77u64
+        _ => assert false
+    }
+    match read_block_col(block, "v_u8") {
+        .UInt8(vs) => assert vs[0u64] == 5u8
+        _ => assert false
+    }
+    assert read_arr_str_row(read_block_col(block, "keys_plain"), 0u64) == ["r1", "d1"]
+    assert read_map_str_row(read_block_col(block, "res_map"), 0u64) == [("r1", "rv1")]
+    assert read_map_str_row(read_block_col(block, "dp_map"), 0u64) == [("d1", "dv1")]
+    assert read_map_str_row(read_block_col(block, "scope_map"), 0u64) == [("s1", "sv1")]
+}
+
+test "CompiledProjection.compile rejects nested non-scalar expressions and unsafe DateTime64 timezones" {
+    let bad_uuid_map = ProjectionSpec {
+        name: "bad-uuid-map"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "id", ch_type: "UUID", expr: "uuid(labels_map())" }]
+    }
+    check_compile_err(bad_uuid_map, "map expression cannot be used in scalar context")
+
+    let bad_coalesce_arr = ProjectionSpec {
+        name: "bad-coalesce-arr"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "k", ch_type: "String", expr: "coalesce(label_keys(), 'x')" }]
+    }
+    check_compile_err(bad_coalesce_arr, "array expression cannot be used in scalar context")
+
+    let bad_nested = ProjectionSpec {
+        name: "bad-nested"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "id", ch_type: "UUID", expr: "uuid(coalesce(labels_map(), 'x'))" }]
+    }
+    check_compile_err(bad_nested, "map expression cannot be used in scalar context")
+
+    let bad_tz_quote = ProjectionSpec {
+        name: "bad-tz-quote"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "ts", ch_type: "DateTime64(3, 'UTC\"bad')", expr: "timestamp_ns()" }]
+    }
+    check_compile_err(bad_tz_quote, "timezone")
+
+    let bad_tz_backslash = ProjectionSpec {
+        name: "bad-tz-bs"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "ts", ch_type: "DateTime64(3, 'UTC\\bad')", expr: "timestamp_ns()" }]
+    }
+    check_compile_err(bad_tz_backslash, "timezone")
+
+    let bad_tz_ctrl = ProjectionSpec {
+        name: "bad-tz-ctrl"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "ts", ch_type: "DateTime64(3, 'UTC\nbad')", expr: "timestamp_ns()" }]
+    }
+    check_compile_err(bad_tz_ctrl, "timezone")
+
+    match try validate_tz("UTC'evil", "ts") {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => assert msg.contains("invalid character")
+    }
+
+    let ok_tz = ProjectionSpec {
+        name: "ok-tz"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        columns: [ColumnSpec { name: "ts", ch_type: "DateTime64(3, 'America/New_York')", expr: "timestamp_ns()" }]
+    }
+    let _ = CompiledProjection.compile(ok_tz) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+}
+
+test "non-finite and out-of-range float coercions trigger DropRow and DefaultValue cleanly" {
+    let nan = 0.0 / 0.0
+    let pos_inf = 1.0 / 0.0
+    let neg_inf = -1.0 / 0.0
+
+    let drop_spec = ProjectionSpec {
+        name: "float-drop"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DropRow
+        columns: [
+            ColumnSpec { name: "metric", ch_type: "String", expr: "metric_name()" },
+            ColumnSpec { name: "vu64", ch_type: "UInt64", expr: "value()" },
+            ColumnSpec { name: "vi64", ch_type: "Int64", expr: "value()" },
+        ]
+    }
+    let drop_proj = CompiledProjection.compile(drop_spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(bs_core.MetricRowMeta { metric_name: "nan_row", kind: .Gauge }, nan, [], [], [], [], [], [])
+    b.push_number_f64(bs_core.MetricRowMeta { metric_name: "pinf_row", kind: .Gauge }, pos_inf, [], [], [], [], [], [])
+    b.push_number_f64(bs_core.MetricRowMeta { metric_name: "ninf_row", kind: .Gauge }, neg_inf, [], [], [], [], [], [])
+    b.push_number_f64(bs_core.MetricRowMeta { metric_name: "huge_row", kind: .Gauge }, 1.0e20, [], [], [], [], [], [])
+    b.push_number_f64(bs_core.MetricRowMeta { metric_name: "ok_row", kind: .Gauge }, 12.0, [], [], [], [], [], [])
+
+    let (block, stats) = drop_proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 5u64, projected_rows: 1u64, dropped_error_rows: 4u64 }
+    assert block.rows == 1u64
+    assert read_str_col(read_block_col(block, "metric"), 0u64) == "ok_row"
+
+    let default_spec = ProjectionSpec {
+        name: "float-default"
+        database: "default"
+        table: "metrics"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DefaultValue
+        columns: [
+            ColumnSpec { name: "metric", ch_type: "String", expr: "metric_name()" },
+            ColumnSpec { name: "vu64", ch_type: "UInt64", expr: "value()" },
+            ColumnSpec { name: "vi64", ch_type: "Int64", expr: "value()" },
+            ColumnSpec { name: "vu32", ch_type: "UInt32", expr: "value()" },
+            ColumnSpec { name: "vu8", ch_type: "UInt8", expr: "value()" },
+            ColumnSpec { name: "vi32", ch_type: "Int32", expr: "value()" },
+        ]
+    }
+    let default_proj = CompiledProjection.compile(default_spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let (def_block, def_stats) = default_proj.project(b)
+    assert def_stats == ProjectionStats { matched_rows: 5u64, projected_rows: 5u64, dropped_error_rows: 0u64 }
+    match read_block_col(def_block, "vu64") {
+        .UInt64(vs) => {
+            assert vs[0u64] == 0u64
+            assert vs[1u64] == 0u64
+            assert vs[2u64] == 0u64
+            assert vs[3u64] == 0u64
+            assert vs[4u64] == 12u64
+        }
+        _ => assert false
+    }
+    match read_block_col(def_block, "vi64") {
+        .Int64(vs) => {
+            assert vs[0u64] == 0i64
+            assert vs[1u64] == 0i64
+            assert vs[2u64] == 0i64
+            assert vs[3u64] == 0i64
+            assert vs[4u64] == 12i64
+        }
+        _ => assert false
+    }
+    // Check float boundary values for i64::MAX rounding (2^63) and u64::MAX rounding (2^64).
+    match try coerce_i64(.Float(9_223_372_036_854_775_808.0)) {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+    match try coerce_u64(.Float(18_446_744_073_709_551_616.0)) {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+    match try coerce_datetime(.Float(nan)) {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+    match try coerce_datetime64(.Float(pos_inf), 3u8) {
+        .Ok(_) => assert false
+        .Err(_) => ()
+    }
+}
+
+test "u64 overflow to i64 and malformed DateTime suffixes are rejected cleanly" {
+    let i64_max_u64: u64 = 9_223_372_036_854_775_807u64
+    let over_i64_max: u64 = 9_223_372_036_854_775_808u64
+
+    match try coerce_i64(.UInt(i64_max_u64)) {
+        .Ok(v) => assert v == 9_223_372_036_854_775_807i64
+        .Err(_) => assert false
+    }
+    match try coerce_i64(.UInt(over_i64_max)) {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => assert msg.contains("overflows")
+    }
+    match try coerce_datetime64(.UInt(i64_max_u64), 3u8) {
+        .Ok(v) => assert v == 9_223_372_036_854_775_807i64
+        .Err(_) => assert false
+    }
+    match try coerce_datetime64(.UInt(over_i64_max), 3u8) {
+        .Ok(_) => assert false
+        .Err(ProjectionError { msg }) => assert msg.contains("overflows")
+    }
+
+    let dt_spec = ProjectionSpec {
+        name: "dt-strict"
+        database: "default"
+        table: "events"
+        match_metrics: []
+        match_kinds: []
+        on_error: .DropRow
+        columns: [
+            ColumnSpec { name: "metric", ch_type: "String", expr: "metric_name()" },
+            ColumnSpec { name: "ts", ch_type: "DateTime", expr: "attr.ts" },
+        ]
+    }
+    let dt_proj = CompiledProjection.compile(dt_spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "ok_space", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01 00:00:00"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "ok_tz", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01T00:00:00Z"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "ok_date", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "bad_garbage", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01 00:00:00garbage"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "bad_offset", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01 00:00:00+05:30"],
+    )
+    b.push_number_f64(
+        bs_core.MetricRowMeta { metric_name: "bad_space_z", kind: .Gauge },
+        1.0, [], [], [], [], ["ts"], ["2026-01-01 00:00:00Z"],
+    )
+
+    let (block, stats) = dt_proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 6u64, projected_rows: 3u64, dropped_error_rows: 3u64 }
+    assert block.rows == 3u64
+    let mcol = read_block_col(block, "metric")
+    assert read_str_col(mcol, 0u64) == "ok_space"
+    assert read_str_col(mcol, 1u64) == "ok_tz"
+    assert read_str_col(mcol, 2u64) == "ok_date"
+    match read_block_col(block, "ts") {
+        .DateTime(vs) => {
+            assert vs[0u64] == 1_767_225_600u32
+            assert vs[1u64] == 1_767_225_600u32
+            assert vs[2u64] == 1_767_225_600u32
+        }
+        _ => assert false
+    }
+}
+
+test "CompiledProjection projects ExponentialHistogram via TOML match_kinds" {
+    let raw = """
+name = "exp-hist-metrics"
+database = "analytics"
+table = "exp_hist"
+match_kinds = ["exponential_histogram"]
+
+[[column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[column]]
+name = "mtype"
+type = "String"
+expr = "metric_type()"
+
+[[column]]
+name = "kind_short"
+type = "LowCardinality(String)"
+expr = "metric_kind_short()"
+
+[[column]]
+name = "metric_name"
+type = "String"
+expr = "metric_name()"
+
+[[column]]
+name = "env"
+type = "String"
+expr = "resource.env"
+
+[[column]]
+name = "route"
+type = "String"
+expr = "attr.route"
+"""
+    let doc = toml.parse(raw) catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let spec = parse_projection_toml(doc) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert spec.match_kinds == [.ExponentialHistogram]
+
+    let alias_doc = toml.parse("""
+name = "exp-hist-alias"
+database = "analytics"
+table = "exp_hist"
+match_kinds = ["exp_histogram"]
+
+[[column]]
+name = "mtype"
+type = "String"
+expr = "metric_type()"
+""") catch {
+        toml.Error { msg: _, .. } => {
+            assert false
+            return
+        }
+    }
+    let alias_spec = parse_projection_toml(alias_doc) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+    assert alias_spec.match_kinds == [.ExponentialHistogram]
+
+    let proj = CompiledProjection.compile(spec) catch {
+        ProjectionError { msg: _ } => {
+            assert false
+            return
+        }
+    }
+
+    let b = bs_core.MetricBatch.new()
+    b.push_number_f64(
+        bs_core.MetricRowMeta {
+            metric_name: "req.gauge"
+            kind: .Gauge
+            time_ns: 1_700_000_000_000_000_000i64
+        },
+        1.0, ["env"], ["prod"], [], [], ["route"], ["/skip"],
+    )
+    let meta = bs_core.MetricRowMetaIds {
+        metric_name: b.strings.intern("req.duration")
+        kind: .ExponentialHistogram
+        temporality: .Cumulative
+        time_ns: 1_700_000_042_500_000_000i64
+    }
+    let rk: [u32] = [b.strings.intern("env")]
+    let rv: [u32] = [b.strings.intern("prod")]
+    let dk: [u32] = [b.strings.intern("route")]
+    let dv: [u32] = [b.strings.intern("/items")]
+    let data = bs_core.ExpHistogramData {
+        count: 15u64
+        sum: .Some(88.5)
+        min_val: .Some(0.5)
+        max_val: .Some(20.0)
+        scale: 3i32
+        zero_count: 2u64
+        zero_threshold: 0.001
+        pos_offset: 1i32
+        neg_offset: 0i32
+    }
+    b.push_exp_histogram_ids(meta, data, [4u64, 9u64], [], rk, rv, 4u64, [], [], 0u64, dk, dv, 6u64)
+
+    let (block, stats) = proj.project(b)
+    assert stats == ProjectionStats { matched_rows: 1u64, projected_rows: 1u64, dropped_error_rows: 0u64 }
+    assert block.rows == 1u64
+
+    match read_block_col(block, "event_time") {
+        .DateTime(vs) => assert vs[0u64] == 1_700_000_042u32
+        _ => assert false
+    }
+    assert read_str_col(read_block_col(block, "mtype"), 0u64) == "exponential_histogram"
+    assert read_lc_str_col(read_block_col(block, "kind_short"), 0u64) == "exponential_histogram"
+    assert read_str_col(read_block_col(block, "metric_name"), 0u64) == "req.duration"
+    assert read_str_col(read_block_col(block, "env"), 0u64) == "prod"
+    assert read_str_col(read_block_col(block, "route"), 0u64) == "/items"
+}
