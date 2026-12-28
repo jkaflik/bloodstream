@@ -1,0 +1,139 @@
+/// Micro-benchmarks for `bs_clickhouse`: Native metrics & logs encoding + zstd compression.
+namespace bs_clickhouse
+
+priv fn build_bench_sample_batch(n: u64) -> bs_core.SampleBatch {
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let m_idx: u64 = i % 50u64
+        let pod_idx: u64 = i % 20u64
+        let metric: str = "http_requests_duration_seconds_${m_idx}"
+        let pod: str = "api-server-${pod_idx}"
+        batch.push_sample(
+            metric,
+            "HTTP request duration",
+            "s",
+            "api-server",
+            "node-1",
+            1_798_420_000_000_000_000i64 + i.to_i64(),
+            1_798_420_000_000_000_000i64,
+            (i % 100u64).to_f64() * 0.01f64,
+            0u32,
+            ["service.name", "k8s.pod.name", "k8s.namespace.name"],
+            ["api-server", pod, "prod"],
+            ["method", "status", "route"],
+            ["GET", "200", "/api/v1/items"],
+        )
+        i += 1u64
+    }
+    batch.freeze()
+    batch
+}
+
+priv fn build_bench_log_batch(n: u64) -> bs_core.LogBatch {
+    let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+    let res_k: [str] = [
+        "host.name",
+        "k8s.node.name",
+        "k8s.namespace.name",
+        "k8s.pod.name",
+        "k8s.container.name",
+        "container.image.name",
+    ]
+    let log_k: [str] = ["log.iostream", "log.file.path"]
+    let body: [u8] = "2026-12-28T01:25:00Z INFO request completed path=/api/v1/orders status=200 ms=3.8"
+    let i: u64 = 0u64
+    while i < n {
+        let pod_idx: u64 = i % 16u64
+        let pod: str = "web-api-${pod_idx}"
+        batch.push_log(
+            bs_core.LogRecordMeta {
+                timestamp_ns: 1_798_420_000_000_000_000i64 + i.to_i64()
+                severity_text: "INFO"
+                severity_number: 9u8
+                service_name: "web-api"
+                scope_name: "bloodstream-otel"
+                scope_version: "0.1.0"
+            },
+            body,
+            res_k,
+            ["node-1", "node-1", "prod", pod, "api", "ghcr.io/example/api:1.2.3"],
+            [],
+            [],
+            log_k,
+            ["stdout", "/var/log/pods/prod_web-api_uid/api/0.log"],
+        )
+        i += 1u64
+    }
+    batch.freeze()
+    batch
+}
+
+pub fn bench_encode_native_samples_1k(mut b: std.perf.Bencher) -> u64 {
+    let batch: bs_core.SampleBatch = build_bench_sample_batch(1_000u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        encode_native_batch(batch, "bloodstream", "0.1.0", mut out)
+        acc = std.u64.wrapping_add(acc, out.len())
+    }
+    acc
+}
+
+pub fn bench_encode_and_compress_samples_zstd_1k(mut b: std.perf.Bencher) -> u64 {
+    let batch: bs_core.SampleBatch = build_bench_sample_batch(1_000u64)
+    let cfg: ClickHouseConfig = ClickHouseConfig {
+        compression: Compression.Zstd
+        format: WireFormat.Native
+    }
+    let scratch: EncodeScratch = EncodeScratch.new()
+    let probe_s: u64 = match (try encode_and_compress_with_scratch(cfg, batch, mut scratch)) {
+        .Ok(p) => p.len(),
+        .Err(_) => 0u64,
+    }
+    assert probe_s > 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        match (try encode_and_compress_with_scratch(cfg, batch, mut scratch)) {
+            .Ok(payload) => acc = std.u64.wrapping_add(acc, payload.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_encode_native_logs_500(mut b: std.perf.Bencher) -> u64 {
+    let batch: bs_core.LogBatch = build_bench_log_batch(500u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(262_144u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        encode_native_logs_batch(batch, mut out)
+        acc = std.u64.wrapping_add(acc, out.len())
+    }
+    acc
+}
+
+pub fn bench_encode_and_compress_logs_zstd_500(mut b: std.perf.Bencher) -> u64 {
+    let batch: bs_core.LogBatch = build_bench_log_batch(500u64)
+    let cfg: ClickHouseConfig = ClickHouseConfig {
+        table: "otel_logs"
+        compression: Compression.Zstd
+        format: WireFormat.Native
+    }
+    let scratch: EncodeScratch = EncodeScratch.new()
+    let probe_l: u64 = match (try encode_and_compress_logs_with_scratch(cfg, batch, mut scratch)) {
+        .Ok(p) => p.len(),
+        .Err(_) => 0u64,
+    }
+    assert probe_l > 0u64
+    let acc: u64 = 0u64
+    while b.step() {
+        match (try encode_and_compress_logs_with_scratch(cfg, batch, mut scratch)) {
+            .Ok(payload) => acc = std.u64.wrapping_add(acc, payload.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}

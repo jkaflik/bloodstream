@@ -153,7 +153,7 @@ test "flush_pending_to_spool and run_spool_worker persist to SimFs and deliver t
             [],
             [],
         )
-        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
         assert flush_pending_to_spool(ch_cfg, mut pending, mut scratch, shared_spool, stop_flag, pm)
         assert pending.is_empty()
 

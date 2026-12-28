@@ -296,7 +296,7 @@ priv fn emit_encoded_pending(
     sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut acc: bs_pipeline.BatchAccumulator,
-    mut scratch: std.bytes.Bytes,
+    mut scratch: bs_clickhouse.EncodeScratch,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.sys.Clock, std.sys.Stdio } {
@@ -316,7 +316,7 @@ priv fn emit_encoded_pending(
         }),
         SinkKind.ClickHouse => {
             let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
-                bs_clickhouse.encode_and_compress_with_buf(ch_cfg, acc.pending, mut scratch)?
+                bs_clickhouse.encode_and_compress_with_scratch(ch_cfg, acc.pending, mut scratch)?
             }
             let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
             match move encoded {
@@ -338,10 +338,8 @@ priv fn emit_encoded_pending(
         },
     }
     acc.clear_pending()
-    // Cap reusable scratch buffer after an unusually large burst.
-    if scratch.cap() > 8_388_608u64 {
-        let _ = std.mem.replace(mut scratch, std.bytes.Bytes.new())
-    }
+    // Cap reusable scratch buffers after an unusually large burst.
+    scratch.trim_if_oversized(8_388_608u64)
     match move maybe_item {
         .Some(item) => {
             match flush_sink.send(move item) {
@@ -355,6 +353,13 @@ priv fn emit_encoded_pending(
     }
 }
 
+priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
+    if std.u64.saturating_sub(now_ns, last_trim_ns) >= 30_000_000_000u64 {
+        let _ = std.mem.trim_heap()
+        last_trim_ns = now_ns
+    }
+}
+
 /// Handles one received batch: flushes pending first if combining would exceed the
 /// row or expanded-wire byte budget, then appends `incoming` and reports whether
 /// the updated pending buffer is ready to encode and emit (after the caller drops `incoming`).
@@ -363,26 +368,22 @@ priv fn append_received_batch(
     sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut acc: bs_pipeline.BatchAccumulator,
-    mut scratch: std.bytes.Bytes,
+    mut scratch: bs_clickhouse.EncodeScratch,
     incoming: bs_core.SampleBatch,
     received_at: u64,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
-    mut emitted_since_trim: u64,
+    mut last_trim_ns: u64,
 ) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     if acc.would_exceed(incoming) {
         emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-        emitted_since_trim += 1u64
-        if emitted_since_trim >= 16u64 {
-            let _ = std.mem.trim_heap()
-            emitted_since_trim = 0u64
-        }
+        maybe_periodic_trim(received_at, mut last_trim_ns)
     }
     acc.push_inplace(incoming, received_at)
 }
 
 /// Drains `ingest_ch`, accumulates samples in place, encodes+compresses with one
-/// reusable scratch buffer, and sends compact `EncodedBatch` payloads to `flush_sink`.
+/// reusable `EncodeScratch`, and sends compact `EncodedBatch` payloads to `flush_sink`.
 pub fn run_encoded_batcher(
     cfg: bs_pipeline.PipelineConfig,
     sink_kind: SinkKind,
@@ -397,25 +398,17 @@ pub fn run_encoded_batcher(
         cfg.batch_max_bytes,
         cfg.batch_flush_ms,
     )
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
     let running: bool = true
-    let emitted_since_trim: u64 = 0u64
+    let last_trim_ns: u64 = std.sys.Clock.now()
     pm.set_queue_size(ingest_ch.len().to_i64())
     while running {
         let now: u64 = std.sys.Clock.now()
         if acc.is_due(now) {
             emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-            emitted_since_trim += 1u64
-            if emitted_since_trim >= 16u64 {
-                let _ = std.mem.trim_heap()
-                emitted_since_trim = 0u64
-            }
+            maybe_periodic_trim(now, mut last_trim_ns)
         }
         if acc.is_empty() {
-            if emitted_since_trim > 0u64 && ingest_ch.len() == 0u64 {
-                let _ = std.mem.trim_heap()
-                emitted_since_trim = 0u64
-            }
             let ready: bool = {
                 match (try ingest_ch.recv()) {
                     .Ok(batch) => {
@@ -430,7 +423,7 @@ pub fn run_encoded_batcher(
                             received_at,
                             flush_sink,
                             pm,
-                            mut emitted_since_trim,
+                            mut last_trim_ns,
                         )
                     },
                     .Err(_) => {
@@ -441,22 +434,14 @@ pub fn run_encoded_batcher(
             }
             if ready {
                 emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-                emitted_since_trim += 1u64
-                if emitted_since_trim >= 16u64 {
-                    let _ = std.mem.trim_heap()
-                    emitted_since_trim = 0u64
-                }
+                maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
             pm.set_queue_size(ingest_ch.len().to_i64())
         } else {
             let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
             if wait_ms == 0u64 {
                 emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-                emitted_since_trim += 1u64
-                if emitted_since_trim >= 16u64 {
-                    let _ = std.mem.trim_heap()
-                    emitted_since_trim = 0u64
-                }
+                maybe_periodic_trim(now, mut last_trim_ns)
                 pm.set_queue_size(ingest_ch.len().to_i64())
             } else {
                 let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
@@ -474,7 +459,7 @@ pub fn run_encoded_batcher(
                                 received_at,
                                 flush_sink,
                                 pm,
-                                mut emitted_since_trim,
+                                mut last_trim_ns,
                             )
                         },
                         .Err(std.sync.RecvTimeoutError.Timeout) => false,
@@ -486,11 +471,7 @@ pub fn run_encoded_batcher(
                 }
                 if ready {
                     emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-                    emitted_since_trim += 1u64
-                    if emitted_since_trim >= 16u64 {
-                        let _ = std.mem.trim_heap()
-                        emitted_since_trim = 0u64
-                    }
+                    maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
                 pm.set_queue_size(ingest_ch.len().to_i64())
             }
@@ -499,6 +480,7 @@ pub fn run_encoded_batcher(
     if !acc.is_empty() {
         emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
     }
+    let _ = std.mem.trim_heap()
     pm.set_queue_size(0i64)
     flush_sink.close()
 }
@@ -511,6 +493,13 @@ pub fn run_flush_worker(
     flush_ch: std.sync.Channel<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let prepared: Option<bs_clickhouse.PreparedInsert> = match sink_kind {
+        SinkKind.ClickHouse => match (try bs_clickhouse.PreparedInsert.for_metrics(ch_cfg)) {
+            .Ok(p) => Option.Some(p),
+            .Err(_) => Option.None,
+        },
+        SinkKind.Noop => Option.None,
+    }
     while true {
         let next_batch: Result<EncodedBatch, std.sync.ChannelClosed> = try {
             flush_ch.recv()?
@@ -530,8 +519,9 @@ pub fn run_flush_worker(
                             bytes_sent: approx_bytes
                         },
                     },
-                    SinkKind.ClickHouse => try {
-                        bs_clickhouse.send_compressed(ch_cfg, samples, move payload)?
+                    SinkKind.ClickHouse => match prepared {
+                        .Some(p) => try { p.send(samples, ch_cfg.compression, move payload)? },
+                        .None => try { bs_clickhouse.send_compressed(ch_cfg, samples, move payload)? },
                     },
                 }
                 let send_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)

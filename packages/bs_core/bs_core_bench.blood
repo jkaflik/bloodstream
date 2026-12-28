@@ -1,0 +1,117 @@
+/// Micro-benchmarks for `bs_core`: StringPool interning, LogBatch push & merge.
+namespace bs_core
+
+pub fn bench_string_pool_intern_1k(mut b: std.perf.Bencher) -> u64 {
+    let inputs: Vec<str> = Vec.with_capacity(1_000u64)
+    let i: u64 = 0u64
+    while i < 1_000u64 {
+        let bucket: u64 = i % 250u64
+        inputs.push("k8s.pod.label.service.component_${bucket}")
+        i += 1u64
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let pool: StringPool = StringPool.new()
+        let j: u64 = 0u64
+        while j < inputs.len() {
+            acc = std.u64.wrapping_add(acc, pool.intern(inputs[j]).to_u64())
+            j += 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_log_batch_push_500(mut b: std.perf.Bencher) -> u64 {
+    let res_k: [str] = [
+        "host.name",
+        "k8s.node.name",
+        "k8s.namespace.name",
+        "k8s.pod.name",
+        "k8s.pod.uid",
+        "k8s.container.name",
+        "container.image.name",
+        "k8s.deployment.name",
+        "service.instance.id",
+    ]
+    let res_v: [str] = [
+        "node-1",
+        "node-1",
+        "o11y",
+        "api-server-7b6f4d9c8-abcde",
+        "c8677772-54ed-4fbb-8eda-3ade0864b827",
+        "api",
+        "ghcr.io/example/api:1.2.3",
+        "api-server",
+        "o11y.api-server-7b6f4d9c8-abcde.api",
+    ]
+    let log_k: [str] = ["log.iostream", "log.file.path"]
+    let log_v: [str] = ["stdout", "/var/log/pods/o11y_api-server_uid/api/0.log"]
+    let body: [u8] = "level=info ts=2026-12-28T01:25:00Z msg=\"request handled\" status=200 latency_ms=4.2"
+
+    let acc: u64 = 0u64
+    while b.step() {
+        let batch: LogBatch = LogBatch.new()
+        let i: u64 = 0u64
+        while i < 500u64 {
+            batch.push_log(
+                LogRecordMeta {
+                    timestamp_ns: 1_798_420_000_000_000_000i64 + i.to_i64()
+                    severity_text: "INFO"
+                    severity_number: 9u8
+                    service_name: "api-server"
+                    scope_name: "bloodstream-otel"
+                    scope_version: "0.1.0"
+                },
+                body,
+                res_k,
+                res_v,
+                [],
+                [],
+                log_k,
+                log_v,
+            )
+            i += 1u64
+        }
+        acc = std.u64.wrapping_add(acc, batch.expanded_bytes())
+    }
+    acc
+}
+
+pub fn bench_log_batch_append_from_500(mut b: std.perf.Bencher) -> u64 {
+    let src: LogBatch = LogBatch.new()
+    let res_k: [str] = ["host.name", "k8s.namespace.name", "k8s.pod.name", "container.image.name"]
+    let res_v: [str] = ["node-1", "o11y", "api-0", "ghcr.io/example/api:1.2.3"]
+    let log_k: [str] = ["log.iostream", "log.file.path"]
+    let log_v: [str] = ["stdout", "/var/log/pods/o11y_api-0_uid/api/0.log"]
+    let body: [u8] = "request completed status=200 ok"
+    let i: u64 = 0u64
+    while i < 500u64 {
+        src.push_log(
+            LogRecordMeta {
+                timestamp_ns: 1_798_420_000_000_000_000i64 + i.to_i64()
+                service_name: "api"
+                scope_name: "bloodstream-otel"
+                scope_version: "0.1.0"
+            },
+            body,
+            res_k,
+            res_v,
+            [],
+            [],
+            log_k,
+            log_v,
+        )
+        i += 1u64
+    }
+    src.freeze()
+
+    let dst: LogBatch = LogBatch.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        dst.clear()
+        dst.append_from(src)
+        dst.append_from(src)
+        acc = std.u64.wrapping_add(acc, dst.len())
+    }
+    acc
+}

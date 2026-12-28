@@ -642,9 +642,65 @@ pub fn encode_native_block(block: bh_types.Block, mut out: std.bytes.Bytes) {
     }
 }
 
+@inline(always)
 priv fn write_native_bytes(raw: [u8], mut out: std.bytes.Bytes) {
-    bh_types.write_varuint(raw.len(), mut out)
+    let n: u64 = raw.len()
+    if n < 128u64 {
+        out.push_byte(n.to_u8())
+    } else {
+        bh_types.write_varuint(n, mut out)
+    }
     out.push_bytes(raw)
+}
+
+/// Reusable encoder and compressor scratch workspace kept on a single batcher
+/// thread. Eliminates per-batch `remap`/`dict_ids` allocations, `zstd`/`lz4`
+/// hash-table rebuilds, and multi-MiB transient compression buffer page faults.
+pub struct EncodeScratch {
+    pub wire: std.bytes.Bytes
+    priv remap: Vec<u32>
+    priv dict_ids: Vec<u32>
+    priv zstd: std.compress.zstd.CompressScratch
+    priv lz4: lz4.CompressScratch
+    priv comp_vec: Vec<u8>
+    priv lz4_out: std.bytes.Bytes
+}
+
+pub fn EncodeScratch.new() -> EncodeScratch {
+    EncodeScratch {
+        wire: std.bytes.Bytes.new()
+        remap: []
+        dict_ids: Vec.with_capacity(64u64)
+        zstd: std.compress.zstd.CompressScratch.new()
+        lz4: lz4.CompressScratch.new()
+        comp_vec: []
+        lz4_out: std.bytes.Bytes.new()
+    }
+}
+
+priv fn EncodeScratch.ensure_remap(mut sc: EncodeScratch, pool_len: u64) {
+    if sc.remap.len() < pool_len {
+        sc.remap.reserve(pool_len - sc.remap.len())
+        while sc.remap.len() < pool_len {
+            sc.remap.push(NO_LC_REMAP)
+        }
+    }
+}
+
+/// Releases oversized scratch buffers back to the allocator after burst traffic.
+pub fn EncodeScratch.trim_if_oversized(mut sc: EncodeScratch, max_wire_bytes: u64) {
+    if sc.wire.cap() > max_wire_bytes {
+        sc.wire = std.bytes.Bytes.new()
+    }
+    if sc.comp_vec.cap() > max_wire_bytes {
+        sc.comp_vec = []
+    }
+    if sc.lz4_out.cap() > max_wire_bytes {
+        sc.lz4_out = std.bytes.Bytes.new()
+    }
+    if sc.remap.cap() > 131_072u64 {
+        sc.remap = []
+    }
 }
 
 priv fn write_lc_from_ids(
@@ -653,14 +709,12 @@ priv fn write_lc_from_ids(
     count: u64,
     mut remap: Vec<u32>,
     mut dict_ids: Vec<u32>,
-    mut col_indices: Vec<u32>,
     mut out: std.bytes.Bytes,
 ) {
     if count == 0u64 {
         return
     }
     dict_ids.clear()
-    col_indices.clear()
     let i: u64 = 0u64
     while i < count {
         let pid: u32 = ids[i]
@@ -669,9 +723,6 @@ priv fn write_lc_from_ids(
             let next_idx: u32 = dict_ids.len().to_u32()
             remap[pid.to_u64()] = next_idx
             dict_ids.push(pid)
-            col_indices.push(next_idx)
-        } else {
-            col_indices.push(mapped)
         }
         i += 1u64
     }
@@ -684,31 +735,45 @@ priv fn write_lc_from_ids(
     out.push_u64_le(dict_len)
     let d: u64 = 0u64
     while d < dict_len {
-        let pid: u32 = dict_ids[d]
-        write_native_bytes(pool.get_bytes(pid), mut out)
-        // Reset only touched slots so `remap` can be reused across columns in O(|dict|).
-        remap[pid.to_u64()] = NO_LC_REMAP
+        write_native_bytes(pool.get_bytes(dict_ids[d]), mut out)
         d += 1u64
     }
     out.push_u64_le(count)
-    if idx_type == 0u64 {
+    if dict_len == 1u64 {
+        // Fast path: every row maps to dictionary index 0 (UInt8).
+        let k: u64 = 0u64
+        while k + 8u64 <= count {
+            out.push_u64_le(0u64)
+            k += 8u64
+        }
+        while k < count {
+            out.push_byte(0u8)
+            k += 1u64
+        }
+    } else if idx_type == 0u64 {
         let k: u64 = 0u64
         while k < count {
-            out.push_byte(col_indices[k].to_u8())
+            out.push_byte(remap[ids[k].to_u64()].to_u8())
             k += 1u64
         }
     } else if idx_type == 1u64 {
         let k: u64 = 0u64
         while k < count {
-            out.push_u16_le(col_indices[k].to_u16())
+            out.push_u16_le(remap[ids[k].to_u64()].to_u16())
             k += 1u64
         }
     } else {
         let k: u64 = 0u64
         while k < count {
-            out.push_u32_le(col_indices[k])
+            out.push_u32_le(remap[ids[k].to_u64()])
             k += 1u64
         }
+    }
+    // Reset only touched slots so `remap` can be reused across columns and batches in O(|dict|).
+    let r: u64 = 0u64
+    while r < dict_len {
+        remap[dict_ids[r].to_u64()] = NO_LC_REMAP
+        r += 1u64
     }
 }
 
@@ -721,7 +786,6 @@ priv fn write_native_map_column(
     val_ids: [u32],
     mut remap: Vec<u32>,
     mut dict_ids: Vec<u32>,
-    mut col_indices: Vec<u32>,
     mut out: std.bytes.Bytes,
 ) {
     write_native_string(name, mut out)
@@ -737,7 +801,7 @@ priv fn write_native_map_column(
         r += 1u64
     }
     let total: u64 = offsets[rows - 1u64].to_u64()
-    write_lc_from_ids(pool, key_ids, total, mut remap, mut dict_ids, mut col_indices, mut out)
+    write_lc_from_ids(pool, key_ids, total, mut remap, mut dict_ids, mut out)
     let e: u64 = 0u64
     while e < total {
         write_native_bytes(pool.get_bytes(val_ids[e]), mut out)
@@ -777,34 +841,17 @@ priv fn write_native_repeated_string_col(
     }
 }
 
-/// Encodes `batch` directly in ClickHouse `Native` (`client_revision = 0`)
-/// format for the 12-column `otel_metrics_gauge` schema without allocating an
-/// intermediate `bh_types.Block` or hash maps.
-pub fn encode_native_batch(
+priv fn encode_native_batch_with_remap(
     batch: bs_core.SampleBatch,
     scope_name: str,
     scope_version: str,
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
     mut out: std.bytes.Bytes,
 ) {
     let rows: u64 = batch.rows
     bh_types.write_varuint(12u64, mut out)
     bh_types.write_varuint(rows, mut out)
-
-    let pool_len: u64 = batch.strings.len()
-    let remap: Vec<u32> = Vec.with_capacity(pool_len)
-    if rows > 0u64 {
-        let p: u64 = 0u64
-        while p < pool_len {
-            remap.push(NO_LC_REMAP)
-            p += 1u64
-        }
-    }
-    let dict_ids: Vec<u32> = Vec.with_capacity(64u64)
-    let max_lc: u64 = std.num.max<u64>(
-        rows,
-        std.num.max<u64>(batch.attr_key_ids.len(), batch.res_attr_key_ids.len()),
-    )
-    let col_indices: Vec<u32> = if rows > 0u64 { Vec.with_capacity(max_lc) } else { [] }
 
     // 1. ResourceAttributes: Map(LowCardinality(String), String)
     write_native_map_column(
@@ -816,7 +863,6 @@ pub fn encode_native_batch(
         batch.res_attr_val_ids.view_of(),
         mut remap,
         mut dict_ids,
-        mut col_indices,
         mut out,
     )
     // 2. ScopeName: String
@@ -834,7 +880,6 @@ pub fn encode_native_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
@@ -854,7 +899,6 @@ pub fn encode_native_batch(
         batch.attr_val_ids.view_of(),
         mut remap,
         mut dict_ids,
-        mut col_indices,
         mut out,
     )
     // 9. StartTimeUnix: DateTime64(9)
@@ -892,18 +936,17 @@ pub fn encode_native_batch(
 }
 
 /// Encodes `batch` directly in ClickHouse `Native` (`client_revision = 0`)
-/// wire format for the standard 15-column `otel_logs` v2 schema.
-pub fn encode_native_logs_batch(
-    batch: bs_core.LogBatch,
+/// format for the 12-column `otel_metrics_gauge` schema without allocating an
+/// intermediate `bh_types.Block` or hash maps.
+pub fn encode_native_batch(
+    batch: bs_core.SampleBatch,
+    scope_name: str,
+    scope_version: str,
     mut out: std.bytes.Bytes,
 ) {
-    let rows: u64 = batch.rows
-    bh_types.write_varuint(15u64, mut out)
-    bh_types.write_varuint(rows, mut out)
-
     let pool_len: u64 = batch.strings.len()
     let remap: Vec<u32> = Vec.with_capacity(pool_len)
-    if rows > 0u64 {
+    if batch.rows > 0u64 {
         let p: u64 = 0u64
         while p < pool_len {
             remap.push(NO_LC_REMAP)
@@ -911,14 +954,18 @@ pub fn encode_native_logs_batch(
         }
     }
     let dict_ids: Vec<u32> = Vec.with_capacity(64u64)
-    let max_lc: u64 = std.num.max<u64>(
-        rows,
-        std.num.max<u64>(
-            batch.res_attr_key_ids.len(),
-            std.num.max<u64>(batch.scope_attr_key_ids.len(), batch.log_attr_key_ids.len()),
-        ),
-    )
-    let col_indices: Vec<u32> = if rows > 0u64 { Vec.with_capacity(max_lc) } else { [] }
+    encode_native_batch_with_remap(batch, scope_name, scope_version, mut remap, mut dict_ids, mut out)
+}
+
+priv fn encode_native_logs_batch_with_remap(
+    batch: bs_core.LogBatch,
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.rows
+    bh_types.write_varuint(15u64, mut out)
+    bh_types.write_varuint(rows, mut out)
 
     // 1. Timestamp: DateTime64(9)
     write_native_string("Timestamp", mut out)
@@ -935,10 +982,8 @@ pub fn encode_native_logs_batch(
     // 4. TraceFlags: UInt8
     write_native_string("TraceFlags", mut out)
     write_native_string("UInt8", mut out)
-    r = 0u64
-    while r < rows {
-        out.push_byte(batch.trace_flags[r])
-        r += 1u64
+    if rows > 0u64 {
+        out.push_bytes(batch.trace_flags.view_of()[0u64..rows])
     }
     // 5. SeverityText: LowCardinality(String)
     write_native_string("SeverityText", mut out)
@@ -951,17 +996,14 @@ pub fn encode_native_logs_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
     // 6. SeverityNumber: UInt8
     write_native_string("SeverityNumber", mut out)
     write_native_string("UInt8", mut out)
-    r = 0u64
-    while r < rows {
-        out.push_byte(batch.severity_numbers[r])
-        r += 1u64
+    if rows > 0u64 {
+        out.push_bytes(batch.severity_numbers.view_of()[0u64..rows])
     }
     // 7. ServiceName: LowCardinality(String)
     write_native_string("ServiceName", mut out)
@@ -974,16 +1016,19 @@ pub fn encode_native_logs_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
     // 8. Body: String (streamed directly from flat body_bytes without pool interning)
     write_native_string("Body", mut out)
     write_native_string("String", mut out)
+    let body_raw: [u8] = batch.body_bytes.view_of()
+    let body_offs: [u32] = batch.body_offsets.view_of()
     r = 0u64
     while r < rows {
-        write_native_bytes(batch.body_bytes_at(r), mut out)
+        let b0: u64 = body_offs[r].to_u64()
+        let b1: u64 = body_offs[r + 1u64].to_u64()
+        write_native_bytes(body_raw[b0..b1], mut out)
         r += 1u64
     }
     // 9. ResourceSchemaUrl: LowCardinality(String)
@@ -997,7 +1042,6 @@ pub fn encode_native_logs_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
@@ -1011,7 +1055,6 @@ pub fn encode_native_logs_batch(
         batch.res_attr_val_ids.view_of(),
         mut remap,
         mut dict_ids,
-        mut col_indices,
         mut out,
     )
     // 11. ScopeSchemaUrl: LowCardinality(String)
@@ -1025,7 +1068,6 @@ pub fn encode_native_logs_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
@@ -1042,7 +1084,6 @@ pub fn encode_native_logs_batch(
             rows,
             mut remap,
             mut dict_ids,
-            mut col_indices,
             mut out,
         )
     }
@@ -1056,7 +1097,6 @@ pub fn encode_native_logs_batch(
         batch.scope_attr_val_ids.view_of(),
         mut remap,
         mut dict_ids,
-        mut col_indices,
         mut out,
     )
     // 15. LogAttributes: Map(LowCardinality(String), String)
@@ -1069,9 +1109,27 @@ pub fn encode_native_logs_batch(
         batch.log_attr_val_ids.view_of(),
         mut remap,
         mut dict_ids,
-        mut col_indices,
         mut out,
     )
+}
+
+/// Encodes `batch` directly in ClickHouse `Native` (`client_revision = 0`)
+/// wire format for the standard 15-column `otel_logs` v2 schema.
+pub fn encode_native_logs_batch(
+    batch: bs_core.LogBatch,
+    mut out: std.bytes.Bytes,
+) {
+    let pool_len: u64 = batch.strings.len()
+    let remap: Vec<u32> = Vec.with_capacity(pool_len)
+    if batch.rows > 0u64 {
+        let p: u64 = 0u64
+        while p < pool_len {
+            remap.push(NO_LC_REMAP)
+            p += 1u64
+        }
+    }
+    let dict_ids: Vec<u32> = Vec.with_capacity(64u64)
+    encode_native_logs_batch_with_remap(batch, mut remap, mut dict_ids, mut out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1148,6 +1206,55 @@ priv fn shrink_bytes_exact(move v: Vec<u8>) -> Vec<u8> {
     let exact: Vec<u8> = Vec.with_capacity_u8(v.len())
     exact.push_bytes(v.view_of())
     exact
+}
+
+/// Compresses `raw` using reusable `sc` workspaces and returns an exact-sized `Vec<u8>`,
+/// avoiding per-batch `CompressScratch` rebuilds and multi-MiB transient output allocations.
+pub fn compress_payload_with_scratch(
+    raw: [u8],
+    compression: Compression,
+    mut sc: EncodeScratch,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    match compression {
+        Compression.None => {
+            let out: Vec<u8> = Vec.with_capacity_u8(raw.len())
+            out.push_bytes(raw)
+            out
+        },
+        Compression.Zstd => {
+            sc.comp_vec.clear()
+            let _ = std.compress.zstd.compress_with_scratch_into(raw, mut sc.zstd, mut sc.comp_vec)
+            let exact: Vec<u8> = Vec.with_capacity_u8(sc.comp_vec.len())
+            exact.push_bytes(sc.comp_vec.view_of())
+            exact
+        },
+        Compression.Lz4 => {
+            sc.lz4_out.clear()
+            let pos: u64 = 0u64
+            while pos < raw.len() {
+                let end: u64 = std.num.min<u64>(pos + LZ4_BLOCK_CHUNK_BYTES, raw.len())
+                let chunk: [u8] = raw[pos..end]
+                try {
+                    bh_codec.compress_block_with_scratch(
+                        chunk,
+                        bh_codec.Codec.Lz4,
+                        mut sc.lz4,
+                        mut sc.lz4_out,
+                    )?
+                } catch {
+                    bh_codec.Error { msg } => fail bs_core.SinkError.permanent(
+                        0u16,
+                        "lz4 compression failed: $msg",
+                    ),
+                }
+                pos = end
+            }
+            let view: [u8] = sc.lz4_out.view_of()
+            let exact: Vec<u8> = Vec.with_capacity_u8(view.len())
+            exact.push_bytes(view)
+            exact
+        },
+    }
 }
 
 /// Compresses `raw` according to `compression`.
@@ -1390,8 +1497,9 @@ priv fn add_request_header(
     next
 }
 
-priv fn build_request(
+priv fn build_request_with_compression(
     cfg: ClickHouseConfig,
+    compression: Compression,
     url: str,
     move payload: Vec<u8>,
 ) -> http.ClientRequest fails { bs_core.SinkError } {
@@ -1409,10 +1517,18 @@ priv fn build_request(
         req = add_request_header(move req, "X-ClickHouse-Key", cfg.password)?
     }
     req = add_request_header(move req, "Content-Type", "application/octet-stream")?
-    if cfg.compression == Compression.Zstd {
+    if compression == Compression.Zstd {
         req = add_request_header(move req, "Content-Encoding", "zstd")?
     }
     req
+}
+
+priv fn build_request(
+    cfg: ClickHouseConfig,
+    url: str,
+    move payload: Vec<u8>,
+) -> http.ClientRequest fails { bs_core.SinkError } {
+    build_request_with_compression(cfg, cfg.compression, url, move payload)?
 }
 
 priv fn attempt_send(
@@ -1456,6 +1572,45 @@ priv fn retry_schedule(cfg: ClickHouseConfig) -> schedule.Schedule {
     } catch {
         schedule.Error { .. } => schedule.never(),
     }
+}
+
+/// Encodes and compresses `batch` using caller-owned reusable `sc` (wire, remap,
+/// and zstd/lz4 scratch buffers), returning only an exact-sized compressed payload.
+pub fn encode_and_compress_with_scratch(
+    cfg: ClickHouseConfig,
+    batch: bs_core.SampleBatch,
+    mut sc: EncodeScratch,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+    sc.wire.clear()
+    let want: u64 = std.u64.saturating_add(std.u64.saturating_mul(batch.rows, 128u64), 256u64)
+    if sc.wire.cap() < want {
+        sc.wire.grow(want)
+    }
+    match cfg.format {
+        WireFormat.Native => {
+            if batch.rows > 0u64 {
+                sc.ensure_remap(batch.strings.len())
+            }
+            encode_native_batch_with_remap(
+                batch,
+                cfg.scope_name,
+                cfg.scope_version,
+                mut sc.remap,
+                mut sc.dict_ids,
+                mut sc.wire,
+            )
+        },
+        WireFormat.RowBinary => {
+            encode_row_binary(batch, cfg.scope_name, cfg.scope_version, mut sc.wire)
+        },
+    }
+    compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
 }
 
 /// Encodes and compresses `batch` using caller-owned reusable `scratch`,
@@ -1565,6 +1720,31 @@ pub fn send_batch_owned(
     send_compressed(cfg, samples, move payload)?
 }
 
+/// Encodes and compresses a `LogBatch` using caller-owned reusable `sc`
+/// (wire, remap, and zstd/lz4 scratch buffers), returning an exact-sized compressed payload.
+pub fn encode_and_compress_logs_with_scratch(
+    cfg: ClickHouseConfig,
+    batch: bs_core.LogBatch,
+    mut sc: EncodeScratch,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+    sc.wire.clear()
+    let want: u64 = std.u64.saturating_add(batch.expanded_bytes(), 512u64)
+    if sc.wire.cap() < want {
+        sc.wire.grow(want)
+    }
+    if batch.rows > 0u64 {
+        sc.ensure_remap(batch.strings.len())
+    }
+    encode_native_logs_batch_with_remap(batch, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+}
+
 /// Encodes and compresses a `LogBatch` in ClickHouse `Native` format using
 /// caller-owned reusable `scratch`, returning an exact-sized compressed payload.
 pub fn encode_and_compress_logs_with_buf(
@@ -1653,4 +1833,115 @@ pub fn send_compressed_logs_as(
         retry_max_ms: cfg.retry_max_ms
     }
     send_compressed_logs(eff, records, move payload)?
+}
+
+/// Pre-built ClickHouse HTTP insert sender caching static encoded URLs and retry
+/// schedule per worker so flush loops avoid re-encoding SQL and cloning config strings.
+pub struct PreparedInsert {
+    priv cfg: ClickHouseConfig
+    priv url_plain: str
+    priv url_lz4: str
+    priv sched: schedule.Schedule
+}
+
+pub fn PreparedInsert.for_metrics(cfg: ClickHouseConfig) -> PreparedInsert fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(0u16, "invalid ClickHouse database or table SQL identifier")
+    }
+    let plain_cfg: ClickHouseConfig = ClickHouseConfig {
+        url: cfg.url.clone()
+        database: cfg.database.clone()
+        table: cfg.table.clone()
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        scope_name: cfg.scope_name.clone()
+        scope_version: cfg.scope_version.clone()
+        format: cfg.format
+        compression: Compression.Zstd
+        async_insert: cfg.async_insert
+        wait_for_async_insert: cfg.wait_for_async_insert
+        timeout_ms: cfg.timeout_ms
+        allow_private_ips: cfg.allow_private_ips
+        retry_max_attempts: cfg.retry_max_attempts
+        retry_initial_ms: cfg.retry_initial_ms
+        retry_max_ms: cfg.retry_max_ms
+    }
+    let url_plain: str = build_insert_url(plain_cfg)
+    let url_lz4: str = "${url_plain}&decompress=1"
+    let sched: schedule.Schedule = retry_schedule(cfg)
+    PreparedInsert {
+        cfg: plain_cfg
+        url_plain: url_plain
+        url_lz4: url_lz4
+        sched: sched
+    }
+}
+
+pub fn PreparedInsert.for_logs(cfg: ClickHouseConfig) -> PreparedInsert fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(0u16, "invalid ClickHouse database or table SQL identifier")
+    }
+    let plain_cfg: ClickHouseConfig = ClickHouseConfig {
+        url: cfg.url.clone()
+        database: cfg.database.clone()
+        table: cfg.table.clone()
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        scope_name: cfg.scope_name.clone()
+        scope_version: cfg.scope_version.clone()
+        format: cfg.format
+        compression: Compression.Zstd
+        async_insert: cfg.async_insert
+        wait_for_async_insert: cfg.wait_for_async_insert
+        timeout_ms: cfg.timeout_ms
+        allow_private_ips: cfg.allow_private_ips
+        retry_max_attempts: cfg.retry_max_attempts
+        retry_initial_ms: cfg.retry_initial_ms
+        retry_max_ms: cfg.retry_max_ms
+    }
+    let url_plain: str = build_logs_insert_url(plain_cfg)
+    let url_lz4: str = "${url_plain}&decompress=1"
+    let sched: schedule.Schedule = retry_schedule(cfg)
+    PreparedInsert {
+        cfg: plain_cfg
+        url_plain: url_plain
+        url_lz4: url_lz4
+        sched: sched
+    }
+}
+
+/// Sends a pre-compressed payload using pre-built URLs and retry schedule.
+pub fn PreparedInsert.send(
+    p: PreparedInsert,
+    records: u64,
+    compression: Compression,
+    move payload: Vec<u8>,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    if records == 0u64 {
+        return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
+    }
+    let payload_len: u64 = payload.len()
+    let url: str = match compression {
+        Compression.Lz4 => p.url_lz4.clone(),
+        _ => p.url_plain.clone(),
+    }
+    let req: http.ClientRequest = build_request_with_compression(p.cfg, compression, url, move payload)?
+    let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(records, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
+    let outcome: Result<bool, bs_core.SinkError> = schedule.retry_with(
+        p.sched,
+        jitter_seed,
+        |_attempt: u64| -> Result<bool, bs_core.SinkError> {
+            attempt_send(req)
+        },
+        |err: bs_core.SinkError| -> bool {
+            err.kind == bs_core.SinkErrorKind.Retryable
+        },
+        |_err: bs_core.SinkError| -> Option<u64> {
+            Option.None
+        },
+    )
+    match outcome {
+        .Ok(_) => bs_core.WriteStats { samples: records, bytes_sent: payload_len },
+        .Err(err) => fail err,
+    }
 }

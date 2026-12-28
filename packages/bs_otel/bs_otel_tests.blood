@@ -239,3 +239,81 @@ test "decode_otlp_logs_protobuf decodes ExportLogsServiceRequest into LogBatch" 
     assert batch.timestamps_ns[1u64] == 1_750_000_000_000_000_000i64
     assert batch.body_str_at(1u64) == "{\"status\":\"ok\"}"
 }
+
+test "parse_cri_line_cached matches std.time.parse_rfc3339 across dates, leap day, and offsets" {
+    let cache: CriDateCache = CriDateCache.new()
+    let cases: [str] = [
+        "2026-12-28T00:12:21.695476481Z",
+        "2026-12-28T23:59:59Z",
+        "2026-12-28T12:34:56.7Z",
+        "2024-02-29T08:09:10.123Z",
+        "2026-12-28T02:12:21.500000+02:00",
+    ]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let ts_s: str = cases[i]
+        let expected: std.time.Timestamp = std.time.parse_rfc3339(ts_s)?
+        let line_s: str = "${ts_s} stdout F payload"
+        let line: [u8] = line_s
+        let .Some(parsed) = parse_cri_line_cached(line, mut cache) else { assert false }
+        assert parsed.timestamp_ns == expected.ns
+        assert parsed.stream == "stdout"
+        assert !parsed.is_partial
+        assert std.bytes.eq(line[parsed.payload_start..line.len()], "payload")
+        i += 1u64
+    }
+    assert i == 5u64
+}
+
+test "PodTailer detects same-inode copytruncate to shorter length" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let pod_dir: str = "/var/log/pods/o11y_copytrunc-0_uid-ct/app"
+        std.sys.Fs.make_dir_all(pod_dir)?
+        std.sys.Fs.make_dir_all("/var/lib/bloodstream-otel")?
+        let log_file: str = "${pod_dir}/0.log"
+
+        let initial: Vec<u8> = []
+        initial.push_str("2026-12-28T00:12:21.100000000Z stdout F a very long initial line that advances offset well past truncated size\n")
+        std.sys.Fs.write(log_file, initial)?
+        let st_before: std.sys.Stat = std.sys.Fs.stat(log_file)?
+
+        let cfg = TailerConfig {
+            pods_log_dir: "/var/log/pods"
+            checkpoint_file: "/var/lib/bloodstream-otel/ct.checkpoints"
+            node_name: "node-1"
+            start_at_end: false
+        }
+        let tailer: PodTailer = PodTailer.new(cfg)
+        let cache: K8sPodCache = K8sPodCache.new()
+        let b1: bs_core.LogBatch = bs_core.LogBatch.new()
+        let (n1, _): (u64, bool) = tailer.poll_once(cache, 100i64, mut b1)
+        assert n1 == 1u64
+
+        // Truncate the SAME inode in-place and write a shorter line.
+        let fd: std.os.Fd = std.sys.Fs.open(log_file, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        let short_line: [u8] = "2026-12-28T00:12:22.000000000Z stdout F short\n"
+        let wr_res: Result<u64, std.sys.IoError> = try { std.sys.Fs.write_at(fd, 0u64, short_line)? }
+        std.sys.Fs.close_quiet(move fd)
+        assert (wr_res is .Ok(_))
+        let st_after: std.sys.Stat = std.sys.Fs.stat(log_file)?
+        assert st_after.inode == st_before.inode
+        assert st_after.len < st_before.len
+
+        let b2: bs_core.LogBatch = bs_core.LogBatch.new()
+        let (n2, _): (u64, bool) = tailer.poll_once(cache, 200i64, mut b2)
+        assert n2 == 1u64
+        assert b2.body_str_at(0u64) == "short"
+    }
+}
+
+test "parse_journald_line_fast matches parse_journald_line and captures cursor" {
+    let line: [u8] = "{\"__CURSOR\":\"s=abc;i=1\",\"__REALTIME_TIMESTAMP\":\"1700000000123456\",\"MESSAGE\":\"hello\"}\n"
+    let b1: bs_core.LogBatch = bs_core.LogBatch.new()
+    let bm: JournaldBatchMeta = prepare_journald_batch_meta(mut b1, "node-1", "bloodstream-otel", "0.1.0")
+    let cur_buf: Vec<u8> = []
+    assert parse_journald_line_fast(line, bm, 999i64, mut b1, mut cur_buf)
+    assert std.text.from_utf8_lossy(cur_buf.view_of()) == "s=abc;i=1"
+    assert b1.len() == 1u64
+    assert b1.timestamps_ns[0u64] == 1_700_000_000_123_456_000i64
+    assert b1.service_name(0u64) == "node-journal"
+}

@@ -1,6 +1,158 @@
 /// Streaming `systemd-journald` receiver powered by `chroot <root> <journalctl> -o json --follow`.
 namespace bs_otel
 
+priv fn parse_ascii_i64_raw(raw: [u8]) -> i64 {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > 18u64 {
+        return 0i64
+    }
+    let val: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return 0i64
+        }
+        val = val * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    val
+}
+
+/// Single-pass extraction of `__CURSOR` and `__REALTIME_TIMESTAMP` from one
+/// `journalctl -o json` line, stopping as soon as both fields are observed.
+/// Writes the raw cursor bytes into `cursor_out` only when `capture_cursor` is true.
+priv fn scan_journald_fields(
+    trimmed: [u8],
+    fallback_now_ns: i64,
+    mut cursor_out: Vec<u8>,
+) -> (i64, bool) {
+    let ts_ns: i64 = fallback_now_ns
+    let found_cursor: bool = false
+    let found_ts: bool = false
+    let cur: std.json.Cursor = std.json.Cursor.new(trimmed)
+    while !(found_cursor && found_ts) {
+        let next_res: Result<Option<std.json.Field>, std.json.Bad> = try {
+            cur.next_field()?
+        }
+        let .Ok(.Some(f)) = next_res else { break }
+        if !found_cursor && std.bytes.eq(f.key_raw, "__CURSOR") {
+            let raw_res: Result<[u8], std.json.Bad> = try {
+                f.value.as_str_raw()?
+            }
+            if raw_res is .Ok(raw) {
+                cursor_out.clear()
+                cursor_out.push_bytes(raw)
+                found_cursor = true
+            }
+        } else if !found_ts && std.bytes.eq(f.key_raw, "__REALTIME_TIMESTAMP") {
+            let raw_res: Result<[u8], std.json.Bad> = try {
+                f.value.as_str_raw()?
+            }
+            if raw_res is .Ok(raw) {
+                let us: i64 = parse_ascii_i64_raw(raw)
+                if us > 0i64 && us < 9_223_372_036_854_775i64 {
+                    ts_ns = us * 1_000i64
+                }
+                found_ts = true
+            }
+        }
+    }
+    (ts_ns, found_cursor)
+}
+
+/// Pre-interned per-batch journald metadata handles so `parse_journald_line_fast`
+/// performs zero string allocations, zero `Vec` allocations, and zero `StringPool`
+/// hash lookups per journald record.
+pub struct JournaldBatchMeta {
+    pub meta_ids: bs_core.LogRecordMetaIds
+    pub res_key_ids: Vec<u32>
+    pub res_val_ids: Vec<u32>
+    pub res_val_bytes: u64
+}
+
+pub fn prepare_journald_batch_meta(
+    mut batch: bs_core.LogBatch,
+    node_name: str,
+    scope_name: str,
+    scope_version: str,
+) -> JournaldBatchMeta {
+    let svc_id: u32 = batch.strings.intern("node-journal")
+    let sn_id: u32 = batch.strings.intern(scope_name)
+    let sv_id: u32 = batch.strings.intern(scope_version)
+    let res_key_ids: Vec<u32> = Vec.with_capacity(3u64)
+    let res_val_ids: Vec<u32> = Vec.with_capacity(3u64)
+    let res_val_bytes: u64 = 0u64
+    if !node_name.is_empty() {
+        let node_id: u32 = batch.strings.intern(node_name)
+        res_key_ids.push(batch.strings.intern("host.name"))
+        res_val_ids.push(node_id)
+        res_key_ids.push(batch.strings.intern("k8s.node.name"))
+        res_val_ids.push(node_id)
+        res_val_bytes = std.u64.saturating_mul(node_name.len(), 2u64)
+    }
+    res_key_ids.push(batch.strings.intern("service.name"))
+    res_val_ids.push(svc_id)
+    res_val_bytes = std.u64.saturating_add(res_val_bytes, 12u64)
+    JournaldBatchMeta {
+        meta_ids: bs_core.LogRecordMetaIds {
+            timestamp_ns: 0i64
+            service_name: svc_id
+            scope_name: sn_id
+            scope_version: sv_id
+            meta_expanded_bytes: scope_name.len() + scope_version.len()
+        }
+        res_key_ids: res_key_ids
+        res_val_ids: res_val_ids
+        res_val_bytes: res_val_bytes
+    }
+}
+
+/// Fast zero-allocation journald line ingestion into `batch` using pre-interned `bm`.
+/// Updates `cursor_out` in place when `__CURSOR` is present and returns `true` if a
+/// non-empty line was appended.
+pub fn parse_journald_line_fast(
+    line: [u8],
+    bm: JournaldBatchMeta,
+    fallback_now_ns: i64,
+    mut batch: bs_core.LogBatch,
+    mut cursor_out: Vec<u8>,
+) -> bool {
+    let trimmed: [u8] = trim_line_ending(line)
+    if trimmed.len() == 0u64 {
+        return false
+    }
+    let (ts_ns, _): (i64, bool) = scan_journald_fields(trimmed, fallback_now_ns, mut cursor_out)
+    let meta: bs_core.LogRecordMetaIds = bs_core.LogRecordMetaIds {
+        timestamp_ns: ts_ns
+        trace_id: bm.meta_ids.trace_id
+        span_id: bm.meta_ids.span_id
+        trace_flags: bm.meta_ids.trace_flags
+        severity_text: bm.meta_ids.severity_text
+        severity_number: bm.meta_ids.severity_number
+        service_name: bm.meta_ids.service_name
+        resource_schema_url: bm.meta_ids.resource_schema_url
+        scope_schema_url: bm.meta_ids.scope_schema_url
+        scope_name: bm.meta_ids.scope_name
+        scope_version: bm.meta_ids.scope_version
+        meta_expanded_bytes: bm.meta_ids.meta_expanded_bytes
+    }
+    batch.push_log_ids(
+        meta,
+        trimmed,
+        bm.res_key_ids.view_of(),
+        bm.res_val_ids.view_of(),
+        bm.res_val_bytes,
+        [],
+        [],
+        0u64,
+        [],
+        [],
+        0u64,
+    )
+    true
+}
+
 /// Parses one JSON line emitted by `journalctl -o json` and appends it to `batch`
 /// matching the `otel-ds` `node-journal` schema. Returns the `__CURSOR` value if present.
 pub fn parse_journald_line(
@@ -15,58 +167,41 @@ pub fn parse_journald_line(
     if trimmed.len() == 0u64 {
         return Option.None
     }
-    let cur: std.json.Cursor = std.json.Cursor.new(trimmed)
-    let cursor_opt: Option<str> = match (try cur.opt_str("__CURSOR")) {
-        .Ok(opt) => opt,
-        .Err(_) => Option.None,
+    let cursor_buf: Vec<u8> = Vec.with_capacity_u8(128u64)
+    let (ts_ns, found_cursor): (i64, bool) = scan_journald_fields(trimmed, fallback_now_ns, mut cursor_buf)
+    let bm: JournaldBatchMeta = prepare_journald_batch_meta(mut batch, node_name, scope_name, scope_version)
+    let meta: bs_core.LogRecordMetaIds = bs_core.LogRecordMetaIds {
+        timestamp_ns: ts_ns
+        trace_id: bm.meta_ids.trace_id
+        span_id: bm.meta_ids.span_id
+        trace_flags: bm.meta_ids.trace_flags
+        severity_text: bm.meta_ids.severity_text
+        severity_number: bm.meta_ids.severity_number
+        service_name: bm.meta_ids.service_name
+        resource_schema_url: bm.meta_ids.resource_schema_url
+        scope_schema_url: bm.meta_ids.scope_schema_url
+        scope_name: bm.meta_ids.scope_name
+        scope_version: bm.meta_ids.scope_version
+        meta_expanded_bytes: bm.meta_ids.meta_expanded_bytes
     }
-
-    let ts_ns: i64 = fallback_now_ns
-    let rt_opt: Option<str> = match (try cur.opt_str("__REALTIME_TIMESTAMP")) {
-        .Ok(opt) => opt,
-        .Err(_) => Option.None,
-    }
-    match rt_opt {
-        .Some(us_str) => {
-            let us_opt: Option<i64> = try std.text.parse_i64(us_str)
-            let us: i64 = match us_opt {
-                .Some(v) => v,
-                .None => 0i64,
-            }
-            if us > 0i64 && us < 9_223_372_036_854_775i64 {
-                ts_ns = us * 1_000i64
-            }
-        },
-        .None => (),
-    }
-
-    let res_keys: Vec<str> = if node_name.is_empty() {
-        ["service.name"]
-    } else {
-        ["host.name", "k8s.node.name", "service.name"]
-    }
-    let res_vals: Vec<str> = if node_name.is_empty() {
-        ["node-journal"]
-    } else {
-        [node_name.clone(), node_name.clone(), "node-journal"]
-    }
-
-    batch.push_log(
-        bs_core.LogRecordMeta {
-            timestamp_ns: ts_ns
-            service_name: "node-journal"
-            scope_name: scope_name.clone()
-            scope_version: scope_version.clone()
-        },
+    batch.push_log_ids(
+        meta,
         trimmed,
-        res_keys.view_of(),
-        res_vals.view_of(),
+        bm.res_key_ids.view_of(),
+        bm.res_val_ids.view_of(),
+        bm.res_val_bytes,
         [],
         [],
+        0u64,
         [],
         [],
+        0u64,
     )
-    cursor_opt
+    if found_cursor {
+        Option.Some(std.text.from_utf8_lossy(cursor_buf.view_of()))
+    } else {
+        Option.None
+    }
 }
 
 /// Configuration for the streaming `journald` subprocess receiver.

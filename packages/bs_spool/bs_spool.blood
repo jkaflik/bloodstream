@@ -48,6 +48,7 @@ pub struct Spool {
     priv pending: Vec<SpoolSegment>
     priv pending_head: u64
     priv in_flight: Vec<SpoolSegment>
+    priv pending_unlinks: Vec<SpoolSegment>
 }
 
 priv fn push_u64_padded(mut out: str, val: u64, width: u64) {
@@ -119,18 +120,65 @@ pub fn parse_segment_name(name: str) -> Option<(u64, u64, str)> {
     Option.Some((seq, rec, comp))
 }
 
-priv fn sort_segments_by_seq(mut segs: Vec<SpoolSegment>) {
-    let i: u64 = 1u64
-    while i < segs.len() {
-        let j: u64 = i
-        while j > 0u64 && segs[j - 1u64].seq > segs[j].seq {
-            let tmp: SpoolSegment = segs[j - 1u64].clone()
-            segs[j - 1u64] = segs[j].clone()
-            segs[j] = tmp
-            j -= 1u64
+priv fn merge_sort_segments(
+    mut segs: Vec<SpoolSegment>,
+    mut aux: Vec<SpoolSegment>,
+    lo: u64,
+    hi: u64,
+) {
+    if hi - lo <= 16u64 {
+        let i: u64 = lo + 1u64
+        while i < hi {
+            let j: u64 = i
+            while j > lo && segs[j - 1u64].seq > segs[j].seq {
+                let tmp: SpoolSegment = segs[j - 1u64].clone()
+                segs[j - 1u64] = segs[j].clone()
+                segs[j] = tmp
+                j -= 1u64
+            }
+            i += 1u64
         }
-        i += 1u64
+        return
     }
+    let mid: u64 = lo + (hi - lo) / 2u64
+    merge_sort_segments(mut segs, mut aux, lo, mid)
+    merge_sort_segments(mut segs, mut aux, mid, hi)
+    if segs[mid - 1u64].seq <= segs[mid].seq {
+        return
+    }
+    aux.clear()
+    let left: u64 = lo
+    let right: u64 = mid
+    while left < mid && right < hi {
+        if segs[left].seq <= segs[right].seq {
+            aux.push(segs[left].clone())
+            left += 1u64
+        } else {
+            aux.push(segs[right].clone())
+            right += 1u64
+        }
+    }
+    while left < mid {
+        aux.push(segs[left].clone())
+        left += 1u64
+    }
+    while right < hi {
+        aux.push(segs[right].clone())
+        right += 1u64
+    }
+    let k: u64 = 0u64
+    while k < aux.len() {
+        segs[lo + k] = aux[k].clone()
+        k += 1u64
+    }
+}
+
+priv fn sort_segments_by_seq(mut segs: Vec<SpoolSegment>) {
+    if segs.len() <= 1u64 {
+        return
+    }
+    let aux: Vec<SpoolSegment> = Vec.with_capacity(segs.len())
+    merge_sort_segments(mut segs, mut aux, 0u64, segs.len())
 }
 
 /// Opens (or creates) a durable disk spool in `dir` capped at `max_bytes`,
@@ -211,6 +259,7 @@ pub fn Spool.open(
         pending: pending
         pending_head: 0u64
         in_flight: []
+        pending_unlinks: []
     }
 }
 
@@ -413,11 +462,9 @@ priv fn remove_in_flight_at(mut s: Spool, idx: u64) -> SpoolSegment {
     found
 }
 
-/// Acknowledges successful delivery of `seq`, deleting its file from disk and
-/// releasing its byte quota ONLY after removal is confirmed (or already missing).
-pub fn Spool.ack(mut s: Spool, seq: u64) needs { std.sys.Fs } fails { SpoolError } {
-    let .Some(idx) = find_in_flight(s, seq) else { return }
-    let seg: SpoolSegment = s.in_flight[idx].clone()
+/// Removes a delivered segment file from disk OUTSIDE the `Spool` mutex so
+/// filesystem metadata latency never blocks producers or other workers.
+pub fn unlink_segment_file(seg: SpoolSegment) needs { std.sys.Fs } fails { SpoolError } {
     match (try std.sys.Fs.remove(seg.path)) {
         .Ok(()) => (),
         .Err(err) => {
@@ -426,6 +473,52 @@ pub fn Spool.ack(mut s: Spool, seq: u64) needs { std.sys.Fs } fails { SpoolError
             }
         },
     }
+}
+
+/// Releases in-flight tracking and byte quota for a segment whose file has
+/// already been removed via `unlink_segment_file`. Runs in O(workers) with zero I/O.
+pub fn Spool.ack_unlinked(mut s: Spool, seq: u64) {
+    let .Some(idx) = find_in_flight(s, seq) else { return }
+    let seg: SpoolSegment = remove_in_flight_at(mut s, idx)
+    s.total_bytes = std.u64.saturating_sub(s.total_bytes, seg.bytes)
+}
+
+/// Moves a delivered (or unrecoverable) segment whose unlink failed out of
+/// `in_flight` into `pending_unlinks` while RETAINING its byte quota so it is
+/// never replayed to ClickHouse and cannot violate disk quota accounting.
+pub fn Spool.defer_unlink(mut s: Spool, seq: u64) {
+    let .Some(idx) = find_in_flight(s, seq) else { return }
+    let seg: SpoolSegment = remove_in_flight_at(mut s, idx)
+    s.pending_unlinks.push(seg)
+}
+
+/// Pops one segment awaiting deferred unlink retry, if any.
+pub fn Spool.take_pending_unlink(mut s: Spool) -> Option<SpoolSegment> {
+    if s.pending_unlinks.is_empty() {
+        return Option.None
+    }
+    match (try s.pending_unlinks.pop()) {
+        .Ok(seg) => Option.Some(seg),
+        .Err(_) => Option.None,
+    }
+}
+
+/// Re-queues a segment whose deferred unlink retry failed again, keeping its quota reserved.
+pub fn Spool.requeue_pending_unlink(mut s: Spool, seg: SpoolSegment) {
+    s.pending_unlinks.push(seg.clone())
+}
+
+/// Releases reserved byte quota after a deferred unlink succeeds.
+pub fn Spool.release_deferred_unlink(mut s: Spool, bytes: u64) {
+    s.total_bytes = std.u64.saturating_sub(s.total_bytes, bytes)
+}
+
+/// Acknowledges successful delivery of `seq`, deleting its file from disk and
+/// releasing its byte quota ONLY after removal is confirmed (or already missing).
+pub fn Spool.ack(mut s: Spool, seq: u64) needs { std.sys.Fs } fails { SpoolError } {
+    let .Some(idx) = find_in_flight(s, seq) else { return }
+    let seg: SpoolSegment = s.in_flight[idx].clone()
+    unlink_segment_file(seg)?
     let _ = remove_in_flight_at(mut s, idx)
     s.total_bytes = std.u64.saturating_sub(s.total_bytes, seg.bytes)
 }

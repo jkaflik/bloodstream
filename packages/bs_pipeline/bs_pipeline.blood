@@ -196,7 +196,17 @@ pub fn PipelineMetrics.close(move m: PipelineMetrics) {
 
 /// Records one accepted or rejected HTTP request and its sample count.
 pub fn PipelineMetrics.record_request(m: PipelineMetrics, status: u16, samples: u64) {
-    let status_label: str = "$status"
+    let status_label: str = match status {
+        204u16 => "204",
+        200u16 => "200",
+        400u16 => "400",
+        413u16 => "413",
+        415u16 => "415",
+        429u16 => "429",
+        500u16 => "500",
+        503u16 => "503",
+        _ => "$status",
+    }
     let _ = m.received_requests_total.add([status_label], 1u64) ?? ()
     m.received_samples_total.add(samples)
 }

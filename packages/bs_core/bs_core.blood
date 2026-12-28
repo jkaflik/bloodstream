@@ -7,10 +7,34 @@ namespace bs_core
 /// `bytes[offsets[id]..offsets[id + 1]]`. Every distinct ID in the pool has
 /// distinct byte contents, so downstream `LowCardinality` encoders can
 /// deduplicate columns in O(1) using flat `u32` remap tables without hashing.
+///
+/// Deduplication uses a flat power-of-two open-addressed `slots: Vec<u32>`
+/// table (0 = empty, non-zero = pool ID) indexing directly into `bytes` and
+/// `offsets` — zero duplicate heap key allocations and single-probe interning.
 pub struct StringPool {
     pub bytes: Vec<u8>
     pub offsets: Vec<u32>
-    priv index: std.Map<str, u32>
+    priv slots: Vec<u32>
+    priv index_len: u64
+}
+
+const POOL_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_pool_bytes(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    if n >= 32u64 {
+        return std.hash.xxh64(raw, POOL_HASH_SEED)
+    }
+    // Fast FNV-1a + finalizer for short strings (<= 31 bytes: keys, severity, labels, streams).
+    let h: u64 = 0xcbf29ce484222325u64 ^ n
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ raw[i].to_u64()) * 0x100000001b3u64
+        i += 1u64
+    }
+    h ^ (h >> 33u64)
 }
 
 impl std.Eq for StringPool {
@@ -19,11 +43,31 @@ impl std.Eq for StringPool {
     }
 }
 
+priv fn next_pow2_slots(min_items: u64) -> u64 {
+    let target: u64 = std.num.max<u64>(16u64, std.u64.saturating_mul(min_items, 2u64))
+    let cap: u64 = 16u64
+    while cap < target && cap < (1u64 << 30u64) {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+priv fn zero_u32_vec(n: u64) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0u32)
+        i += 1u64
+    }
+    v
+}
+
 pub fn StringPool.new() -> StringPool {
     StringPool {
         bytes: []
         offsets: [0u32, 0u32]
-        index: std.Map.new<str, u32>()
+        slots: []
+        index_len: 0u64
     }
 }
 
@@ -31,13 +75,16 @@ pub fn StringPool.with_capacity(strings_cap: u64, bytes_cap: u64) -> StringPool 
     let offsets: Vec<u32> = Vec.with_capacity(strings_cap + 2u64)
     offsets.push(0u32)
     offsets.push(0u32)
+    let slot_cap: u64 = if strings_cap > 0u64 { next_pow2_slots(strings_cap) } else { 0u64 }
     StringPool {
         bytes: Vec.with_capacity_u8(bytes_cap)
         offsets: offsets
-        index: std.Map.with_capacity<str, u32>(strings_cap)
+        slots: if slot_cap > 0u64 { zero_u32_vec(slot_cap) } else { [] }
+        index_len: 0u64
     }
 }
 
+@inline(always)
 pub fn StringPool.len(p: StringPool) -> u64 {
     if p.offsets.len() > 0u64 { p.offsets.len() - 1u64 } else { 0u64 }
 }
@@ -46,6 +93,7 @@ pub fn StringPool.byte_len(p: StringPool) -> u64 {
     p.bytes.len()
 }
 
+@inline(always)
 pub fn StringPool.get_bytes(p: StringPool, id: u32) -> [u8] {
     let idx: u64 = id.to_u64()
     if idx + 1u64 >= p.offsets.len() {
@@ -56,6 +104,7 @@ pub fn StringPool.get_bytes(p: StringPool, id: u32) -> [u8] {
     p.bytes.view_of()[start..end]
 }
 
+@inline(always)
 pub fn StringPool.get_len(p: StringPool, id: u32) -> u64 {
     let idx: u64 = id.to_u64()
     if idx + 1u64 >= p.offsets.len() {
@@ -70,16 +119,47 @@ pub fn StringPool.get_str(p: StringPool, id: u32) -> str {
     std.text.from_utf8_lossy(p.get_bytes(id))
 }
 
-priv fn StringPool.ensure_index(mut p: StringPool) {
+priv fn StringPool.rehash(mut p: StringPool, new_cap: u64) {
+    let slots: Vec<u32> = zero_u32_vec(new_cap)
+    let mask: u64 = new_cap - 1u64
+    let raw_bytes: [u8] = p.bytes.view_of()
     let count: u64 = p.len()
-    if !p.index.is_empty() || count <= 1u64 {
-        return
-    }
     let id: u64 = 1u64
     while id < count {
-        let s: str = p.get_str(id.to_u32())
-        p.index.insert(s, id.to_u32())
+        let s: u64 = p.offsets[id].to_u64()
+        let e: u64 = p.offsets[id + 1u64].to_u64()
+        let h: u64 = hash_pool_bytes(raw_bytes[s..e])
+        let pos: u64 = h & mask
+        while slots[pos] != 0u32 {
+            pos = (pos + 1u64) & mask
+        }
+        slots[pos] = id.to_u32()
         id += 1u64
+    }
+    p.slots = slots
+    p.index_len = if count > 1u64 { count - 1u64 } else { 0u64 }
+}
+
+priv fn StringPool.ensure_index_for_insert(mut p: StringPool) {
+    let count: u64 = p.len()
+    let needed: u64 = if count > 1u64 { count } else { 1u64 }
+    let cur_cap: u64 = p.slots.len()
+    if cur_cap == 0u64 {
+        p.rehash(next_pow2_slots(needed))
+        return
+    }
+    if p.index_len + 1u64 < count {
+        // Pool was populated via bulk append or frozen; rebuild index.
+        let target: u64 = if std.u64.saturating_mul(needed, 2u64) > cur_cap {
+            next_pow2_slots(needed)
+        } else {
+            cur_cap
+        }
+        p.rehash(target)
+        return
+    }
+    if std.u64.saturating_mul(p.index_len + 1u64, 2u64) > cur_cap {
+        p.rehash(cur_cap << 1u64)
     }
 }
 
@@ -92,61 +172,75 @@ const MAX_POOL_BYTES: u64 = 0xffff_ffffu64
 pub fn StringPool.allocated_bytes(p: StringPool) -> u64 {
     let buf_bytes: u64 = p.bytes.cap()
     let off_bytes: u64 = std.u64.saturating_mul(p.offsets.cap(), 4u64)
-    let map_bytes: u64 = std.u64.saturating_mul(p.index.capacity(), 64u64)
-    std.u64.saturating_add(std.u64.saturating_add(buf_bytes, off_bytes), map_bytes)
+    let slot_bytes: u64 = std.u64.saturating_mul(p.slots.cap(), 4u64)
+    std.u64.saturating_add(std.u64.saturating_add(buf_bytes, off_bytes), slot_bytes)
 }
 
 pub fn StringPool.index_capacity(p: StringPool) -> u64 {
-    p.index.capacity()
+    p.slots.cap()
 }
 
 /// Interns `s` and returns its unique pool ID (`0` for `""`).
+@inline(always)
 pub fn StringPool.intern(mut p: StringPool, s: str) -> u32 {
-    if s.is_empty() {
-        return 0u32
-    }
-    p.ensure_index()
-    match p.index.lookup_str(s) {
-        .Some(id) => id,
-        .None => {
-            let count: u64 = p.len()
-            assert count < MAX_POOL_STRINGS
-            assert s.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, p.bytes.len())
-            let id: u32 = count.to_u32()
-            p.bytes.push_str(s)
-            p.offsets.push(p.bytes.len().to_u32())
-            p.index.insert(s.clone(), id)
-            id
-        },
-    }
+    let raw: [u8] = s
+    p.intern_bytes(raw)
 }
 
 /// Interns UTF-8 byte slice `raw` and returns its unique pool ID (`0` for empty).
-/// Cache hits perform zero heap allocations.
+/// Performs a single probe and zero duplicate key heap allocations on both hits and misses.
 pub fn StringPool.intern_bytes(mut p: StringPool, raw: [u8]) -> u32 {
-    if raw.len() == 0u64 {
+    let rlen: u64 = raw.len()
+    if rlen == 0u64 {
         return 0u32
     }
-    p.ensure_index()
-    match p.index.lookup_bytes(raw) {
-        .Some(id) => id,
-        .None => {
+    let slen: u64 = p.slots.len()
+    if slen == 0u64 || p.index_len + 1u64 < p.len() {
+        p.ensure_index_for_insert()
+        slen = p.slots.len()
+    }
+    let h: u64 = hash_pool_bytes(raw)
+    let mask: u64 = slen - 1u64
+    let pos: u64 = h & mask
+    let pool_bytes: [u8] = p.bytes.view_of()
+    while true {
+        let existing: u32 = p.slots[pos]
+        if existing == 0u32 {
+            if std.u64.saturating_mul(p.index_len + 1u64, 2u64) > slen {
+                p.rehash(slen << 1u64)
+                slen = p.slots.len()
+                mask = slen - 1u64
+                pos = h & mask
+                while p.slots[pos] != 0u32 {
+                    pos = (pos + 1u64) & mask
+                }
+            }
             let count: u64 = p.len()
             assert count < MAX_POOL_STRINGS
-            assert raw.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, p.bytes.len())
+            assert rlen <= std.u64.saturating_sub(MAX_POOL_BYTES, p.bytes.len())
             let id: u32 = count.to_u32()
             p.bytes.push_bytes(raw)
             p.offsets.push(p.bytes.len().to_u32())
-            p.index.insert(std.text.from_utf8_lossy(raw), id)
-            id
-        },
+            p.slots[pos] = id
+            p.index_len += 1u64
+            return id
+        }
+        let idx: u64 = existing.to_u64()
+        let s: u64 = p.offsets[idx].to_u64()
+        let e: u64 = p.offsets[idx + 1u64].to_u64()
+        if e - s == rlen && std.bytes.eq(pool_bytes[s..e], raw) {
+            return existing
+        }
+        pos = (pos + 1u64) & mask
     }
+    0u32
 }
 
-/// Releases the deduplication hash map once no further writes are expected.
+/// Releases the deduplication index once no further writes are expected.
 pub fn StringPool.freeze(mut p: StringPool) {
-    if !p.index.is_empty() {
-        let _ = std.mem.replace(mut p.index, std.Map.new<str, u32>())
+    if !p.slots.is_empty() {
+        p.slots = []
+        p.index_len = 0u64
     }
 }
 
@@ -155,7 +249,16 @@ pub fn StringPool.clear(mut p: StringPool) {
     p.offsets.clear()
     p.offsets.push(0u32)
     p.offsets.push(0u32)
-    p.index.clear()
+    if p.slots.len() > 65_536u64 {
+        p.slots = []
+    } else if p.index_len > 0u64 {
+        let i: u64 = 0u64
+        while i < p.slots.len() {
+            p.slots[i] = 0u32
+            i += 1u64
+        }
+    }
+    p.index_len = 0u64
 }
 
 /// Compact interned columnar representation of decoded Prometheus samples.
@@ -460,6 +563,52 @@ pub fn SampleBatch.append_from(mut dst: SampleBatch, src: SampleBatch) {
         return
     }
 
+    // Fast path when `dst` is empty: identity string IDs, bulk copy without hashing/remapping.
+    if dst.rows == 0u64 && dst.strings.len() <= 1u64 {
+        dst.strings.bytes.clear()
+        dst.strings.bytes.push_bytes(src.strings.bytes.view_of())
+        dst.strings.offsets.clear()
+        let oi: u64 = 0u64
+        while oi < src.strings.offsets.len() {
+            dst.strings.offsets.push(src.strings.offsets[oi])
+            oi += 1u64
+        }
+        dst.strings.index_len = 0u64
+
+        let i: u64 = 0u64
+        while i < src.rows {
+            dst.metric_name_ids.push(src.metric_name_ids[i])
+            dst.service_name_ids.push(src.service_name_ids[i])
+            dst.instance_ids.push(src.instance_ids[i])
+            dst.description_ids.push(src.description_ids[i])
+            dst.unit_ids.push(src.unit_ids[i])
+            dst.start_time_ns.push(src.start_time_ns[i])
+            dst.time_ns.push(src.time_ns[i])
+            dst.values.push(src.values[i])
+            dst.flags.push(src.flags[i])
+            dst.attr_offsets.push(src.attr_offsets[i])
+            dst.res_attr_offsets.push(src.res_attr_offsets[i])
+            i += 1u64
+        }
+        let a: u64 = 0u64
+        while a < src.attr_key_ids.len() {
+            dst.attr_key_ids.push(src.attr_key_ids[a])
+            dst.attr_val_ids.push(src.attr_val_ids[a])
+            a += 1u64
+        }
+        let r: u64 = 0u64
+        while r < src.res_attr_key_ids.len() {
+            dst.res_attr_key_ids.push(src.res_attr_key_ids[r])
+            dst.res_attr_val_ids.push(src.res_attr_val_ids[r])
+            r += 1u64
+        }
+        dst.rows = src.rows
+        dst.histograms_count += src.histograms_count
+        dst.exemplars_count += src.exemplars_count
+        dst.expanded_str_bytes = src.expanded_str_bytes
+        return
+    }
+
     let src_pool_len: u64 = src.strings.len()
     let remap: Vec<u32> = Vec.with_capacity(src_pool_len)
     if src_pool_len > 0u64 {
@@ -586,6 +735,55 @@ pub struct LogBatch {
     pub expanded_str_bytes: u64 = 0u64
 }
 
+/// Pre-interned metadata IDs for `LogBatch.push_log_ids`.
+@derive(Copy, Eq)
+pub struct LogRecordMetaIds {
+    pub timestamp_ns: i64 = 0i64
+    pub trace_id: u32 = 0u32
+    pub span_id: u32 = 0u32
+    pub trace_flags: u8 = 0u8
+    pub severity_text: u32 = 0u32
+    pub severity_number: u8 = 0u8
+    pub service_name: u32 = 0u32
+    pub resource_schema_url: u32 = 0u32
+    pub scope_schema_url: u32 = 0u32
+    pub scope_name: u32 = 0u32
+    pub scope_version: u32 = 0u32
+    pub meta_expanded_bytes: u64 = 0u64
+}
+
+pub fn LogBatch.with_capacity(cap: u64) -> LogBatch {
+    let body_offsets: Vec<u32> = Vec.with_capacity(cap + 1u64)
+    body_offsets.push(0u32)
+    LogBatch {
+        rows: 0u64
+        strings: StringPool.with_capacity(std.num.min<u64>(cap, 256u64), std.u64.saturating_mul(std.num.min<u64>(cap, 256u64), 24u64))
+        timestamps_ns: Vec.with_capacity(cap)
+        trace_id_ids: Vec.with_capacity(cap)
+        span_id_ids: Vec.with_capacity(cap)
+        trace_flags: Vec.with_capacity_u8(cap)
+        severity_text_ids: Vec.with_capacity(cap)
+        severity_numbers: Vec.with_capacity_u8(cap)
+        service_name_ids: Vec.with_capacity(cap)
+        body_bytes: Vec.with_capacity_u8(std.u64.saturating_mul(cap, 128u64))
+        body_offsets: body_offsets
+        resource_schema_url_ids: Vec.with_capacity(cap)
+        res_attr_offsets: Vec.with_capacity(cap)
+        res_attr_key_ids: Vec.with_capacity(std.u64.saturating_mul(cap, 8u64))
+        res_attr_val_ids: Vec.with_capacity(std.u64.saturating_mul(cap, 8u64))
+        scope_schema_url_ids: Vec.with_capacity(cap)
+        scope_name_ids: Vec.with_capacity(cap)
+        scope_version_ids: Vec.with_capacity(cap)
+        scope_attr_offsets: Vec.with_capacity(cap)
+        scope_attr_key_ids: []
+        scope_attr_val_ids: []
+        log_attr_offsets: Vec.with_capacity(cap)
+        log_attr_key_ids: Vec.with_capacity(std.u64.saturating_mul(cap, 2u64))
+        log_attr_val_ids: Vec.with_capacity(std.u64.saturating_mul(cap, 2u64))
+        expanded_str_bytes: 0u64
+    }
+}
+
 pub fn LogBatch.new() -> LogBatch {
     LogBatch {
         rows: 0u64
@@ -700,6 +898,77 @@ pub fn LogBatch.allocated_bytes(b: LogBatch) -> u64 {
     )
 }
 
+/// Appends one log record using pre-interned `StringPool` IDs (zero per-record
+/// string hashing or cloning for repeated resource/scope/pod metadata).
+pub fn LogBatch.push_log_ids(
+    mut b: LogBatch,
+    meta: LogRecordMetaIds,
+    body: [u8],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    res_val_bytes: u64,
+    scope_key_ids: [u32],
+    scope_val_ids: [u32],
+    scope_val_bytes: u64,
+    log_key_ids: [u32],
+    log_val_ids: [u32],
+    log_val_bytes: u64,
+) {
+    assert body.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.body_bytes.len())
+    b.timestamps_ns.push(meta.timestamp_ns)
+    b.trace_id_ids.push(meta.trace_id)
+    b.span_id_ids.push(meta.span_id)
+    b.trace_flags.push(meta.trace_flags)
+    b.severity_text_ids.push(meta.severity_text)
+    b.severity_numbers.push(meta.severity_number)
+    b.service_name_ids.push(meta.service_name)
+
+    b.body_bytes.push_bytes(body)
+    b.body_offsets.push(b.body_bytes.len().to_u32())
+
+    b.resource_schema_url_ids.push(meta.resource_schema_url)
+    b.scope_schema_url_ids.push(meta.scope_schema_url)
+    b.scope_name_ids.push(meta.scope_name)
+    b.scope_version_ids.push(meta.scope_version)
+
+    let rn: u64 = std.num.min<u64>(res_key_ids.len(), res_val_ids.len())
+    assert rn <= std.u64.saturating_sub(MAX_POOL_BYTES, b.res_attr_key_ids.len())
+    let ri: u64 = 0u64
+    while ri < rn {
+        b.res_attr_key_ids.push(res_key_ids[ri])
+        b.res_attr_val_ids.push(res_val_ids[ri])
+        ri += 1u64
+    }
+    b.res_attr_offsets.push(b.res_attr_key_ids.len().to_u32())
+
+    let sn: u64 = std.num.min<u64>(scope_key_ids.len(), scope_val_ids.len())
+    assert sn <= std.u64.saturating_sub(MAX_POOL_BYTES, b.scope_attr_key_ids.len())
+    let si: u64 = 0u64
+    while si < sn {
+        b.scope_attr_key_ids.push(scope_key_ids[si])
+        b.scope_attr_val_ids.push(scope_val_ids[si])
+        si += 1u64
+    }
+    b.scope_attr_offsets.push(b.scope_attr_key_ids.len().to_u32())
+
+    let ln: u64 = std.num.min<u64>(log_key_ids.len(), log_val_ids.len())
+    assert ln <= std.u64.saturating_sub(MAX_POOL_BYTES, b.log_attr_key_ids.len())
+    let li: u64 = 0u64
+    while li < ln {
+        b.log_attr_key_ids.push(log_key_ids[li])
+        b.log_attr_val_ids.push(log_val_ids[li])
+        li += 1u64
+    }
+    b.log_attr_offsets.push(b.log_attr_key_ids.len().to_u32())
+
+    let added: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(meta.meta_expanded_bytes, res_val_bytes),
+        std.u64.saturating_add(scope_val_bytes, log_val_bytes),
+    )
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, added)
+    b.rows += 1u64
+}
+
 /// Appends one log record to `b`, storing `body` in the flat body buffer and
 /// interning metadata and attribute strings in `b.strings`.
 pub fn LogBatch.push_log(
@@ -795,6 +1064,61 @@ pub fn LogBatch.append_from(mut dst: LogBatch, src: LogBatch) {
     assert src.res_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.res_attr_key_ids.len())
     assert src.scope_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.scope_attr_key_ids.len())
     assert src.log_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.log_attr_key_ids.len())
+
+    // Fast path when `dst` is empty: identity string IDs, bulk copy without hashing/remapping.
+    if dst.rows == 0u64 && dst.strings.len() <= 1u64 {
+        dst.strings.bytes.clear()
+        dst.strings.bytes.push_bytes(src.strings.bytes.view_of())
+        dst.strings.offsets.clear()
+        let oi: u64 = 0u64
+        while oi < src.strings.offsets.len() {
+            dst.strings.offsets.push(src.strings.offsets[oi])
+            oi += 1u64
+        }
+        dst.strings.index_len = 0u64
+
+        dst.body_bytes.push_bytes(src.body_bytes.view_of())
+        let i: u64 = 0u64
+        while i < src.rows {
+            dst.timestamps_ns.push(src.timestamps_ns[i])
+            dst.trace_id_ids.push(src.trace_id_ids[i])
+            dst.span_id_ids.push(src.span_id_ids[i])
+            dst.trace_flags.push(src.trace_flags[i])
+            dst.severity_text_ids.push(src.severity_text_ids[i])
+            dst.severity_numbers.push(src.severity_numbers[i])
+            dst.service_name_ids.push(src.service_name_ids[i])
+            dst.body_offsets.push(src.body_offsets[i + 1u64])
+            dst.resource_schema_url_ids.push(src.resource_schema_url_ids[i])
+            dst.res_attr_offsets.push(src.res_attr_offsets[i])
+            dst.scope_schema_url_ids.push(src.scope_schema_url_ids[i])
+            dst.scope_name_ids.push(src.scope_name_ids[i])
+            dst.scope_version_ids.push(src.scope_version_ids[i])
+            dst.scope_attr_offsets.push(src.scope_attr_offsets[i])
+            dst.log_attr_offsets.push(src.log_attr_offsets[i])
+            i += 1u64
+        }
+        let r: u64 = 0u64
+        while r < src.res_attr_key_ids.len() {
+            dst.res_attr_key_ids.push(src.res_attr_key_ids[r])
+            dst.res_attr_val_ids.push(src.res_attr_val_ids[r])
+            r += 1u64
+        }
+        let s: u64 = 0u64
+        while s < src.scope_attr_key_ids.len() {
+            dst.scope_attr_key_ids.push(src.scope_attr_key_ids[s])
+            dst.scope_attr_val_ids.push(src.scope_attr_val_ids[s])
+            s += 1u64
+        }
+        let l: u64 = 0u64
+        while l < src.log_attr_key_ids.len() {
+            dst.log_attr_key_ids.push(src.log_attr_key_ids[l])
+            dst.log_attr_val_ids.push(src.log_attr_val_ids[l])
+            l += 1u64
+        }
+        dst.rows = src.rows
+        dst.expanded_str_bytes = src.expanded_str_bytes
+        return
+    }
 
     let src_pool_len: u64 = src.strings.len()
     let remap: Vec<u32> = Vec.with_capacity(src_pool_len)

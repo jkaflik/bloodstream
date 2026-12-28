@@ -607,7 +607,7 @@ priv fn persist_payload_once(
 priv fn flush_pending_to_spool(
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut pending: bs_core.LogBatch,
-    mut scratch: std.bytes.Bytes,
+    mut scratch: bs_clickhouse.EncodeScratch,
     spool: std.sync.Shared<std.sync.Mutex<bs_spool.Spool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: OtelMetrics,
@@ -618,11 +618,9 @@ priv fn flush_pending_to_spool(
     }
     patch_missing_timestamps(mut pending, std.sys.Clock.wall().ns)
     let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
-        bs_clickhouse.encode_and_compress_logs_with_buf(ch_cfg, pending, mut scratch)?
+        bs_clickhouse.encode_and_compress_logs_with_scratch(ch_cfg, pending, mut scratch)?
     }
-    if scratch.cap() > 8_388_608u64 {
-        let _ = std.mem.replace(mut scratch, std.bytes.Bytes.new())
-    }
+    scratch.trim_if_oversized(8_388_608u64)
 
     let comp_tag: str = compression_tag(ch_cfg.compression)
     let persisted: bool = match move encoded {
@@ -662,7 +660,7 @@ priv fn flush_pending_to_spool(
         },
     }
 
-    if pending.allocated_bytes() > 8_388_608u64 || pending.strings.index_capacity() > 16_384u64 {
+    if pending.allocated_bytes() > 8_388_608u64 || pending.strings.index_capacity() > 32_768u64 {
         let _ = std.mem.replace(mut pending, bs_core.LogBatch.new())
     } else {
         pending.clear()
@@ -670,42 +668,81 @@ priv fn flush_pending_to_spool(
     persisted
 }
 
-priv fn persist_committed_checkpoints(
-    cfg: OtelConfig,
-    mut pending_filelog_cp: Option<str>,
-    mut saved_filelog_cp: str,
-    mut pending_journald_cursor: Option<str>,
-    mut saved_journald_cursor: str,
-) needs { std.sys.Fs } {
-    match pending_filelog_cp {
-        .Some(snap) => {
-            if snap != saved_filelog_cp {
-                let cp_path: str = "${cfg.state_dir}/filelog.checkpoints"
-                if bs_otel.write_checkpoint_snapshot(cp_path, snap) {
-                    saved_filelog_cp = snap.clone()
-                }
-            }
-            pending_filelog_cp = Option.None
-        },
-        .None => (),
-    }
-    match pending_journald_cursor {
-        .Some(cur) => {
-            if cur != saved_journald_cursor {
-                let cur_path: str = "${cfg.state_dir}/journald.cursor"
-                if bs_otel.save_journald_cursor(cur_path, cur) {
-                    saved_journald_cursor = cur.clone()
-                }
-            }
-            pending_journald_cursor = Option.None
-        },
-        .None => (),
+priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
+    if std.u64.saturating_sub(now_ns, last_trim_ns) >= 30_000_000_000u64 {
+        let _ = std.mem.trim_heap()
+        last_trim_ns = now_ns
     }
 }
 
-/// Drains `ingest_ch`, accumulates streaming log records in place, encodes+compresses
-/// into `Native`, persists segments durably into `shared_spool`, and advances
-/// filelog/journald checkpoints or OTLP HTTP acks ONLY after confirmed disk commit.
+priv fn persist_committed_checkpoints(
+    cfg: OtelConfig,
+    mut committed_filelog_cp: Option<str>,
+    mut saved_filelog_cp: str,
+    mut committed_journald_cursor: Option<str>,
+    mut saved_journald_cursor: str,
+    now_ns: u64,
+    mut last_cp_write_ns: u64,
+    force: bool,
+) needs { std.sys.Fs } {
+    if !force && std.u64.saturating_sub(now_ns, last_cp_write_ns) < 1_000_000_000u64 {
+        return
+    }
+    let wrote: bool = false
+    match committed_filelog_cp {
+        .Some(snap) => {
+            if snap == saved_filelog_cp {
+                committed_filelog_cp = Option.None
+            } else {
+                let cp_path: str = "${cfg.state_dir}/filelog.checkpoints"
+                if bs_otel.write_checkpoint_snapshot(cp_path, snap) {
+                    saved_filelog_cp = snap.clone()
+                    committed_filelog_cp = Option.None
+                    wrote = true
+                }
+            }
+        },
+        .None => (),
+    }
+    match committed_journald_cursor {
+        .Some(cur) => {
+            if cur == saved_journald_cursor {
+                committed_journald_cursor = Option.None
+            } else {
+                let cur_path: str = "${cfg.state_dir}/journald.cursor"
+                if bs_otel.save_journald_cursor(cur_path, cur) {
+                    saved_journald_cursor = cur.clone()
+                    committed_journald_cursor = Option.None
+                    wrote = true
+                }
+            }
+        },
+        .None => (),
+    }
+    if wrote {
+        last_cp_write_ns = now_ns
+    }
+}
+
+priv fn promote_checkpoints(
+    mut pending_filelog_cp: Option<str>,
+    mut committed_filelog_cp: Option<str>,
+    mut pending_journald_cursor: Option<str>,
+    mut committed_journald_cursor: Option<str>,
+) {
+    let taken_cp: Option<str> = std.mem.replace(mut pending_filelog_cp, Option.None)
+    if taken_cp is .Some(_) {
+        committed_filelog_cp = taken_cp
+    }
+    let taken_cur: Option<str> = std.mem.replace(mut pending_journald_cursor, Option.None)
+    if taken_cur is .Some(_) {
+        committed_journald_cursor = taken_cur
+    }
+}
+
+/// Drains `ingest_ch`, accumulates streaming log records in place, group-commits
+/// concurrent OTLP `/v1/logs` requests into one `Native` segment + single `fsync`,
+/// and advances checkpoints/HTTP acks ONLY after confirmed durable disk commit.
 priv fn run_log_batcher(
     cfg: OtelConfig,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
@@ -717,15 +754,19 @@ priv fn run_log_batcher(
     pm: OtelMetrics,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let pending: bs_core.LogBatch = bs_core.LogBatch.new()
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
     let first_ns: Option<u64> = Option.None
     let flush_ns: u64 = std.u64.saturating_mul(cfg.batch_flush_ms, 1_000_000u64)
-    let flushes_since_trim: u64 = 0u64
+    let last_trim_ns: u64 = std.sys.Clock.now()
+    let last_cp_write_ns: u64 = 0u64
     let running: bool = true
     let pending_filelog_cp: Option<str> = Option.None
+    let committed_filelog_cp: Option<str> = Option.None
     let saved_filelog_cp: str = ""
     let pending_journald_cursor: Option<str> = Option.None
+    let committed_journald_cursor: Option<str> = Option.None
     let saved_journald_cursor: str = ""
+    let stream_gap_frozen: bool = false
     let comp_tag: str = compression_tag(ch_cfg.compression)
 
     while running {
@@ -735,34 +776,52 @@ priv fn run_log_batcher(
                 .Some(t0) => {
                     if now >= std.u64.saturating_add(t0, flush_ns) {
                         if flush_pending_to_spool(ch_cfg, mut pending, mut scratch, spool, stop_flag, pm) {
-                            persist_committed_checkpoints(
-                                cfg,
-                                mut pending_filelog_cp,
-                                mut saved_filelog_cp,
-                                mut pending_journald_cursor,
-                                mut saved_journald_cursor,
-                            )
+                            if !stream_gap_frozen {
+                                promote_checkpoints(
+                                    mut pending_filelog_cp,
+                                    mut committed_filelog_cp,
+                                    mut pending_journald_cursor,
+                                    mut committed_journald_cursor,
+                                )
+                                persist_committed_checkpoints(
+                                    cfg,
+                                    mut committed_filelog_cp,
+                                    mut saved_filelog_cp,
+                                    mut committed_journald_cursor,
+                                    mut saved_journald_cursor,
+                                    now,
+                                    mut last_cp_write_ns,
+                                    false,
+                                )
+                            } else {
+                                pending_filelog_cp = Option.None
+                                pending_journald_cursor = Option.None
+                            }
                         } else {
+                            stream_gap_frozen = true
                             pending_filelog_cp = Option.None
                             pending_journald_cursor = Option.None
                         }
                         first_ns = Option.None
-                        flushes_since_trim += 1u64
-                        if flushes_since_trim >= 16u64 {
-                            let _ = std.mem.trim_heap()
-                            flushes_since_trim = 0u64
-                        }
+                        maybe_periodic_trim(now, mut last_trim_ns)
                     }
                 },
                 .None => (),
             }
+        } else {
+            persist_committed_checkpoints(
+                cfg,
+                mut committed_filelog_cp,
+                mut saved_filelog_cp,
+                mut committed_journald_cursor,
+                mut saved_journald_cursor,
+                now,
+                mut last_cp_write_ns,
+                false,
+            )
         }
 
         let wait_ns: u64 = if pending.is_empty() {
-            if flushes_since_trim > 0u64 && ingest_ch.len() == 0u64 {
-                let _ = std.mem.trim_heap()
-                flushes_since_trim = 0u64
-            }
             250_000_000u64
         } else {
             match first_ns {
@@ -782,27 +841,49 @@ priv fn run_log_batcher(
                         && (pending.len() + incoming.len() > cfg.batch_max_rows
                             || pending.expanded_bytes() + incoming.expanded_bytes() > cfg.batch_max_bytes)
                     {
+                        let flush_now: u64 = std.sys.Clock.now()
                         if flush_pending_to_spool(ch_cfg, mut pending, mut scratch, spool, stop_flag, pm) {
-                            persist_committed_checkpoints(
-                                cfg,
-                                mut pending_filelog_cp,
-                                mut saved_filelog_cp,
-                                mut pending_journald_cursor,
-                                mut saved_journald_cursor,
-                            )
+                            if !stream_gap_frozen {
+                                promote_checkpoints(
+                                    mut pending_filelog_cp,
+                                    mut committed_filelog_cp,
+                                    mut pending_journald_cursor,
+                                    mut committed_journald_cursor,
+                                )
+                                persist_committed_checkpoints(
+                                    cfg,
+                                    mut committed_filelog_cp,
+                                    mut saved_filelog_cp,
+                                    mut committed_journald_cursor,
+                                    mut saved_journald_cursor,
+                                    flush_now,
+                                    mut last_cp_write_ns,
+                                    false,
+                                )
+                            } else {
+                                pending_filelog_cp = Option.None
+                                pending_journald_cursor = Option.None
+                            }
                         } else {
+                            stream_gap_frozen = true
                             pending_filelog_cp = Option.None
                             pending_journald_cursor = Option.None
                         }
                         first_ns = Option.None
                     }
                     let was_empty: bool = pending.is_empty()
-                    pending.append_from(incoming)
-                    if filelog_cp is .Some(cp) {
-                        pending_filelog_cp = Option.Some(cp)
+                    if was_empty {
+                        let _ = std.mem.replace(mut pending, move incoming)
+                    } else {
+                        pending.append_from(incoming)
                     }
-                    if journald_cursor is .Some(cur) {
-                        pending_journald_cursor = Option.Some(cur)
+                    if !stream_gap_frozen {
+                        if filelog_cp is .Some(cp) {
+                            pending_filelog_cp = Option.Some(cp)
+                        }
+                        if journald_cursor is .Some(cur) {
+                            pending_journald_cursor = Option.Some(cur)
+                        }
                     }
                     if was_empty && !pending.is_empty() {
                         first_ns = Option.Some(std.sys.Clock.now())
@@ -815,11 +896,9 @@ priv fn run_log_batcher(
                     let records: u64 = otlp_batch.len()
                     patch_missing_timestamps(mut otlp_batch, std.sys.Clock.wall().ns)
                     let enc: Result<Vec<u8>, bs_core.SinkError> = try {
-                        bs_clickhouse.encode_and_compress_logs_with_buf(ch_cfg, otlp_batch, mut scratch)?
+                        bs_clickhouse.encode_and_compress_logs_with_scratch(ch_cfg, otlp_batch, mut scratch)?
                     }
-                    if scratch.cap() > 8_388_608u64 {
-                        let _ = std.mem.replace(mut scratch, std.bytes.Bytes.new())
-                    }
+                    scratch.trim_if_oversized(8_388_608u64)
                     let status: u16 = match move enc {
                         .Ok(payload) => persist_payload_once(spool, records, comp_tag, payload, pm),
                         .Err(_) => 500u16,
@@ -829,7 +908,7 @@ priv fn run_log_batcher(
                     }
                     let _ = ack.try_send(status)
                     ack.release()
-                    flushes_since_trim += 1u64
+                    maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                     false
                 },
                 .Err(std.sync.RecvTimeoutError.Timeout) => false,
@@ -841,38 +920,61 @@ priv fn run_log_batcher(
         }
 
         if should_flush_after {
+            let flush_now: u64 = std.sys.Clock.now()
             if flush_pending_to_spool(ch_cfg, mut pending, mut scratch, spool, stop_flag, pm) {
-                persist_committed_checkpoints(
-                    cfg,
-                    mut pending_filelog_cp,
-                    mut saved_filelog_cp,
-                    mut pending_journald_cursor,
-                    mut saved_journald_cursor,
-                )
+                if !stream_gap_frozen {
+                    promote_checkpoints(
+                        mut pending_filelog_cp,
+                        mut committed_filelog_cp,
+                        mut pending_journald_cursor,
+                        mut committed_journald_cursor,
+                    )
+                    persist_committed_checkpoints(
+                        cfg,
+                        mut committed_filelog_cp,
+                        mut saved_filelog_cp,
+                        mut committed_journald_cursor,
+                        mut saved_journald_cursor,
+                        flush_now,
+                        mut last_cp_write_ns,
+                        false,
+                    )
+                } else {
+                    pending_filelog_cp = Option.None
+                    pending_journald_cursor = Option.None
+                }
             } else {
+                stream_gap_frozen = true
                 pending_filelog_cp = Option.None
                 pending_journald_cursor = Option.None
             }
             first_ns = Option.None
-            flushes_since_trim += 1u64
-            if flushes_since_trim >= 16u64 {
-                let _ = std.mem.trim_heap()
-                flushes_since_trim = 0u64
-            }
+            maybe_periodic_trim(flush_now, mut last_trim_ns)
         }
     }
 
     if !pending.is_empty() {
-        if flush_pending_to_spool(ch_cfg, mut pending, mut scratch, spool, stop_flag, pm) {
-            persist_committed_checkpoints(
-                cfg,
+        if flush_pending_to_spool(ch_cfg, mut pending, mut scratch, spool, stop_flag, pm) && !stream_gap_frozen {
+            promote_checkpoints(
                 mut pending_filelog_cp,
-                mut saved_filelog_cp,
+                mut committed_filelog_cp,
                 mut pending_journald_cursor,
-                mut saved_journald_cursor,
+                mut committed_journald_cursor,
             )
         }
     }
+    // Always flush any committed checkpoints synchronously on clean shutdown.
+    persist_committed_checkpoints(
+        cfg,
+        mut committed_filelog_cp,
+        mut saved_filelog_cp,
+        mut committed_journald_cursor,
+        mut saved_journald_cursor,
+        std.sys.Clock.now(),
+        mut last_cp_write_ns,
+        true,
+    )
+    let _ = std.mem.trim_heap()
     std.sync.Shared.with(batcher_done, |a| { a.store(true, std.sync.Ordering.Release) })
 }
 
@@ -890,8 +992,32 @@ priv fn run_spool_worker(
     batcher_done: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: OtelMetrics,
 ) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let prepared: Option<bs_clickhouse.PreparedInsert> = match (try bs_clickhouse.PreparedInsert.for_logs(ch_cfg)) {
+        .Ok(p) => Option.Some(p),
+        .Err(_) => Option.None,
+    }
     let backoff_ms: u64 = 1_000u64
     while !is_stopping(stop_flag) {
+        // Retry any previously failed segment unlinks outside the spool mutex before claiming new work.
+        let deferred_opt: Option<bs_spool.SpoolSegment> = std.sync.Shared.with_mutex(spool, |mut s| {
+            s.take_pending_unlink()
+        })
+        if deferred_opt is .Some(dseg) {
+            match (try bs_spool.unlink_segment_file(dseg)) {
+                .Ok(()) => {
+                    std.sync.Shared.with_mutex(spool, |mut s| {
+                        s.release_deferred_unlink(dseg.bytes)
+                        pm.update_spool(s.stats())
+                    })
+                },
+                .Err(_) => {
+                    std.sync.Shared.with_mutex(spool, |mut s| {
+                        s.requeue_pending_unlink(dseg)
+                    })
+                },
+            }
+        }
+
         let claimed: Option<bs_spool.SpoolSegment> = std.sync.Shared.with_mutex(spool, |mut s| {
             let seg: Option<bs_spool.SpoolSegment> = s.claim_next()
             pm.update_spool(s.stats())
@@ -934,8 +1060,9 @@ priv fn run_spool_worker(
                         pm.in_flight_flushes.inc()
                         let t0: u64 = std.sys.Clock.now()
                         let seg_comp: bs_clickhouse.Compression = compression_from_tag(seg.compression)
-                        let sent: Result<bs_core.WriteStats, bs_core.SinkError> = try {
-                            bs_clickhouse.send_compressed_logs_as(ch_cfg, seg.records, seg_comp, move payload)?
+                        let sent: Result<bs_core.WriteStats, bs_core.SinkError> = match prepared {
+                            .Some(p) => try { p.send(seg.records, seg_comp, move payload)? },
+                            .None => try { bs_clickhouse.send_compressed_logs_as(ch_cfg, seg.records, seg_comp, move payload)? },
                         }
                         let dur_sec: f64 = std.u64.saturating_sub(std.sys.Clock.now(), t0).to_f64() / 1_000_000_000.0
                         pm.in_flight_flushes.dec()
@@ -943,17 +1070,21 @@ priv fn run_spool_worker(
                         match sent {
                             .Ok(stats) => {
                                 backoff_ms = 1_000u64
-                                let ack_err: Option<str> = std.sync.Shared.with_mutex(spool, |mut s| {
-                                    let out: Option<str> = match (try s.ack(seg.seq)) {
-                                        .Ok(()) => Option.None,
-                                        .Err(bs_spool.SpoolError { msg, .. }) => Option.Some(msg),
-                                    }
-                                    pm.update_spool(s.stats())
-                                    out
-                                })
-                                match ack_err {
-                                    .Some(msg) => std.sys.Stdio.eprintln("bloodstream-otel: ack warning seq=${seg.seq}: ${msg}"),
-                                    .None => (),
+                                // Unlink file OUTSIDE the spool mutex so disk metadata latency never stalls producers.
+                                match (try bs_spool.unlink_segment_file(seg)) {
+                                    .Ok(()) => {
+                                        std.sync.Shared.with_mutex(spool, |mut s| {
+                                            s.ack_unlinked(seg.seq)
+                                            pm.update_spool(s.stats())
+                                        })
+                                    },
+                                    .Err(bs_spool.SpoolError { msg, .. }) => {
+                                        std.sys.Stdio.eprintln("bloodstream-otel: ack unlink deferred seq=${seg.seq}: ${msg}")
+                                        std.sync.Shared.with_mutex(spool, |mut s| {
+                                            s.defer_unlink(seg.seq)
+                                            pm.update_spool(s.stats())
+                                        })
+                                    },
                                 }
                                 pm.record_written(stats.samples, stats.bytes_sent, dur_sec)
                             },
@@ -962,13 +1093,21 @@ priv fn run_spool_worker(
                                     std.sys.Stdio.eprintln(
                                         "bloodstream-otel: unrecoverable ClickHouse payload error (status=${status_code}, records=${seg.records}): ${msg}",
                                     )
-                                    std.sync.Shared.with_mutex(spool, |mut s| {
-                                        match (try s.ack(seg.seq)) {
-                                            .Ok(()) => (),
-                                            .Err(_) => (),
-                                        }
-                                        pm.update_spool(s.stats())
-                                    })
+                                    match (try bs_spool.unlink_segment_file(seg)) {
+                                        .Ok(()) => {
+                                            std.sync.Shared.with_mutex(spool, |mut s| {
+                                                s.ack_unlinked(seg.seq)
+                                                pm.update_spool(s.stats())
+                                            })
+                                        },
+                                        .Err(bs_spool.SpoolError { msg: umsg, .. }) => {
+                                            std.sys.Stdio.eprintln("bloodstream-otel: poison segment unlink deferred seq=${seg.seq}: ${umsg}")
+                                            std.sync.Shared.with_mutex(spool, |mut s| {
+                                                s.defer_unlink(seg.seq)
+                                                pm.update_spool(s.stats())
+                                            })
+                                        },
+                                    }
                                     pm.record_send_failed(seg.records, dur_sec)
                                 } else {
                                     // Preserve segment on network, TLS, auth (401/403), 404, 429, or 5xx errors.
@@ -1004,19 +1143,26 @@ priv fn read_file_trimmed(path: str) -> str needs { std.sys.Fs } {
 priv fn refresh_k8s_once(
     cfg: OtelConfig,
     k8s_cache: std.sync.Shared<std.sync.Mutex<bs_otel.K8sPodCache>>,
-) needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    mut prev_rv: str,
+    mut next_gen: u64,
+) -> bool needs { http.Client, std.sys.Fs, std.sys.Stdio } {
     let token: str = read_file_trimmed(cfg.k8s_token_file)
-    let res: Result<bs_otel.K8sPodCache, bs_otel.K8sFetchError> = try {
-        bs_otel.fetch_node_pods(cfg.k8s_api_url, token, cfg.node_name, 5_000u64)?
+    let res: Result<Option<bs_otel.K8sPodCache>, bs_otel.K8sFetchError> = try {
+        bs_otel.fetch_node_pods_if_changed(cfg.k8s_api_url, token, cfg.node_name, prev_rv, next_gen, 10_000u64)?
     }
     match move res {
-        .Ok(fresh) => {
+        .Ok(.Some(fresh)) => {
+            prev_rv = fresh.resource_version.clone()
+            next_gen += 1u64
             std.sync.Shared.with_mutex(k8s_cache, |mut c| {
                 let _ = std.mem.replace(mut c, move fresh)
             })
+            true
         },
+        .Ok(.None) => true, // Unchanged resourceVersion; cache stays fresh with zero JSON parsing.
         .Err(bs_otel.K8sFetchError { msg }) => {
             std.sys.Stdio.eprintln("bloodstream-otel: k8s metadata refresh warning: ${msg}")
+            false
         },
     }
 }
@@ -1028,9 +1174,12 @@ priv fn run_filelog_task(
     spool: std.sync.Shared<std.sync.Mutex<bs_spool.Spool>>,
     k8s_cache: std.sync.Shared<std.sync.Mutex<bs_otel.K8sPodCache>>,
     k8s_refresh_needed: std.sync.Shared<std.sync.Atomic<bool>>,
+    k8s_warm: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: OtelMetrics,
 ) needs { std.sys.Fs, std.sys.Clock } {
+    // Establish initial file offsets immediately (never delay `start_at_end` discovery).
+    let _ = k8s_warm
     let cp_path: str = "${cfg.state_dir}/filelog.checkpoints"
     let tailer: bs_otel.PodTailer = bs_otel.PodTailer.new(bs_otel.TailerConfig {
         pods_log_dir: cfg.pods_log_dir.clone()
@@ -1041,6 +1190,7 @@ priv fn run_filelog_task(
         scope_version: cfg.scope_version.clone()
         max_poll_records: std.num.min<u64>(cfg.batch_max_rows, 2_000u64)
         max_poll_bytes: cfg.batch_max_bytes
+        scan_interval: 8u64
     })
 
     while !is_stopping(stop_flag) {
@@ -1116,14 +1266,26 @@ priv fn run_journald_task(
             },
             .Ok(child) => {
                 let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
-                let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+                let batch: bs_core.LogBatch = bs_core.LogBatch.with_capacity(64u64)
+                let bm: bs_otel.JournaldBatchMeta = bs_otel.prepare_journald_batch_meta(
+                    mut batch,
+                    jcfg.node_name,
+                    jcfg.scope_name,
+                    jcfg.scope_version,
+                )
+                let cursor_buf: Vec<u8> = Vec.with_capacity_u8(128u64)
                 let last_flush_ns: u64 = std.sys.Clock.now()
+                let last_headroom_ns: u64 = 0u64
                 let alive: bool = true
 
                 while alive && !is_stopping(stop_flag) {
-                    if !spool_has_headroom(spool) {
-                        std.sys.Clock.sleep(std.time.millis(500i64))
-                        continue
+                    let check_now: u64 = std.sys.Clock.now()
+                    if std.u64.saturating_sub(check_now, last_headroom_ns) >= 250_000_000u64 {
+                        last_headroom_ns = check_now
+                        if !spool_has_headroom(spool) {
+                            std.sys.Clock.sleep(std.time.millis(500i64))
+                            continue
+                        }
                     }
                     let n_res: Result<u64, std.sys.IoError> = try {
                         child.read_within(mut buf, 250_000_000u64)?
@@ -1143,16 +1305,13 @@ priv fn run_journald_task(
                                     break
                                 }
                                 let line: [u8] = raw[pos..nl]
-                                if bs_otel.parse_journald_line(
+                                let _ = bs_otel.parse_journald_line_fast(
                                     line,
-                                    jcfg.node_name,
+                                    bm,
                                     wall_ns,
-                                    jcfg.scope_name,
-                                    jcfg.scope_version,
                                     mut batch,
-                                ) is .Some(c) {
-                                    last_cursor = Option.Some(c)
-                                }
+                                    mut cursor_buf,
+                                )
                                 pos = nl + 1u64
                             }
                             if pos > 0u64 {
@@ -1175,8 +1334,19 @@ priv fn run_journald_task(
                             || batch.expanded_bytes() >= 262_144u64
                             || std.u64.saturating_sub(now, last_flush_ns) >= 500_000_000u64)
                     {
+                        if !cursor_buf.is_empty() {
+                            last_cursor = Option.Some(std.text.from_utf8_lossy(cursor_buf.view_of()))
+                            cursor_buf.clear()
+                        }
                         let count: u64 = batch.len()
-                        let ready: bs_core.LogBatch = std.mem.replace(mut batch, bs_core.LogBatch.new())
+                        let next_batch: bs_core.LogBatch = bs_core.LogBatch.with_capacity(64u64)
+                        bm = bs_otel.prepare_journald_batch_meta(
+                            mut next_batch,
+                            jcfg.node_name,
+                            jcfg.scope_name,
+                            jcfg.scope_version,
+                        )
+                        let ready: bs_core.LogBatch = std.mem.replace(mut batch, move next_batch)
                         ready.freeze()
                         let batch_bytes: u64 = std.num.max<u64>(ready.allocated_bytes(), ready.expanded_bytes())
                         pm.record_received("journald", count)
@@ -1202,6 +1372,10 @@ priv fn run_journald_task(
                 }
 
                 if !batch.is_empty() {
+                    if !cursor_buf.is_empty() {
+                        last_cursor = Option.Some(std.text.from_utf8_lossy(cursor_buf.view_of()))
+                        cursor_buf.clear()
+                    }
                     let count: u64 = batch.len()
                     batch.freeze()
                     let batch_bytes: u64 = std.num.max<u64>(batch.allocated_bytes(), batch.expanded_bytes())
@@ -1237,10 +1411,12 @@ priv fn run_k8s_refresher_task(
     cfg: OtelConfig,
     k8s_cache: std.sync.Shared<std.sync.Mutex<bs_otel.K8sPodCache>>,
     k8s_refresh_needed: std.sync.Shared<std.sync.Atomic<bool>>,
+    k8s_warm: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
     if cfg.node_name.is_empty() {
         std.sys.Stdio.eprintln("bloodstream-otel: K8s enrichment disabled because K8S_NODE_NAME / BLOODSTREAM_NODE_NAME is empty")
+        std.sync.Shared.with(k8s_warm, |a| { a.store(true, std.sync.Ordering.Release) })
         return
     }
     let ca_pem: Vec<u8> = match (try std.sys.Fs.read(cfg.k8s_ca_file)) {
@@ -1249,6 +1425,7 @@ priv fn run_k8s_refresher_task(
     }
     if ca_pem.is_empty() {
         std.sys.Stdio.eprintln("bloodstream-otel: K8s enrichment disabled because CA bundle ${cfg.k8s_ca_file} is unreadable or empty (fail-closed)")
+        std.sync.Shared.with(k8s_warm, |a| { a.store(true, std.sync.Ordering.Release) })
         return
     }
     let k8s_reactor: http.ClientReactorConfig = http.ClientReactorConfig.default()
@@ -1263,7 +1440,13 @@ priv fn run_k8s_refresher_task(
         http.DnsLookup,
         http.Client.Reactor(k8s_reactor),
     } {
-        refresh_k8s_once(cfg, k8s_cache)
+        let prev_rv: str = ""
+        let next_gen: u64 = 1u64
+        let initial_ok: bool = refresh_k8s_once(cfg, k8s_cache, mut prev_rv, mut next_gen)
+        std.sync.Shared.with(k8s_warm, |a| { a.store(true, std.sync.Ordering.Release) })
+        if !initial_ok {
+            std.sync.Shared.with(k8s_refresh_needed, |a| { a.store(true, std.sync.Ordering.Release) })
+        }
         let last_refresh_ns: u64 = std.sys.Clock.now()
         let interval_ns: u64 = std.u64.saturating_mul(std.num.max<u64>(cfg.k8s_refresh_secs, 5u64), 1_000_000_000u64)
 
@@ -1271,11 +1454,14 @@ priv fn run_k8s_refresher_task(
             std.sys.Clock.sleep(std.time.seconds(1i64))
             let now: u64 = std.sys.Clock.now()
             let triggered: bool = std.sync.Shared.with(k8s_refresh_needed, |a| {
-                a.swap(false, std.sync.Ordering.AcqRel)
+                a.load(std.sync.Ordering.Acquire)
             })
             let elapsed: u64 = std.u64.saturating_sub(now, last_refresh_ns)
-            if elapsed >= interval_ns || (triggered && elapsed >= 5_000_000_000u64) {
-                refresh_k8s_once(cfg, k8s_cache)
+            let min_retry_ns: u64 = if prev_rv.is_empty() { 1_000_000_000u64 } else { 5_000_000_000u64 }
+            if elapsed >= interval_ns || (triggered && elapsed >= min_retry_ns) {
+                if refresh_k8s_once(cfg, k8s_cache, mut prev_rv, mut next_gen) {
+                    std.sync.Shared.with(k8s_refresh_needed, |a| { a.store(false, std.sync.Ordering.Release) })
+                }
                 last_refresh_ns = std.sys.Clock.now()
             }
         }
@@ -1351,6 +1537,7 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
     let stop_flag = std.sync.Shared.new_atomic(false)
     let batcher_done = std.sync.Shared.new_atomic(false)
     let k8s_refresh_needed = std.sync.Shared.new_atomic(false)
+    let k8s_warm = std.sync.Shared.new_atomic(false)
     let queued_bytes = std.sync.Shared.new_atomic(0u64)
 
     let pm: OtelMetrics = OtelMetrics.new(cfg.spool_max_bytes)
@@ -1404,8 +1591,11 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
                         cfg,
                         shared_k8s,
                         k8s_refresh_needed,
+                        k8s_warm,
                         stop_flag,
                     )
+                } else {
+                    std.sync.Shared.with(k8s_warm, |a| { a.store(true, std.sync.Ordering.Release) })
                 }
             }
 
@@ -1420,6 +1610,7 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
                         shared_spool,
                         shared_k8s,
                         k8s_refresh_needed,
+                        k8s_warm,
                         stop_flag,
                         f_pm,
                     )
@@ -1499,6 +1690,7 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
     std.sync.Shared.release_atomic<bool>(move stop_flag)
     std.sync.Shared.release_atomic<bool>(move batcher_done)
     std.sync.Shared.release_atomic<bool>(move k8s_refresh_needed)
+    std.sync.Shared.release_atomic<bool>(move k8s_warm)
     std.sync.Shared.release_atomic<u64>(move queued_bytes)
     let _ = try std.sys.Signals.close(move signals)
     std.sys.Net.close_quiet(move listener)

@@ -1,5 +1,6 @@
 /// Rotation-safe, zero-leaked-FD Kubernetes `/var/log/pods` CRI log tailer
-/// with durable atomic checkpoint persistence and bounded per-poll memory budgets.
+/// with durable atomic checkpoint persistence, per-file K8s attribute caching,
+/// `stat`-before-`open` idle fast path, and bounded per-poll memory budgets.
 namespace bs_otel
 
 const MAX_PARTIAL_LINE_BYTES: u64 = 1_048_576u64
@@ -18,10 +19,14 @@ pub struct TailerConfig {
     pub scope_version: str = "0.1.0"
     pub max_poll_records: u64 = DEFAULT_MAX_POLL_RECORDS
     pub max_poll_bytes: u64 = DEFAULT_MAX_POLL_BYTES
+    /// How many `poll_once` ticks between full `/var/log/pods` directory walks.
+    /// Defaults to `1` so tests see new pods immediately; production agents set `8` (~2s).
+    pub scan_interval: u64 = 1u64
 }
 
 priv struct TrackedFile {
     path: str
+    id_key: str
     pod_path: PodLogPath
     dev: u64
     inode: u64
@@ -36,6 +41,11 @@ priv struct TrackedFile {
     partial_stderr: Vec<u8>
     partial_stderr_ts: i64
     seen_this_scan: bool
+    cached_k8s_gen: u64
+    cached_k8s_valid: bool
+    cached_service_name: str
+    cached_res_keys: Vec<str>
+    cached_res_vals: Vec<str>
 }
 
 pub struct PodTailer {
@@ -46,6 +56,9 @@ pub struct PodTailer {
     priv dirty_checkpoints: bool
     priv initial_scan_done: bool
     priv poll_cursor: u64
+    priv scan_ticks: u64
+    priv date_cache: CriDateCache
+    priv read_buf: std.bytes.Bytes
 }
 
 priv fn join_path(dir: str, leaf: str) -> str {
@@ -115,6 +128,9 @@ pub fn PodTailer.new(cfg: TailerConfig) -> PodTailer needs { std.sys.Fs } {
         dirty_checkpoints: false
         initial_scan_done: false
         poll_cursor: 0u64
+        scan_ticks: 0u64
+        date_cache: CriDateCache.new()
+        read_buf: std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
     }
 }
 
@@ -125,12 +141,11 @@ pub fn PodTailer.tracked_count(t: PodTailer) -> u64 {
 /// Serializes the current committed offsets into a checkpoint snapshot string
 /// suitable for deferred atomic persistence after durable spool commit.
 pub fn PodTailer.snapshot_checkpoints(t: PodTailer) -> str {
-    let buf: Vec<u8> = Vec.with_capacity_u8(t.files.len() * 64u64 + 64u64)
+    let buf: Vec<u8> = Vec.with_capacity_u8(t.files.len() * 48u64 + 64u64)
     let i: u64 = 0u64
     while i < t.files.len() {
         let f = t.files[i]
-        let key: str = file_id_key(f.dev, f.inode, f.path)
-        buf.push_str(key)
+        buf.push_str(f.id_key)
         buf.push_byte(9u8)
         buf.push_str("${f.committed_offset}")
         buf.push_byte(10u8)
@@ -168,45 +183,41 @@ priv fn discover_pod_log_paths(pods_log_dir: str) -> (Vec<str>, bool) needs { st
     let paths: Vec<str> = []
     let complete: bool = true
     let pod_dirs: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(pods_log_dir)) {
-        .Ok(es) => es,
+        .Ok(entries) => entries,
         .Err(_) => return (paths, false),
     }
     let i: u64 = 0u64
     while i < pod_dirs.len() {
-        let pd = pod_dirs[i]
-        if pd.kind == std.sys.FileKind.Dir {
-            let pod_path: str = join_path(pods_log_dir, pd.name)
-            let container_dirs: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(pod_path)) {
-                .Ok(cs) => cs,
-                .Err(_) => {
-                    complete = false
-                    []
-                },
-            }
-            let j: u64 = 0u64
-            while j < container_dirs.len() {
-                let cd = container_dirs[j]
-                if cd.kind == std.sys.FileKind.Dir {
-                    let c_path: str = join_path(pod_path, cd.name)
-                    let log_files: Vec<std.sys.DirEntry> = match (try std.sys.Fs.list(c_path)) {
-                        .Ok(ls) => ls,
-                        .Err(_) => {
-                            complete = false
-                            []
-                        },
-                    }
-                    let k: u64 = 0u64
-                    while k < log_files.len() {
-                        let lf = log_files[k]
-                        if (lf.kind == std.sys.FileKind.File || lf.kind == std.sys.FileKind.Symlink)
-                            && lf.name.ends_with(".log")
-                        {
-                            paths.push(join_path(c_path, lf.name))
+        let pod_entry = pod_dirs[i]
+        if pod_entry.kind == std.sys.FileKind.Dir {
+            let pod_path: str = join_path(pods_log_dir, pod_entry.name)
+            match (try std.sys.Fs.list(pod_path)) {
+                .Ok(containers) => {
+                    let j: u64 = 0u64
+                    while j < containers.len() {
+                        let c_entry = containers[j]
+                        if c_entry.kind == std.sys.FileKind.Dir {
+                            let c_path: str = join_path(pod_path, c_entry.name)
+                            match (try std.sys.Fs.list(c_path)) {
+                                .Ok(files) => {
+                                    let k: u64 = 0u64
+                                    while k < files.len() {
+                                        let f_entry = files[k]
+                                        if f_entry.name.ends_with(".log")
+                                            && (f_entry.kind == std.sys.FileKind.File || f_entry.kind == std.sys.FileKind.Symlink)
+                                        {
+                                            paths.push(join_path(c_path, f_entry.name))
+                                        }
+                                        k += 1u64
+                                    }
+                                },
+                                .Err(_) => { complete = false },
+                            }
                         }
-                        k += 1u64
+                        j += 1u64
                     }
-                }
-                j += 1u64
+                },
+                .Err(_) => { complete = false },
             }
         }
         i += 1u64
@@ -214,57 +225,165 @@ priv fn discover_pod_log_paths(pods_log_dir: str) -> (Vec<str>, bool) needs { st
     (paths, complete)
 }
 
-priv fn emit_cri_record(
+/// Pre-interned per-file metadata IDs for one `poll_one_file` batch, eliminating
+/// per-line K8s enrichment lookups, string clones, and `StringPool.intern` calls.
+priv struct FileBatchMeta {
+    service_name_id: u32
+    scope_name_id: u32
+    scope_ver_id: u32
+    meta_expanded_bytes: u64
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+    res_val_bytes: u64
+    log_key_ids: Vec<u32>
+    log_val_stdout: Vec<u32>
+    log_val_stderr: Vec<u32>
+    log_val_bytes_stdout: u64
+    log_val_bytes_stderr: u64
+    file_path_id: u32
+    file_path_len: u64
+    f_tag_id: u32
+}
+
+priv fn ensure_file_k8s_cache(
     cfg: TailerConfig,
-    pod_path: PodLogPath,
-    file_path: str,
+    mut f: TrackedFile,
     cache: K8sPodCache,
+) {
+    if cache.generation > 0u64 && f.cached_k8s_valid && f.cached_k8s_gen == cache.generation {
+        return
+    }
+    f.cached_service_name = populate_pod_resource_attrs(
+        cache,
+        f.pod_path,
+        cfg.node_name,
+        mut f.cached_res_keys,
+        mut f.cached_res_vals,
+    )
+    f.cached_k8s_gen = cache.generation
+    f.cached_k8s_valid = cache.generation > 0u64
+}
+
+priv fn prepare_file_batch_meta(
+    cfg: TailerConfig,
+    mut f: TrackedFile,
+    cache: K8sPodCache,
+    mut batch: bs_core.LogBatch,
+) -> FileBatchMeta {
+    ensure_file_k8s_cache(cfg, mut f, cache)
+    let svc_id: u32 = batch.strings.intern(f.cached_service_name)
+    let sn_id: u32 = batch.strings.intern(cfg.scope_name)
+    let sv_id: u32 = batch.strings.intern(cfg.scope_version)
+
+    let rn: u64 = std.num.min<u64>(f.cached_res_keys.len(), f.cached_res_vals.len())
+    let res_key_ids: Vec<u32> = Vec.with_capacity(rn)
+    let res_val_ids: Vec<u32> = Vec.with_capacity(rn)
+    let res_val_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rn {
+        res_key_ids.push(batch.strings.intern(f.cached_res_keys[i]))
+        res_val_ids.push(batch.strings.intern(f.cached_res_vals[i]))
+        res_val_bytes = std.u64.saturating_add(res_val_bytes, f.cached_res_vals[i].len())
+        i += 1u64
+    }
+
+    let k_path: u32 = batch.strings.intern("log.file.path")
+    let k_stream: u32 = batch.strings.intern("log.iostream")
+    let k_tag: u32 = batch.strings.intern("logtag")
+    let file_path_id: u32 = batch.strings.intern(f.path)
+    let stdout_id: u32 = batch.strings.intern("stdout")
+    let stderr_id: u32 = batch.strings.intern("stderr")
+    let f_tag_id: u32 = batch.strings.intern("F")
+    let fp_len: u64 = f.path.len()
+
+    FileBatchMeta {
+        service_name_id: svc_id
+        scope_name_id: sn_id
+        scope_ver_id: sv_id
+        meta_expanded_bytes: cfg.scope_name.len() + cfg.scope_version.len()
+        res_key_ids: res_key_ids
+        res_val_ids: res_val_ids
+        res_val_bytes: res_val_bytes
+        log_key_ids: [k_path, k_stream, k_tag]
+        log_val_stdout: [file_path_id, stdout_id, f_tag_id]
+        log_val_stderr: [file_path_id, stderr_id, f_tag_id]
+        log_val_bytes_stdout: fp_len + 7u64
+        log_val_bytes_stderr: fp_len + 7u64
+        file_path_id: file_path_id
+        file_path_len: fp_len
+        f_tag_id: f_tag_id
+    }
+}
+
+priv fn emit_cri_record_fast(
+    fm: FileBatchMeta,
     ts_ns: i64,
     stream: str,
     body: [u8],
-    mut res_keys: Vec<str>,
-    mut res_vals: Vec<str>,
     mut batch: bs_core.LogBatch,
 ) {
-    let svc: str = populate_pod_resource_attrs(
-        cache,
-        pod_path,
-        cfg.node_name,
-        mut res_keys,
-        mut res_vals,
-    )
-    let log_keys: [str] = ["log.file.path", "log.iostream", "logtag"]
-    let log_vals: [str] = [file_path.clone(), stream.clone(), "F"]
-    batch.push_log(
-        bs_core.LogRecordMeta {
-            timestamp_ns: ts_ns
-            service_name: svc
-            scope_name: cfg.scope_name.clone()
-            scope_version: cfg.scope_version.clone()
-        },
-        body,
-        res_keys.view_of(),
-        res_vals.view_of(),
-        [],
-        [],
-        log_keys,
-        log_vals,
-    )
+    let meta: bs_core.LogRecordMetaIds = bs_core.LogRecordMetaIds {
+        timestamp_ns: ts_ns
+        service_name: fm.service_name_id
+        scope_name: fm.scope_name_id
+        scope_version: fm.scope_ver_id
+        meta_expanded_bytes: fm.meta_expanded_bytes
+    }
+    if stream == "stdout" {
+        batch.push_log_ids(
+            meta,
+            body,
+            fm.res_key_ids.view_of(),
+            fm.res_val_ids.view_of(),
+            fm.res_val_bytes,
+            [],
+            [],
+            0u64,
+            fm.log_key_ids.view_of(),
+            fm.log_val_stdout.view_of(),
+            fm.log_val_bytes_stdout,
+        )
+    } else if stream == "stderr" {
+        batch.push_log_ids(
+            meta,
+            body,
+            fm.res_key_ids.view_of(),
+            fm.res_val_ids.view_of(),
+            fm.res_val_bytes,
+            [],
+            [],
+            0u64,
+            fm.log_key_ids.view_of(),
+            fm.log_val_stderr.view_of(),
+            fm.log_val_bytes_stderr,
+        )
+    } else {
+        let custom_id: u32 = batch.strings.intern(stream)
+        let custom_vals: [u32] = [fm.file_path_id, custom_id, fm.f_tag_id]
+        batch.push_log_ids(
+            meta,
+            body,
+            fm.res_key_ids.view_of(),
+            fm.res_val_ids.view_of(),
+            fm.res_val_bytes,
+            [],
+            [],
+            0u64,
+            fm.log_key_ids.view_of(),
+            custom_vals,
+            fm.file_path_len + stream.len() + 1u64,
+        )
+    }
 }
 
 priv fn append_bounded_partial(
-    cfg: TailerConfig,
-    pod_path: PodLogPath,
-    file_path: str,
-    cache: K8sPodCache,
+    fm: FileBatchMeta,
     stream: str,
     ts_ns: i64,
     is_partial: bool,
     payload: [u8],
     mut pbuf: Vec<u8>,
     mut pts: i64,
-    mut res_keys: Vec<str>,
-    mut res_vals: Vec<str>,
     mut batch: bs_core.LogBatch,
 ) -> u64 {
     if is_partial {
@@ -276,18 +395,7 @@ priv fn append_bounded_partial(
         while pos < payload.len() {
             let spare: u64 = std.u64.saturating_sub(MAX_PARTIAL_LINE_BYTES, pbuf.len())
             if spare == 0u64 {
-                emit_cri_record(
-                    cfg,
-                    pod_path,
-                    file_path,
-                    cache,
-                    pts,
-                    stream,
-                    pbuf.view_of(),
-                    mut res_keys,
-                    mut res_vals,
-                    mut batch,
-                )
+                emit_cri_record_fast(fm, pts, stream, pbuf.view_of(), mut batch)
                 pbuf.clear()
                 pts = ts_ns
                 emitted += 1u64
@@ -297,18 +405,7 @@ priv fn append_bounded_partial(
             pbuf.push_bytes(payload[pos..pos + take])
             pos += take
             if pbuf.len() >= MAX_PARTIAL_LINE_BYTES {
-                emit_cri_record(
-                    cfg,
-                    pod_path,
-                    file_path,
-                    cache,
-                    pts,
-                    stream,
-                    pbuf.view_of(),
-                    mut res_keys,
-                    mut res_vals,
-                    mut batch,
-                )
+                emit_cri_record_fast(fm, pts, stream, pbuf.view_of(), mut batch)
                 pbuf.clear()
                 pts = ts_ns
                 emitted += 1u64
@@ -318,18 +415,7 @@ priv fn append_bounded_partial(
     }
 
     if pbuf.is_empty() {
-        emit_cri_record(
-            cfg,
-            pod_path,
-            file_path,
-            cache,
-            ts_ns,
-            stream,
-            payload,
-            mut res_keys,
-            mut res_vals,
-            mut batch,
-        )
+        emit_cri_record_fast(fm, ts_ns, stream, payload, mut batch)
         return 1u64
     }
 
@@ -339,86 +425,52 @@ priv fn append_bounded_partial(
     if take > 0u64 {
         pbuf.push_bytes(payload[0u64..take])
     }
-    emit_cri_record(
-        cfg,
-        pod_path,
-        file_path,
-        cache,
-        pts,
-        stream,
-        pbuf.view_of(),
-        mut res_keys,
-        mut res_vals,
-        mut batch,
-    )
+    emit_cri_record_fast(fm, pts, stream, pbuf.view_of(), mut batch)
     pbuf.clear()
     emitted += 1u64
     if take < payload.len() {
         // Preserve overflow tail as a follow-up record instead of dropping bytes.
-        emit_cri_record(
-            cfg,
-            pod_path,
-            file_path,
-            cache,
-            ts_ns,
-            stream,
-            payload[take..payload.len()],
-            mut res_keys,
-            mut res_vals,
-            mut batch,
-        )
+        emit_cri_record_fast(fm, ts_ns, stream, payload[take..payload.len()], mut batch)
         emitted += 1u64
     }
     emitted
 }
 
 priv fn process_complete_line(
-    cfg: TailerConfig,
+    fm: FileBatchMeta,
     mut f: TrackedFile,
-    cache: K8sPodCache,
     raw_line: [u8],
     fallback_now_ns: i64,
-    mut res_keys: Vec<str>,
-    mut res_vals: Vec<str>,
+    mut date_cache: CriDateCache,
     mut batch: bs_core.LogBatch,
 ) -> u64 {
     let line: [u8] = trim_line_ending(raw_line)
     if line.len() == 0u64 {
         return 0u64
     }
-    match parse_cri_line(line) {
+    match parse_cri_line_cached(line, mut date_cache) {
         .Some(cri) => {
             let payload: [u8] = line[cri.payload_start..line.len()]
             if cri.stream == "stderr" {
                 append_bounded_partial(
-                    cfg,
-                    f.pod_path,
-                    f.path,
-                    cache,
+                    fm,
                     "stderr",
                     cri.timestamp_ns,
                     cri.is_partial,
                     payload,
                     mut f.partial_stderr,
                     mut f.partial_stderr_ts,
-                    mut res_keys,
-                    mut res_vals,
                     mut batch,
                 )
             } else {
                 append_bounded_partial(
-                    cfg,
-                    f.pod_path,
-                    f.path,
-                    cache,
+                    fm,
                     cri.stream,
                     cri.timestamp_ns,
                     cri.is_partial,
                     payload,
                     mut f.partial_stdout,
                     mut f.partial_stdout_ts,
-                    mut res_keys,
-                    mut res_vals,
                     mut batch,
                 )
             }
@@ -426,49 +478,16 @@ priv fn process_complete_line(
         .None => {
             let emitted: u64 = 0u64
             if !f.partial_stdout.is_empty() {
-                emit_cri_record(
-                    cfg,
-                    f.pod_path,
-                    f.path,
-                    cache,
-                    f.partial_stdout_ts,
-                    "stdout",
-                    f.partial_stdout.view_of(),
-                    mut res_keys,
-                    mut res_vals,
-                    mut batch,
-                )
+                emit_cri_record_fast(fm, f.partial_stdout_ts, "stdout", f.partial_stdout.view_of(), mut batch)
                 f.partial_stdout.clear()
                 emitted += 1u64
             }
             if !f.partial_stderr.is_empty() {
-                emit_cri_record(
-                    cfg,
-                    f.pod_path,
-                    f.path,
-                    cache,
-                    f.partial_stderr_ts,
-                    "stderr",
-                    f.partial_stderr.view_of(),
-                    mut res_keys,
-                    mut res_vals,
-                    mut batch,
-                )
+                emit_cri_record_fast(fm, f.partial_stderr_ts, "stderr", f.partial_stderr.view_of(), mut batch)
                 f.partial_stderr.clear()
                 emitted += 1u64
             }
-            emit_cri_record(
-                cfg,
-                f.pod_path,
-                f.path,
-                cache,
-                fallback_now_ns,
-                "stdout",
-                line,
-                mut res_keys,
-                mut res_vals,
-                mut batch,
-            )
+            emit_cri_record_fast(fm, fallback_now_ns, "stdout", line, mut batch)
             emitted + 1u64
         },
     }
@@ -480,12 +499,25 @@ priv fn poll_one_file(
     cache: K8sPodCache,
     fallback_now_ns: i64,
     remaining_records: u64,
+    mut date_cache: CriDateCache,
     mut read_buf: std.bytes.Bytes,
-    mut res_keys: Vec<str>,
-    mut res_vals: Vec<str>,
     mut batch: bs_core.LogBatch,
     mut dirty: bool,
 ) -> u64 needs { std.sys.Fs } {
+    // Fast path for quiet files: stat path first to skip open + fstat + close (~67% fewer syscalls).
+    // Strictly require `pst.len == f.offset` so same-inode copytruncate (`pst.len < f.offset`)
+    // falls through to the truncation reset below.
+    if f.inode != 0u64 {
+        match (try std.sys.Fs.stat(f.path)) {
+            .Ok(pst) => {
+                if pst.dev == f.dev && pst.inode == f.inode && pst.len == f.offset {
+                    return 0u64
+                }
+            },
+            .Err(_) => return 0u64,
+        }
+    }
+
     let fd: std.os.Fd = match (try std.sys.Fs.open(f.path, std.sys.OpenHow.Read)) {
         .Ok(d) => d,
         .Err(_) => return 0u64,
@@ -506,6 +538,7 @@ priv fn poll_one_file(
     if rotated || st.len < f.offset {
         f.dev = st.dev
         f.inode = st.inode
+        f.id_key = file_id_key(st.dev, st.inode, f.path)
         f.offset = 0u64
         f.committed_offset = 0u64
         f.line_carry.clear()
@@ -518,6 +551,9 @@ priv fn poll_one_file(
         std.sys.Fs.close_quiet(move fd)
         return 0u64
     }
+
+    // Prepare pre-interned resource + log attributes once for all records read from this file.
+    let fm: FileBatchMeta = prepare_file_batch_meta(cfg, mut f, cache, mut batch)
 
     let emitted: u64 = 0u64
     let bytes_read_total: u64 = 0u64
@@ -549,13 +585,11 @@ priv fn poll_one_file(
             if nl < chunk.len() {
                 if f.line_carry.is_empty() {
                     emitted += process_complete_line(
-                        cfg,
+                        fm,
                         mut f,
-                        cache,
                         chunk[pos..nl],
                         fallback_now_ns,
-                        mut res_keys,
-                        mut res_vals,
+                        mut date_cache,
                         mut batch,
                     )
                 } else {
@@ -567,13 +601,11 @@ priv fn poll_one_file(
                     }
                     let assembled: Vec<u8> = std.mem.replace(mut f.line_carry, [])
                     emitted += process_complete_line(
-                        cfg,
+                        fm,
                         mut f,
-                        cache,
                         assembled.view_of(),
                         fallback_now_ns,
-                        mut res_keys,
-                        mut res_vals,
+                        mut date_cache,
                         mut batch,
                     )
                 }
@@ -605,125 +637,128 @@ priv fn poll_one_file(
     emitted
 }
 
-/// Discovers pod log files, polls up to the configured per-poll record and byte
-/// budget round-robin across tracked files, and appends decoded records into
-/// `batch`. Returns `(emitted_records, saw_unknown_pod_uid)`.
+/// Discovers pod log files (throttled by `cfg.scan_interval`), polls up to the
+/// configured per-poll record and byte budget round-robin across tracked files,
+/// and appends decoded records into `batch`. Returns `(emitted_records, saw_unknown_pod_uid)`.
 pub fn PodTailer.poll_once(
     mut t: PodTailer,
     cache: K8sPodCache,
     fallback_now_ns: i64,
     mut batch: bs_core.LogBatch,
 ) -> (u64, bool) needs { std.sys.Fs } {
-    let i: u64 = 0u64
-    while i < t.files.len() {
-        t.files[i].seen_this_scan = false
-        i += 1u64
-    }
-
     let saw_unknown_uid: bool = false
-    let (paths, scan_complete): (Vec<str>, bool) = discover_pod_log_paths(t.cfg.pods_log_dir)
-    let p: u64 = 0u64
-    while p < paths.len() {
-        let path: str = paths[p]
-        match t.by_path.lookup_str(path) {
-            .Some(idx) => {
-                t.files[idx].seen_this_scan = true
-                if !cache.contains_uid(t.files[idx].pod_path.pod_uid) {
-                    saw_unknown_uid = true
-                }
-            },
-            .None => {
-                match parse_pod_log_path(path) {
-                    .Some(pod_path) => {
-                        if !cache.contains_uid(pod_path.pod_uid) {
-                            saw_unknown_uid = true
-                        }
-                        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
-                            std.sys.Fs.open(path, std.sys.OpenHow.Read)?
-                        }
-                        match move fd_res {
-                            .Ok(fd) => {
-                                let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
-                                    std.sys.Fs.stat_fd(fd)?
-                                }
-                                std.sys.Fs.close_quiet(move fd)
-                                match st_res {
-                                    .Ok(st) => {
-                                        let key: str = file_id_key(st.dev, st.inode, path)
-                                        let initial_off: u64 = match t.saved_offsets.lookup_str(key) {
-                                            .Some(saved_off) => {
-                                                if saved_off <= st.len { saved_off } else { 0u64 }
-                                            },
-                                            .None => {
-                                                // Apply `start_at_end` ONLY during the initial startup scan.
-                                                // Newly created pod logs discovered later start at offset 0.
-                                                if !t.initial_scan_done && t.cfg.start_at_end {
-                                                    st.len
-                                                } else {
-                                                    0u64
-                                                }
-                                            },
-                                        }
-                                        let idx: u64 = t.files.len()
-                                        t.files.push(TrackedFile {
-                                            path: path.clone()
-                                            pod_path: pod_path
-                                            dev: st.dev
-                                            inode: st.inode
-                                            offset: initial_off
-                                            committed_offset: initial_off
-                                            line_carry: []
-                                            partial_stdout: []
-                                            partial_stdout_ts: 0i64
-                                            partial_stderr: []
-                                            partial_stderr_ts: 0i64
-                                            seen_this_scan: true
-                                        })
-                                        t.by_path.insert(path.clone(), idx)
-                                        t.dirty_checkpoints = true
-                                    },
-                                    .Err(_) => (),
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    },
-                    .None => (),
-                }
-            },
-        }
-        p += 1u64
-    }
+    let scan_every: u64 = std.num.max<u64>(t.cfg.scan_interval, 1u64)
+    let do_scan: bool = !t.initial_scan_done || (t.scan_ticks % scan_every == 0u64)
+    t.scan_ticks += 1u64
 
-    t.initial_scan_done = true
-
-    // Prune vanished files ONLY when discovery completed cleanly and at least one disappeared.
-    if scan_complete {
-        let removed_any: bool = false
-        let c: u64 = 0u64
-        while c < t.files.len() {
-            if !t.files[c].seen_this_scan {
-                removed_any = true
-                break
-            }
-            c += 1u64
+    if do_scan {
+        let i: u64 = 0u64
+        while i < t.files.len() {
+            t.files[i].seen_this_scan = false
+            i += 1u64
         }
-        if removed_any {
-            let kept: Vec<TrackedFile> = Vec.with_capacity(t.files.len())
-            let new_map: std.Map<str, u64> = std.Map.new<str, u64>()
-            let k: u64 = 0u64
-            while k < t.files.len() {
-                if t.files[k].seen_this_scan {
-                    let f: TrackedFile = t.files[k].clone()
-                    let idx: u64 = kept.len()
-                    new_map.insert(f.path.clone(), idx)
-                    kept.push(f)
-                }
-                k += 1u64
+
+        let (paths, scan_complete): (Vec<str>, bool) = discover_pod_log_paths(t.cfg.pods_log_dir)
+        let p: u64 = 0u64
+        while p < paths.len() {
+            let path: str = paths[p]
+            match t.by_path.lookup_str(path) {
+                .Some(idx) => {
+                    t.files[idx].seen_this_scan = true
+                    if !cache.contains_uid(t.files[idx].pod_path.pod_uid) {
+                        saw_unknown_uid = true
+                    }
+                },
+                .None => {
+                    match parse_pod_log_path(path) {
+                        .Some(pod_path) => {
+                            if !cache.contains_uid(pod_path.pod_uid) {
+                                saw_unknown_uid = true
+                            }
+                            match (try std.sys.Fs.stat(path)) {
+                                .Ok(st) => {
+                                    let key: str = file_id_key(st.dev, st.inode, path)
+                                    let initial_off: u64 = match t.saved_offsets.lookup_str(key) {
+                                        .Some(saved_off) => {
+                                            if saved_off <= st.len { saved_off } else { 0u64 }
+                                        },
+                                        .None => {
+                                            // Apply `start_at_end` ONLY during the initial startup scan.
+                                            // Newly created pod logs discovered later start at offset 0.
+                                            if !t.initial_scan_done && t.cfg.start_at_end {
+                                                st.len
+                                            } else {
+                                                0u64
+                                            }
+                                        },
+                                    }
+                                    let idx: u64 = t.files.len()
+                                    t.files.push(TrackedFile {
+                                        path: path.clone()
+                                        id_key: key
+                                        pod_path: pod_path
+                                        dev: st.dev
+                                        inode: st.inode
+                                        offset: initial_off
+                                        committed_offset: initial_off
+                                        line_carry: []
+                                        partial_stdout: []
+                                        partial_stdout_ts: 0i64
+                                        partial_stderr: []
+                                        partial_stderr_ts: 0i64
+                                        seen_this_scan: true
+                                        cached_k8s_gen: 0u64
+                                        cached_k8s_valid: false
+                                        cached_service_name: ""
+                                        cached_res_keys: []
+                                        cached_res_vals: []
+                                    })
+                                    t.by_path.insert(path.clone(), idx)
+                                    t.dirty_checkpoints = true
+                                },
+                                .Err(_) => (),
+                            }
+                        },
+                        .None => (),
+                    }
+                },
             }
-            t.files = kept
-            t.by_path = new_map
-            t.dirty_checkpoints = true
+            p += 1u64
+        }
+
+        t.initial_scan_done = true
+
+        // Prune vanished files and stale saved_offsets ONLY when discovery completed cleanly.
+        if scan_complete {
+            let removed_any: bool = false
+            let c: u64 = 0u64
+            while c < t.files.len() {
+                if !t.files[c].seen_this_scan {
+                    removed_any = true
+                    break
+                }
+                c += 1u64
+            }
+            if removed_any {
+                let kept: Vec<TrackedFile> = Vec.with_capacity(t.files.len())
+                let new_map: std.Map<str, u64> = std.Map.new<str, u64>()
+                let new_saved: std.Map<str, u64> = std.Map.new<str, u64>()
+                let k: u64 = 0u64
+                while k < t.files.len() {
+                    if t.files[k].seen_this_scan {
+                        let f: TrackedFile = t.files[k].clone()
+                        let idx: u64 = kept.len()
+                        new_map.insert(f.path.clone(), idx)
+                        new_saved.insert(f.id_key.clone(), f.committed_offset)
+                        kept.push(f)
+                    }
+                    k += 1u64
+                }
+                t.files = kept
+                t.by_path = new_map
+                t.saved_offsets = new_saved
+                t.dirty_checkpoints = true
+            }
         }
     }
 
@@ -732,9 +767,6 @@ pub fn PodTailer.poll_once(
         return (0u64, saw_unknown_uid)
     }
 
-    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
-    let res_keys: Vec<str> = Vec.with_capacity(24u64)
-    let res_vals: Vec<str> = Vec.with_capacity(24u64)
     let total_emitted: u64 = 0u64
     let max_records: u64 = std.num.max<u64>(t.cfg.max_poll_records, 1u64)
     let start_idx: u64 = t.poll_cursor % n_files
@@ -749,9 +781,8 @@ pub fn PodTailer.poll_once(
             cache,
             fallback_now_ns,
             rem,
-            mut read_buf,
-            mut res_keys,
-            mut res_vals,
+            mut t.date_cache,
+            mut t.read_buf,
             mut batch,
             mut dirty,
         )

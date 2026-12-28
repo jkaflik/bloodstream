@@ -19,67 +19,211 @@ pub struct CriLine {
     pub payload_start: u64
 }
 
-priv fn split_path_components(path: str) -> Vec<str> {
-    let raw: Vec<str> = path.split("/")
-    let out: Vec<str> = []
-    let i: u64 = 0u64
-    while i < raw.len() {
-        if !raw[i].is_empty() {
-            out.push(raw[i].clone())
-        }
-        i += 1u64
+/// Single-threaded civil-day cache for zero-allocation UTC RFC3339Nano CRI timestamps.
+/// Caches the 10-byte `YYYY-MM-DD` date prefix (`key_hi` + `key_lo`) -> Unix days since 1970-01-01.
+@derive(Copy, Eq)
+pub struct CriDateCache {
+    key_hi: u64 = 0u64
+    key_lo: u16 = 0u16
+    days: i64 = 0i64
+    valid: bool = false
+}
+
+pub fn CriDateCache.new() -> CriDateCache {
+    CriDateCache {}
+}
+
+@inline(always)
+priv fn parse_2digits(raw: [u8], off: u64) -> Option<u64> {
+    let b0: u8 = raw[off]
+    let b1: u8 = raw[off + 1u64]
+    if b0 < 48u8 || b0 > 57u8 || b1 < 48u8 || b1 > 57u8 {
+        return Option.None
     }
-    out
+    Option.Some(((b0 - 48u8).to_u64() * 10u64) + (b1 - 48u8).to_u64())
+}
+
+/// Howard Hinnant's civil-from-date algorithm returning days since 1970-01-01.
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2i64 {
+        let leap: bool = (year % 4i64 == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+        if leap { 29i64 } else { 28i64 }
+    } else if month == 4i64 || month == 6i64 || month == 9i64 || month == 11i64 {
+        30i64
+    } else {
+        31i64
+    }
+}
+
+/// Zero-allocation fast path for standard UTC CRI timestamps:
+/// `YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.<1..9 digits>Z`.
+/// Returns `None` for non-UTC offsets, leap seconds, or unusual formatting so
+/// callers fall back to `std.time.parse_rfc3339`.
+priv fn parse_rfc3339_utc_fast(raw: [u8], mut cache: CriDateCache) -> Option<i64> {
+    let n: u64 = raw.len()
+    if n < 20u64 || n > 30u64 || raw[n - 1u64] != 90u8 { // trailing 'Z'
+        return Option.None
+    }
+    if raw[4u64] != 45u8 || raw[7u64] != 45u8 || raw[10u64] != 84u8 || raw[13u64] != 58u8 || raw[16u64] != 58u8 {
+        return Option.None
+    }
+
+    // Check 10-byte YYYY-MM-DD cache first.
+    let key_hi: u64 = std.bytes.load_u64_le(raw, 0u64)
+    let key_lo: u16 = std.bytes.load_u16_le(raw, 8u64)
+    let days: i64 = if cache.valid && cache.key_hi == key_hi && cache.key_lo == key_lo {
+        cache.days
+    } else {
+        let .Some(y_hi) = parse_2digits(raw, 0u64) else { return Option.None }
+        let .Some(y_lo) = parse_2digits(raw, 2u64) else { return Option.None }
+        let .Some(mo) = parse_2digits(raw, 5u64) else { return Option.None }
+        let .Some(da) = parse_2digits(raw, 8u64) else { return Option.None }
+        let year: i64 = (y_hi * 100u64 + y_lo).to_i64()
+        let month: i64 = mo.to_i64()
+        let day: i64 = da.to_i64()
+        if year < 1970i64 || year > 2260i64 || month < 1i64 || month > 12i64 {
+            return Option.None
+        }
+        if day < 1i64 || day > days_in_month(year, month) {
+            return Option.None
+        }
+        let d: i64 = days_from_civil(year, month, day)
+        cache.key_hi = key_hi
+        cache.key_lo = key_lo
+        cache.days = d
+        cache.valid = true
+        d
+    }
+
+    let .Some(hh) = parse_2digits(raw, 11u64) else { return Option.None }
+    let .Some(mm) = parse_2digits(raw, 14u64) else { return Option.None }
+    let .Some(ss) = parse_2digits(raw, 17u64) else { return Option.None }
+    if hh > 23u64 || mm > 59u64 || ss > 59u64 {
+        return Option.None
+    }
+
+    let nanos: i64 = 0i64
+    if n > 20u64 {
+        if raw[19u64] != 46u8 || n < 22u64 { // '.' + at least 1 digit + 'Z'
+            return Option.None
+        }
+        let frac_end: u64 = n - 1u64
+        let digits: u64 = frac_end - 20u64
+        if digits > 9u64 {
+            return Option.None
+        }
+        let val: u64 = 0u64
+        let i: u64 = 20u64
+        while i < frac_end {
+            let b: u8 = raw[i]
+            if b < 48u8 || b > 57u8 {
+                return Option.None
+            }
+            val = val * 10u64 + (b - 48u8).to_u64()
+            i += 1u64
+        }
+        let pad: u64 = 9u64 - digits
+        while pad > 0u64 {
+            val = val * 10u64
+            pad -= 1u64
+        }
+        nanos = val.to_i64()
+    }
+
+    let secs: i64 = days * 86_400i64 + hh.to_i64() * 3_600i64 + mm.to_i64() * 60i64 + ss.to_i64()
+    Option.Some(secs * 1_000_000_000i64 + nanos)
 }
 
 /// Parses a Kubernetes CRI pod log path of the form:
 /// `.../<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log`
+/// using backward byte slicing without allocating intermediate component vectors.
 pub fn parse_pod_log_path(path: str) -> Option<PodLogPath> {
-    let parts: Vec<str> = split_path_components(path)
-    if parts.len() < 3u64 {
+    let raw: [u8] = path
+    let end: u64 = raw.len()
+    while end > 0u64 && raw[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
         return Option.None
     }
-    let file_name: str = parts[parts.len() - 1u64]
-    let container_name: str = parts[parts.len() - 2u64]
-    let pod_dir: str = parts[parts.len() - 3u64]
-
-    if !file_name.ends_with(".log") || file_name.len() <= 4u64 {
+    // 1. file_name
+    let f_start: u64 = end
+    while f_start > 0u64 && raw[f_start - 1u64] != 47u8 {
+        f_start -= 1u64
+    }
+    let f_len: u64 = end - f_start
+    if f_len <= 4u64 || !std.bytes.eq(raw[end - 4u64..end], ".log") {
         return Option.None
     }
-    let restart_count: str = file_name[0..file_name.len() - 4u64].clone()
+    let restart_end: u64 = end - 4u64
 
-    // Pod directory is `<namespace>_<pod_name>_<pod_uid>`.
-    // K8s namespace and pod names never contain `_`, and UID uses `-`.
-    let first_us: u64 = try {
-        pod_dir.find("_")?
-    } catch {
-        std.NotFound => return Option.None,
+    // 2. container_name
+    let c_end: u64 = f_start
+    while c_end > 0u64 && raw[c_end - 1u64] == 47u8 {
+        c_end -= 1u64
     }
-    let last_us: u64 = try {
-        pod_dir.rfind("_")?
-    } catch {
-        std.NotFound => return Option.None,
+    if c_end == 0u64 {
+        return Option.None
     }
-    if first_us == 0u64 || last_us <= first_us + 1u64 || last_us + 1u64 >= pod_dir.len() {
+    let c_start: u64 = c_end
+    while c_start > 0u64 && raw[c_start - 1u64] != 47u8 {
+        c_start -= 1u64
+    }
+    if c_start == c_end {
         return Option.None
     }
 
-    let ns: str = pod_dir[0..first_us].clone()
-    let pod_name: str = pod_dir[first_us + 1u64..last_us].clone()
-    let pod_uid: str = pod_dir[last_us + 1u64..pod_dir.len()].clone()
+    // 3. pod_dir = <namespace>_<pod_name>_<pod_uid>
+    let p_end: u64 = c_start
+    while p_end > 0u64 && raw[p_end - 1u64] == 47u8 {
+        p_end -= 1u64
+    }
+    if p_end == 0u64 {
+        return Option.None
+    }
+    let p_start: u64 = p_end
+    while p_start > 0u64 && raw[p_start - 1u64] != 47u8 {
+        p_start -= 1u64
+    }
+    let p_len: u64 = p_end - p_start
+    let first_us: u64 = std.bytes.find_byte(raw, p_start, p_end, 95u8)
+    if first_us <= p_start || first_us >= p_end {
+        return Option.None
+    }
+    let last_us: u64 = p_end
+    while last_us > first_us && raw[last_us - 1u64] != 95u8 {
+        last_us -= 1u64
+    }
+    if last_us <= first_us + 1u64 {
+        return Option.None
+    }
+    last_us -= 1u64
+    if last_us <= first_us + 1u64 || last_us + 1u64 >= p_end || p_len < 5u64 {
+        return Option.None
+    }
 
     Option.Some(PodLogPath {
-        pod_namespace: ns
-        pod_name: pod_name
-        pod_uid: pod_uid
-        container_name: container_name.clone()
-        restart_count: restart_count
+        pod_namespace: path[p_start..first_us].clone()
+        pod_name: path[first_us + 1u64..last_us].clone()
+        pod_uid: path[last_us + 1u64..p_end].clone()
+        container_name: path[c_start..c_end].clone()
+        restart_count: path[f_start..restart_end].clone()
     })
 }
 
-/// Parses one CRI log line (without trailing `\r`/`\n`):
-/// `<RFC3339Nano> <stdout|stderr> <F|P> <payload...>`
-pub fn parse_cri_line(line: [u8]) -> Option<CriLine> {
+/// Parses one CRI log line using a caller-owned `CriDateCache` for zero-alloc
+/// timestamp parsing and static `"stdout"`/`"stderr"` stream classification.
+pub fn parse_cri_line_cached(line: [u8], mut cache: CriDateCache) -> Option<CriLine> {
     let n: u64 = line.len()
     let sp1: u64 = std.bytes.find_byte(line, 0u64, n, 32u8)
     if sp1 == 0u64 || sp1 >= n {
@@ -105,25 +249,45 @@ pub fn parse_cri_line(line: [u8]) -> Option<CriLine> {
     }
 
     let stream_bytes: [u8] = line[sp1 + 1u64..sp2]
-    let stream: str = std.text.from_utf8_lossy(stream_bytes)
+    let stream: str = if std.bytes.eq(stream_bytes, "stdout") {
+        "stdout"
+    } else if std.bytes.eq(stream_bytes, "stderr") {
+        "stderr"
+    } else {
+        std.text.from_utf8_lossy(stream_bytes)
+    }
 
-    let ts_str: str = std.text.from_utf8_lossy(line[0u64..sp1])
-    let ts: std.time.Timestamp = try {
-        std.time.parse_rfc3339(ts_str)?
-    } catch {
-        std.Malformed => return Option.None,
+    let ts_ns: i64 = match parse_rfc3339_utc_fast(line[0u64..sp1], mut cache) {
+        .Some(ns) => ns,
+        .None => {
+            let ts_str: str = std.text.from_utf8_lossy(line[0u64..sp1])
+            let ts: std.time.Timestamp = try {
+                std.time.parse_rfc3339(ts_str)?
+            } catch {
+                std.Malformed => return Option.None,
+            }
+            ts.ns
+        },
     }
 
     let payload_start: u64 = if sp3 < n { sp3 + 1u64 } else { n }
     Option.Some(CriLine {
-        timestamp_ns: ts.ns
+        timestamp_ns: ts_ns
         stream: stream
         is_partial: is_partial
         payload_start: payload_start
     })
 }
 
+/// Parses one CRI log line (without trailing `\r`/`\n`):
+/// `<RFC3339Nano> <stdout|stderr> <F|P> <payload...>`
+pub fn parse_cri_line(line: [u8]) -> Option<CriLine> {
+    let cache: CriDateCache = CriDateCache.new()
+    parse_cri_line_cached(line, mut cache)
+}
+
 /// Strips trailing `\r` and `\n` from a line slice.
+@inline(always)
 pub fn trim_line_ending(line: [u8]) -> [u8] {
     let end: u64 = line.len()
     while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {

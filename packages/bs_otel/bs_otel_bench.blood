@@ -1,0 +1,129 @@
+/// Micro-benchmarks for `bs_otel`: CRI parser, K8s enrichment, journald parser, OTLP decoder.
+namespace bs_otel
+
+pub fn bench_parse_cri_line_500(mut b: std.perf.Bencher) -> u64 {
+    let lines: Vec<str> = [
+        "2026-12-28T00:12:21.695476481Z stdout F level=info msg=\"request complete\" latency=1.4ms",
+        "2026-12-28T00:12:21.695512345Z stderr P partial chunk of a long stack trace line ",
+        "2026-12-28T00:12:22.000123456Z stdout F {\"ts\":1798420000,\"level\":\"warn\",\"path\":\"/api/v1/write\"}",
+        "2026-12-28T00:12:22.999999999Z stderr F ERROR connection reset by peer",
+    ]
+    let cache: CriDateCache = CriDateCache.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0u64
+        while i < 500u64 {
+            let line: [u8] = lines[i & 3u64]
+            if parse_cri_line_cached(line, mut cache) is .Some(c) {
+                acc = std.u64.wrapping_add(acc, c.timestamp_ns.to_u64() + c.payload_start)
+            }
+            i += 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_k8s_enrich_500(mut b: std.perf.Bencher) -> u64 {
+    let pod_list: [u8] = "{\"metadata\":{\"resourceVersion\":\"12345\"},\"items\":[{\"metadata\":{\"uid\":\"uid-1\",\"name\":\"app-0\",\"namespace\":\"prod\",\"labels\":{\"app.kubernetes.io/instance\":\"payments\",\"app.kubernetes.io/version\":\"1.2.3\",\"env\":\"prod\",\"team\":\"core\"},\"annotations\":{\"custom/key\":\"val\"},\"ownerReferences\":[{\"kind\":\"StatefulSet\",\"name\":\"app\",\"uid\":\"sts-1\"}]},\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/example/api:1.2.3\"}]},\"status\":{\"startTime\":\"2026-12-03T10:44:00Z\",\"podIP\":\"192.0.2.5\"}}]}"
+    let cache: K8sPodCache = parse_k8s_pod_list(pod_list)
+    let pod_path = PodLogPath {
+        pod_namespace: "prod"
+        pod_name: "app-0"
+        pod_uid: "uid-1"
+        container_name: "api"
+        restart_count: "0"
+    }
+    let res_k: Vec<str> = Vec.with_capacity(32u64)
+    let res_v: Vec<str> = Vec.with_capacity(32u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let i: u64 = 0u64
+        while i < 500u64 {
+            let svc: str = populate_pod_resource_attrs(cache, pod_path, "node-a", mut res_k, mut res_v)
+            acc = std.u64.wrapping_add(acc, svc.len() + res_k.len())
+            i += 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_parse_journald_line_500(mut b: std.perf.Bencher) -> u64 {
+    let line: [u8] = "{\"__CURSOR\":\"s=11223344556677889900aabbccddeeff;i=1a2b3c;b=deadbeef01234567;m=abcdef1234;t=6123456789abc;x=fedcba987654\",\"__REALTIME_TIMESTAMP\":\"1798420000123456\",\"PRIORITY\":\"6\",\"_SYSTEMD_UNIT\":\"k3s.service\",\"MESSAGE\":\"containerd shim started cleanly\"}"
+    let cursor_buf: Vec<u8> = Vec.with_capacity_u8(128u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let batch: bs_core.LogBatch = bs_core.LogBatch.with_capacity(500u64)
+        let bm: JournaldBatchMeta = prepare_journald_batch_meta(mut batch, "node-1", "bloodstream-otel", "0.1.0")
+        let i: u64 = 0u64
+        while i < 500u64 {
+            let _ = parse_journald_line_fast(line, bm, 1_798_420_000_000_000_000i64, mut batch, mut cursor_buf)
+            i += 1u64
+        }
+        acc = std.u64.wrapping_add(acc, batch.len() + cursor_buf.len())
+    }
+    acc
+}
+
+pub fn bench_decode_otlp_logs_200(mut b: std.perf.Bencher) -> u64 {
+    let av_svc = proto.Writer.new()
+    av_svc.string(1u32, "checkout")
+    let kv_svc = proto.Writer.new()
+    kv_svc.string(1u32, "service.name")
+    kv_svc.message(2u32, av_svc.finish())
+    let av_env = proto.Writer.new()
+    av_env.string(1u32, "production")
+    let kv_env = proto.Writer.new()
+    kv_env.string(1u32, "deployment.environment")
+    kv_env.message(2u32, av_env.finish())
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_svc.finish())
+    res_w.message(1u32, kv_env.finish())
+
+    let sl_w = proto.Writer.new()
+    let sc_w = proto.Writer.new()
+    sc_w.string(1u32, "app.logger")
+    sc_w.string(2u32, "1.0.0")
+    sl_w.message(1u32, sc_w.finish())
+
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let av_body = proto.Writer.new()
+        av_body.string(1u32, "order placed successfully for customer")
+        let av_id = proto.Writer.new()
+        av_id.int64(3u32, i.to_i64())
+        let kv_id = proto.Writer.new()
+        kv_id.string(1u32, "order.id")
+        kv_id.message(2u32, av_id.finish())
+        let lr_w = proto.Writer.new()
+        lr_w.fixed64(1u32, 1_798_420_000_000_000_000u64 + i)
+        lr_w.enum_i32(2u32, 9i32)
+        lr_w.string(3u32, "INFO")
+        lr_w.message(5u32, av_body.finish())
+        lr_w.message(6u32, kv_id.finish())
+        lr_w.fixed32(8u32, 1u32)
+        lr_w.bytes(9u32, [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8, 0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, (i & 255u64).to_u8()])
+        lr_w.bytes(10u32, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, (i & 255u64).to_u8()])
+        sl_w.message(2u32, lr_w.finish())
+        i += 1u64
+    }
+    let rl_w = proto.Writer.new()
+    rl_w.message(1u32, res_w.finish())
+    rl_w.message(2u32, sl_w.finish())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rl_w.finish())
+    let wire: Vec<u8> = req_w.finish()
+    let probe_len: u64 = match (try decode_otlp_logs_protobuf(wire.view_of(), 10_000u64, 8_388_608u64, 1_798_420_000_000_000_000i64)) {
+        .Ok(b0) => b0.len(),
+        .Err(_) => 0u64,
+    }
+    assert probe_len == 200u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        match (try decode_otlp_logs_protobuf(wire.view_of(), 10_000u64, 8_388_608u64, 1_798_420_000_000_000_000i64)) {
+            .Ok(batch) => acc = std.u64.wrapping_add(acc, batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}

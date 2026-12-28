@@ -27,12 +27,16 @@ pub struct PodMeta {
 }
 
 pub struct K8sPodCache {
+    pub generation: u64 = 0u64
+    pub resource_version: str = ""
     priv by_uid: std.Map<str, u64>
     priv pods: Vec<PodMeta>
 }
 
 pub fn K8sPodCache.new() -> K8sPodCache {
     K8sPodCache {
+        generation: 0u64
+        resource_version: ""
         by_uid: std.Map.new<str, u64>()
         pods: []
     }
@@ -256,10 +260,19 @@ priv fn parse_one_pod(item: std.json.Cursor) -> Option<PodMeta> {
     })
 }
 
-/// Parses a Kubernetes `PodList` JSON payload into a `K8sPodCache`.
+/// Parses a Kubernetes `PodList` JSON payload into an unversioned `K8sPodCache`
+/// (`generation = 0` disables stale cross-call attribute reuse in `PodTailer`).
 pub fn parse_k8s_pod_list(body: [u8]) -> K8sPodCache {
+    parse_k8s_pod_list_with_gen(body, 0u64)
+}
+
+pub fn parse_k8s_pod_list_with_gen(body: [u8], generation: u64) -> K8sPodCache {
     let cache: K8sPodCache = K8sPodCache.new()
+    cache.generation = generation
     let root: std.json.Cursor = std.json.Cursor.new(body)
+    if json_field(root, "metadata") is .Some(meta_cur) {
+        cache.resource_version = json_str(meta_cur, "resourceVersion")
+    }
     let .Some(items_cur) = json_field(root, "items") else { return cache }
     let cur: std.json.Cursor = items_cur
     while true {
@@ -282,13 +295,17 @@ pub struct K8sFetchError {
     pub msg: str
 }
 
-/// Fetches the current pod list scheduled on `node_name` from the Kubernetes API server.
-pub fn fetch_node_pods(
+/// Fetches the current pod list scheduled on `node_name` from the Kubernetes API server
+/// using `resourceVersion=0` (watch cache read, avoiding etcd quorum latency).
+/// Returns `Option.None` without parsing `items` when `metadata.resourceVersion` matches `prev_rv`.
+pub fn fetch_node_pods_if_changed(
     api_url: str,
     token: str,
     node_name: str,
+    prev_rv: str,
+    next_gen: u64,
     timeout_ms: u64,
-) -> K8sPodCache needs { http.Client } fails { K8sFetchError } {
+) -> Option<K8sPodCache> needs { http.Client } fails { K8sFetchError } {
     if node_name.is_empty() {
         fail K8sFetchError { msg: "node_name is required for node-scoped K8s pod enrichment" }
     }
@@ -302,10 +319,10 @@ pub fn fetch_node_pods(
     let url: str = base
     let enc_node: str = ""
     std.url.encode_component(mut enc_node, "spec.nodeName=${node_name}")
-    url.push("/api/v1/pods?fieldSelector=")
+    url.push("/api/v1/pods?resourceVersion=0&fieldSelector=")
     url.push(enc_node)
     let timeout: http.ClientTimeout = http.ClientTimeout {
-        connect_ms: timeout_ms
+        connect_ms: std.num.min<u64>(timeout_ms, 5_000u64)
         headers_ms: timeout_ms
         total_ms: timeout_ms
         idle_ms: timeout_ms
@@ -326,7 +343,30 @@ pub fn fetch_node_pods(
     if !resp.is_ok() {
         fail K8sFetchError { msg: "K8s API returned HTTP ${resp.status}" }
     }
-    parse_k8s_pod_list(resp.body.view_of())
+    let body: [u8] = resp.body.view_of()
+    if !prev_rv.is_empty() {
+        let root: std.json.Cursor = std.json.Cursor.new(body)
+        if json_field(root, "metadata") is .Some(meta_cur) {
+            let rv: str = json_str(meta_cur, "resourceVersion")
+            if !rv.is_empty() && rv == prev_rv {
+                return Option.None
+            }
+        }
+    }
+    Option.Some(parse_k8s_pod_list_with_gen(body, next_gen))
+}
+
+/// Fetches the current pod list scheduled on `node_name` from the Kubernetes API server.
+pub fn fetch_node_pods(
+    api_url: str,
+    token: str,
+    node_name: str,
+    timeout_ms: u64,
+) -> K8sPodCache needs { http.Client } fails { K8sFetchError } {
+    match fetch_node_pods_if_changed(api_url, token, node_name, "", 0u64, timeout_ms)? {
+        .Some(c) => c,
+        .None => K8sPodCache.new(),
+    }
 }
 
 /// Populates OTel `ResourceAttributes` for a pod log line and returns the resolved `ServiceName`.

@@ -129,6 +129,40 @@ After redeploying `651bfdc` to the same live ~14.6k samples/sec Kubernetes shado
 | **ClickHouse row parity (105 s PRW window)** | Partial (restarts) | **1,440,876 rows** (6,092 metrics) | **1,440,854 rows** (6,091 metrics) |
 | **Steady-state errors / drops / 429s** | OOM crash loop | **0 / 0 / 0** (~10.9 B/sample on wire) | — |
 
+### 6. Full OpenTelemetry Collector replacement (6-node Kubernetes cluster)
+
+After `bloodstream-prw` replaced the metrics collector in production, `bloodstream-otel` was deployed as a shadow DaemonSet across a 6-node mixed-architecture Kubernetes cluster (3× `amd64`, 2× ARMv8.2 Cortex-A76, 1× ARMv8.0 Cortex-A72) collecting CRI `/var/log/pods`, Kubernetes pod metadata, and `systemd-journald` into ClickHouse Cloud with a 512 MiB durable `fsync` disk spool.
+
+- **ARMv8.0 portability catch:** Blood `0.0.25` defaults `aarch64-unknown-linux-gnu` to `+v8.2a,+dotprod,+lse`, which ran cleanly on Cortex-A76 nodes but immediately hit `SIGILL` (exit 132) on the ARMv8.0 Cortex-A72 node. Targeting `BLOOD_CPU=generic` for `arm64` (and `x86-64-v2` for `amd64`) in [`Dockerfile`](Dockerfile) resolved it across all architectures.
+- **Exact shadow parity:** Over a simultaneous 60-second production window across all running nodes, `bloodstream-otel` matched `otel-ds` **5,429 / 5,429 rows (100.00%)** — exact parity on both `journald` (1,133 / 1,133) and CRI `filelog` (4,296 / 4,296) with nanosecond-identical latest timestamps and zero spool/delivery errors.
+- **Production cutover results (entire cluster telemetry ingestion):**
+
+| Layer (6-node K3s cluster) | Previous OTel Collector Contrib | Bloodstream (100% pure Blood) | Reduction |
+|---|---:|---:|---:|
+| **Log DaemonSet RAM (6 nodes)** | `912 MiB` (`97–269 MiB`/node) | **`42 MiB`** (`5–9 MiB`/node) | **21.7× less RAM** |
+| **Log DaemonSet CPU (6 nodes)** | `420m` (`32m–154m`/node) | **`103m`** (`10m–27m`/node) | **4.1× less CPU** |
+| **Metrics Deployment RAM (2 pods)** | `578–794 MiB` | **`29 MiB`** (`13–16 MiB`/pod) | **~23× less RAM** |
+| **Combined cluster telemetry (8 pods)** | `~1.5 – 1.7 GiB` RAM / `~560–620m` CPU | **`71 MiB` RAM / `149m` CPU** | **~22× less RAM, ~4× less CPU** |
+
+### 7. Second-wave optimization sprint (`blood bench` + adversarial review)
+
+Following the production cutover, a 20-track parallel optimization audit targeted every remaining hot path across `bs_core`, `bs_prw`, `bs_otel`, `bs_clickhouse`, `bs_spool`, and compiler codegen (`--lto thin`), verified with `blood bench` and a follow-up independent cross-model review:
+
+- **Flat open-addressed `StringPool` (`bs_core`):** Replaced `std.Map<str, u32>` with a flat power-of-two `slots: Vec<u32>` table indexing directly into `bytes`/`offsets` (FNV-1a fast path for `<32 B` keys, `xxh64` for long strings) — zero duplicate heap key allocations and single-probe interning.
+- **Zero-churn `EncodeScratch` & `Native` fast paths (`bs_clickhouse`):** Reused `zstd.CompressScratch` (`compress_with_scratch_into`), `lz4.CompressScratch`, `remap`, and `dict_ids` across batches; removed the temporary `col_indices` vector; added single-key `dict_len == 1` and `<128` 1-byte varuint fast paths; pre-built `PreparedInsert` URLs per worker.
+- **Zero-alloc parsers & syscall reduction (`bs_otel`, `bs_spool`, `bs_prw`):** Cached per-`TrackedFile` K8s resource attributes + `LogBatch.push_log_ids`, `stat`-before-`open` quiet-file fast path (preserving same-inode `copytruncate` detection), throttled directory scans (`scan_interval=8`), `&resourceVersion=0` watch-cache K8s reads with unchanged-RV skip, zero-alloc UTC RFC3339Nano `CriDateCache`, single-pass `journald` JSON scanning, lock-free spool segment unlinking outside the mutex with quota-preserving deferred-unlink retries, and O(N log N) spool recovery sort.
+
+| `blood bench` micro-benchmark (`-O3`) | Before (`ns/iter`) | After (`ns/iter`) | Speedup | Instructions |
+|---|---:|---:|---:|---:|
+| `bs_otel.bench_parse_journald_line_500` | `73,243` | **`37,700`** | **1.94×** | `-60.3%` |
+| `bs_otel.bench_parse_cri_line_500` | `10,512` | **`6,155`** | **1.71×** | `-27.3%` |
+| `bs_clickhouse.bench_encode_and_compress_samples_zstd_1k` | `143,251` | **`87,813`** | **1.63×** | `-25.1%` |
+| `bs_clickhouse.bench_encode_and_compress_logs_zstd_500` | `85,175` | **`56,967`** | **1.50×** | `-17.2%` |
+| `bs_otel.bench_decode_otlp_logs_200` | `46,999` | **`34,751`** | **1.35×** | `-39.8%` |
+| `bs_clickhouse.bench_encode_native_logs_500` | `29,497` | **`23,553`** | **1.25×** | `-29.6%` |
+| `bs_clickhouse.bench_encode_native_samples_1k` | `50,641` | **`40,171`** | **1.26×** | `-24.9%` |
+| `bs_core.bench_string_pool_intern_1k` | `14,212` | **`12,804`** | **1.11×** | `-17.6%` |
+
 The key takeaway is methodological: **good systems engineering still comes down to data layout, ownership lifetimes, allocator behavior, profiling real workloads, and adversarial review — and an AI agent can execute that entire loop end-to-end.**
 
 ---

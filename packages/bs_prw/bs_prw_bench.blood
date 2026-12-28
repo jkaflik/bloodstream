@@ -1,0 +1,53 @@
+/// Micro-benchmarks for `bs_prw`: PRW 2.0 protobuf decoding.
+namespace bs_prw
+
+priv fn build_bench_prw_v2_wire(series_count: u64) -> Vec<u8> {
+    let w: proto.Writer = proto.Writer.new()
+    // Symbol table: 0="" 1="__name__" 2="job" 3="instance" 4="pod" 5="status" 6="api" 7="192.0.2.1:8080" 8="200"
+    w.present_string(4u32, "")
+    w.present_string(4u32, "__name__")
+    w.present_string(4u32, "job")
+    w.present_string(4u32, "instance")
+    w.present_string(4u32, "pod")
+    w.present_string(4u32, "status")
+    w.present_string(4u32, "api")
+    w.present_string(4u32, "192.0.2.1:8080")
+    w.present_string(4u32, "200")
+    let s: u64 = 0u64
+    while s < series_count {
+        w.present_string(4u32, "http_requests_total_${s}")
+        s += 1u64
+    }
+    let i: u64 = 0u64
+    while i < series_count {
+        let ts: proto.Writer = proto.Writer.new()
+        let name_ref: u32 = (9u64 + i).to_u32()
+        ts.packed_uint32(1u32, [1u32, name_ref, 2u32, 6u32, 3u32, 7u32, 5u32, 8u32])
+        let sample: proto.Writer = proto.Writer.new()
+        sample.double(1u32, (i.to_f64()) * 1.5f64)
+        sample.int64(2u32, 1_798_420_000_000i64 + i.to_i64())
+        ts.message(2u32, sample.finish())
+        w.message(5u32, ts.finish())
+        i += 1u64
+    }
+    w.finish()
+}
+
+pub fn bench_decode_prw_v2_500(mut b: std.perf.Bencher) -> u64 {
+    let wire: Vec<u8> = build_bench_prw_v2_wire(500u64)
+    let opts: DecodeOptions = DecodeOptions.default()
+    // Sanity-check fixture before timing.
+    let probe_len: u64 = match (try decode_protobuf_v2(wire.view_of(), opts)) {
+        .Ok(res) => res.batch.len(),
+        .Err(_) => 0u64,
+    }
+    assert probe_len == 500u64
+    let acc: u64 = 0u64
+    while b.step() {
+        match (try decode_protobuf_v2(wire.view_of(), opts)) {
+            .Ok(res) => acc = std.u64.wrapping_add(acc, res.batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}

@@ -11,9 +11,9 @@ priv const MAX_ATTRS_PER_ENTITY: u64 = 64u64
 priv const MAX_ANY_VALUE_DEPTH: u64 = 8u64
 priv const MAX_ANY_VALUE_BYTES: u64 = 65_536u64
 
-priv fn bytes_to_lower_hex(raw: [u8]) -> str {
+priv fn write_lower_hex(raw: [u8], mut out: Vec<u8>) {
+    out.clear()
     let hex: [u8] = "0123456789abcdef"
-    let out: Vec<u8> = Vec.with_capacity_u8(raw.len() * 2u64)
     let i: u64 = 0u64
     while i < raw.len() {
         let b: u64 = raw[i].to_u64()
@@ -21,6 +21,11 @@ priv fn bytes_to_lower_hex(raw: [u8]) -> str {
         out.push_byte(hex[b & 15u64])
         i += 1u64
     }
+}
+
+priv fn bytes_to_lower_hex(raw: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len() * 2u64)
+    write_lower_hex(raw, mut out)
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -268,8 +273,15 @@ priv fn decode_otlp_logs_inner(
         max_fields: max_bytes,
         discard_unknown: true,
     }
-    let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+    let batch: bs_core.LogBatch = bs_core.LogBatch.with_capacity(std.num.min<u64>(max_records, 128u64))
     let req_r: proto.Reader = proto.Reader.new(wire, ropts)?
+
+    // Reused scratch buffers across all LogRecords in this request.
+    let log_keys: Vec<str> = Vec.with_capacity(16u64)
+    let log_vals: Vec<str> = Vec.with_capacity(16u64)
+    let log_key_ids: Vec<u32> = Vec.with_capacity(16u64)
+    let log_val_ids: Vec<u32> = Vec.with_capacity(16u64)
+    let hex_buf: Vec<u8> = Vec.with_capacity_u8(32u64)
 
     while true {
         let next = req_r.next(wire)?
@@ -307,6 +319,21 @@ priv fn decode_otlp_logs_inner(
         }
         let service_name: str = find_service_name(res_keys.view_of(), res_vals.view_of())
         let res_wire_est: u64 = estimate_attrs_wire_bytes(res_keys.view_of(), res_vals.view_of())
+
+        // Pre-intern ResourceLogs metadata and attributes once for all child records.
+        let service_name_id: u32 = batch.strings.intern(service_name)
+        let res_schema_id: u32 = batch.strings.intern(res_schema_url)
+        let rn: u64 = std.num.min<u64>(res_keys.len(), res_vals.len())
+        let res_key_ids: Vec<u32> = Vec.with_capacity(rn)
+        let res_val_ids: Vec<u32> = Vec.with_capacity(rn)
+        let res_val_bytes: u64 = 0u64
+        let ri: u64 = 0u64
+        while ri < rn {
+            res_key_ids.push(batch.strings.intern(res_keys[ri]))
+            res_val_ids.push(batch.strings.intern(res_vals[ri]))
+            res_val_bytes = std.u64.saturating_add(res_val_bytes, res_vals[ri].len())
+            ri += 1u64
+        }
 
         // Pass 2: iterate scope_logs.
         let rl2: proto.Reader = req_r.child(wire, rl_field)?
@@ -352,6 +379,23 @@ priv fn decode_otlp_logs_inner(
             }
             let scope_wire_est: u64 = estimate_attrs_wire_bytes(scope_keys.view_of(), scope_vals.view_of())
 
+            // Pre-intern ScopeLogs metadata and attributes once for all child records.
+            let scope_schema_id: u32 = batch.strings.intern(scope_schema_url)
+            let scope_name_id: u32 = batch.strings.intern(scope_name)
+            let scope_ver_id: u32 = batch.strings.intern(scope_ver)
+            let scope_meta_bytes: u64 = scope_name.len() + scope_ver.len()
+            let sn: u64 = std.num.min<u64>(scope_keys.len(), scope_vals.len())
+            let scope_key_ids: Vec<u32> = Vec.with_capacity(sn)
+            let scope_val_ids: Vec<u32> = Vec.with_capacity(sn)
+            let scope_val_bytes: u64 = 0u64
+            let si: u64 = 0u64
+            while si < sn {
+                scope_key_ids.push(batch.strings.intern(scope_keys[si]))
+                scope_val_ids.push(batch.strings.intern(scope_vals[si]))
+                scope_val_bytes = std.u64.saturating_add(scope_val_bytes, scope_vals[si].len())
+                si += 1u64
+            }
+
             let sl2: proto.Reader = rl2.child(wire, sl_field)?
             while true {
                 let sn2 = sl2.next(wire)?
@@ -369,13 +413,15 @@ priv fn decode_otlp_logs_inner(
                 let ts_ns: u64 = 0u64
                 let obs_ts_ns: u64 = 0u64
                 let sev_num: u8 = 0u8
-                let sev_text: str = ""
+                let sev_text_id: u32 = 0u32
                 let body: str = ""
                 let flags: u8 = 0u8
-                let trace_id: str = ""
-                let span_id: str = ""
-                let log_keys: Vec<str> = []
-                let log_vals: Vec<str> = []
+                let trace_id_id: u32 = 0u32
+                let trace_id_len: u64 = 0u64
+                let span_id_id: u32 = 0u32
+                let span_id_len: u64 = 0u64
+                log_keys.clear()
+                log_vals.clear()
                 let log_attr_bytes: u64 = 0u64
 
                 while true {
@@ -389,7 +435,16 @@ priv fn decode_otlp_logs_inner(
                                 sev_num = v.to_u8()
                             }
                         },
-                        3u32 => { sev_text = lr.string(wire, lf)? },
+                        3u32 => {
+                            let sev_raw: [u8] = lr.bytes_view(wire, lf)?
+                            if (try std.bytes.validate_utf8(sev_raw)) is .Err(_) {
+                                fail OtlpDecodeError {
+                                    status_code: 400u16,
+                                    msg: "malformed UTF-8 in OTLP severity_text",
+                                }
+                            }
+                            sev_text_id = batch.strings.intern_bytes(sev_raw)
+                        },
                         5u32 => { body = decode_any_value(wire, lr, lf, 0u64, false)? },
                         6u32 => {
                             decode_key_value(wire, lr, lf, mut log_keys, mut log_vals, mut log_attr_bytes, max_bytes)?
@@ -398,13 +453,17 @@ priv fn decode_otlp_logs_inner(
                         9u32 => {
                             let tid_raw: [u8] = lr.bytes_view(wire, lf)?
                             if tid_raw.len() == 16u64 {
-                                trace_id = bytes_to_lower_hex(tid_raw)
+                                write_lower_hex(tid_raw, mut hex_buf)
+                                trace_id_id = batch.strings.intern_bytes(hex_buf.view_of())
+                                trace_id_len = 32u64
                             }
                         },
                         10u32 => {
                             let sid_raw: [u8] = lr.bytes_view(wire, lf)?
                             if sid_raw.len() == 8u64 {
-                                span_id = bytes_to_lower_hex(sid_raw)
+                                write_lower_hex(sid_raw, mut hex_buf)
+                                span_id_id = batch.strings.intern_bytes(hex_buf.view_of())
+                                span_id_len = 16u64
                             }
                         },
                         11u32 => { obs_ts_ns = lr.fixed64(wire, lf)? },
@@ -432,27 +491,42 @@ priv fn decode_otlp_logs_inner(
                         msg: "decoded OTLP batch exceeds memory limit",
                     }
                 }
-                batch.push_log(
-                    bs_core.LogRecordMeta {
+                log_key_ids.clear()
+                log_val_ids.clear()
+                let log_val_bytes: u64 = 0u64
+                let ln_n: u64 = std.num.min<u64>(log_keys.len(), log_vals.len())
+                let li: u64 = 0u64
+                while li < ln_n {
+                    log_key_ids.push(batch.strings.intern(log_keys[li]))
+                    log_val_ids.push(batch.strings.intern(log_vals[li]))
+                    log_val_bytes = std.u64.saturating_add(log_val_bytes, log_vals[li].len())
+                    li += 1u64
+                }
+                batch.push_log_ids(
+                    bs_core.LogRecordMetaIds {
                         timestamp_ns: final_ts
-                        trace_id: trace_id
-                        span_id: span_id
+                        trace_id: trace_id_id
+                        span_id: span_id_id
                         trace_flags: flags
-                        severity_text: sev_text
+                        severity_text: sev_text_id
                         severity_number: sev_num
-                        service_name: service_name.clone()
-                        resource_schema_url: res_schema_url.clone()
-                        scope_schema_url: scope_schema_url.clone()
-                        scope_name: scope_name.clone()
-                        scope_version: scope_ver.clone()
+                        service_name: service_name_id
+                        resource_schema_url: res_schema_id
+                        scope_schema_url: scope_schema_id
+                        scope_name: scope_name_id
+                        scope_version: scope_ver_id
+                        meta_expanded_bytes: scope_meta_bytes + trace_id_len + span_id_len
                     },
                     body_raw,
-                    res_keys.view_of(),
-                    res_vals.view_of(),
-                    scope_keys.view_of(),
-                    scope_vals.view_of(),
-                    log_keys.view_of(),
-                    log_vals.view_of(),
+                    res_key_ids.view_of(),
+                    res_val_ids.view_of(),
+                    res_val_bytes,
+                    scope_key_ids.view_of(),
+                    scope_val_ids.view_of(),
+                    scope_val_bytes,
+                    log_key_ids.view_of(),
+                    log_val_ids.view_of(),
+                    log_val_bytes,
                 )
             }
         }

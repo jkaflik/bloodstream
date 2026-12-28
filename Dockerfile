@@ -52,7 +52,7 @@ RUN set -eux; \
       arm64) cpu="generic" ;; \
       *) cpu="generic" ;; \
     esac; \
-    BLOOD_CPU="${cpu}" blood build bloodstream_otel.main --release -o /out/bloodstream-otel
+    BLOOD_CPU="${cpu}" blood build bloodstream_otel.main --release --lto thin -o /out/bloodstream-otel
 
 FROM build-base AS build-prw
 ARG TARGETARCH
@@ -62,7 +62,7 @@ RUN set -eux; \
       arm64) cpu="generic" ;; \
       *) cpu="generic" ;; \
     esac; \
-    BLOOD_CPU="${cpu}" blood build bloodstream.main --release -o /out/bloodstream-prw
+    BLOOD_CPU="${cpu}" blood build bloodstream.main --release --lto thin -o /out/bloodstream-prw
 
 FROM ubuntu:24.04 AS otel
 
