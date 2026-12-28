@@ -6,5 +6,7 @@ target/
 *.so
 *.dylib
 /bloodstream
+/bloodstream-prw
+/bloodstream-otel
 *.log
 .DS_Store

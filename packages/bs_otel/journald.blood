@@ -1,0 +1,175 @@
+/// Streaming `systemd-journald` receiver powered by `chroot <root> <journalctl> -o json --follow`.
+namespace bs_otel
+
+/// Parses one JSON line emitted by `journalctl -o json` and appends it to `batch`
+/// matching the `otel-ds` `node-journal` schema. Returns the `__CURSOR` value if present.
+pub fn parse_journald_line(
+    line: [u8],
+    node_name: str,
+    fallback_now_ns: i64,
+    scope_name: str,
+    scope_version: str,
+    mut batch: bs_core.LogBatch,
+) -> Option<str> {
+    let trimmed: [u8] = trim_line_ending(line)
+    if trimmed.len() == 0u64 {
+        return Option.None
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let cursor_opt: Option<str> = match (try cur.opt_str("__CURSOR")) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+
+    let ts_ns: i64 = fallback_now_ns
+    let rt_opt: Option<str> = match (try cur.opt_str("__REALTIME_TIMESTAMP")) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+    match rt_opt {
+        .Some(us_str) => {
+            let us_opt: Option<i64> = try std.text.parse_i64(us_str)
+            let us: i64 = match us_opt {
+                .Some(v) => v,
+                .None => 0i64,
+            }
+            if us > 0i64 && us < 9_223_372_036_854_775i64 {
+                ts_ns = us * 1_000i64
+            }
+        },
+        .None => (),
+    }
+
+    let res_keys: Vec<str> = if node_name.is_empty() {
+        ["service.name"]
+    } else {
+        ["host.name", "k8s.node.name", "service.name"]
+    }
+    let res_vals: Vec<str> = if node_name.is_empty() {
+        ["node-journal"]
+    } else {
+        [node_name.clone(), node_name.clone(), "node-journal"]
+    }
+
+    batch.push_log(
+        bs_core.LogRecordMeta {
+            timestamp_ns: ts_ns
+            service_name: "node-journal"
+            scope_name: scope_name.clone()
+            scope_version: scope_version.clone()
+        },
+        trimmed,
+        res_keys.view_of(),
+        res_vals.view_of(),
+        [],
+        [],
+        [],
+        [],
+    )
+    cursor_opt
+}
+
+/// Configuration for the streaming `journald` subprocess receiver.
+@derive(Eq, Show)
+pub struct JournaldConfig {
+    pub root_path: str = "/host"
+    pub journalctl_path: str = "/usr/bin/journalctl"
+    pub directory: str = "/var/log/journal"
+    pub cursor_file: str = "/var/lib/bloodstream-otel/journald.cursor"
+    pub node_name: str = ""
+    pub start_at_end: bool = true
+    pub scope_name: str = "bloodstream-otel"
+    pub scope_version: str = "0.1.0"
+}
+
+/// Loads the last persisted journald cursor, if any.
+pub fn load_journald_cursor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: Result<str, std.sys.IoError> = try {
+        let txt: str = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.Malformed => return Option.None,
+            err => fail err,
+        }
+        txt
+    }
+    match raw {
+        .Ok(s) => {
+            let trimmed: str = s.trim()
+            if trimmed.is_empty() { Option.None } else { Option.Some(trimmed) }
+        },
+        .Err(_) => Option.None,
+    }
+}
+
+/// Persists the latest journald cursor atomically with `fsync`.
+/// Returns `true` only when the write succeeded.
+pub fn save_journald_cursor(path: str, cursor: str) -> bool needs { std.sys.Fs } {
+    if cursor.is_empty() {
+        return false
+    }
+    let bytes: Vec<u8> = Vec.with_capacity_u8(cursor.len() + 1u64)
+    bytes.push_str(cursor)
+    bytes.push_byte(10u8)
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(()) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Spawns `journalctl` (inside `chroot <root_path>` when `root_path` is non-empty)
+/// streaming JSON lines from `cursor` (or the tail/beginning of the journal).
+/// Uses a minimal child environment so ClickHouse credentials are never inherited.
+pub fn spawn_journalctl(
+    cfg: JournaldConfig,
+    cursor: Option<str>,
+) -> std.sys.ReadPipeChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    if !cfg.root_path.is_empty() {
+        argv.push(std.bytes.Bytes.from_vec(str_to_vec("chroot")))
+        argv.push(std.bytes.Bytes.from_vec(str_to_vec(cfg.root_path)))
+    }
+    argv.push(std.bytes.Bytes.from_vec(str_to_vec(cfg.journalctl_path)))
+    argv.push(std.bytes.Bytes.from_vec(str_to_vec("-o")))
+    argv.push(std.bytes.Bytes.from_vec(str_to_vec("json")))
+    argv.push(std.bytes.Bytes.from_vec(str_to_vec("--follow")))
+    argv.push(std.bytes.Bytes.from_vec(str_to_vec("--no-pager")))
+    if !cfg.directory.is_empty() {
+        argv.push(std.bytes.Bytes.from_vec(str_to_vec("--directory=${cfg.directory}")))
+    }
+    match cursor {
+        .Some(c) => {
+            argv.push(std.bytes.Bytes.from_vec(str_to_vec("--after-cursor=${c}")))
+        },
+        .None => {
+            if cfg.start_at_end {
+                argv.push(std.bytes.Bytes.from_vec(str_to_vec("--lines=0")))
+            } else {
+                argv.push(std.bytes.Bytes.from_vec(str_to_vec("--no-tail")))
+            }
+        },
+    }
+    let child_env: Option<std.sys.EnvMap> = match (try std.sys.EnvMap.empty().set("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")) {
+        .Ok(env) => Option.Some(env),
+        .Err(_) => Option.Some(std.sys.EnvMap.empty()),
+    }
+    let cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv: move argv
+        cwd: ""
+        env: child_env
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Inherit
+        stderr: std.sys.Stream.Inherit
+        own_group: true
+        reset_sigpipe: true
+    }
+    std.sys.spawn_stdout_raw(cmd, opts)?
+}
+
+priv fn str_to_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity_u8(s.len())
+    v.push_str(s)
+    v
+}

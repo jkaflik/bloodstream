@@ -1,0 +1,133 @@
+/// Kubernetes CRI log line parser and `/var/log/pods` path parser.
+namespace bs_otel
+
+/// Metadata extracted from `/var/log/pods/<namespace>_<pod>_<uid>/<container>/<restart>.log`.
+@derive(Eq, Show)
+pub struct PodLogPath {
+    pub pod_namespace: str
+    pub pod_name: str
+    pub pod_uid: str
+    pub container_name: str
+    pub restart_count: str
+}
+
+/// Parsed fields of a single CRI log line (`<RFC3339> <stream> <F|P> <message>`).
+pub struct CriLine {
+    pub timestamp_ns: i64
+    pub stream: str
+    pub is_partial: bool
+    pub payload_start: u64
+}
+
+priv fn split_path_components(path: str) -> Vec<str> {
+    let raw: Vec<str> = path.split("/")
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if !raw[i].is_empty() {
+            out.push(raw[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a Kubernetes CRI pod log path of the form:
+/// `.../<namespace>_<pod_name>_<pod_uid>/<container_name>/<restart>.log`
+pub fn parse_pod_log_path(path: str) -> Option<PodLogPath> {
+    let parts: Vec<str> = split_path_components(path)
+    if parts.len() < 3u64 {
+        return Option.None
+    }
+    let file_name: str = parts[parts.len() - 1u64]
+    let container_name: str = parts[parts.len() - 2u64]
+    let pod_dir: str = parts[parts.len() - 3u64]
+
+    if !file_name.ends_with(".log") || file_name.len() <= 4u64 {
+        return Option.None
+    }
+    let restart_count: str = file_name[0..file_name.len() - 4u64].clone()
+
+    // Pod directory is `<namespace>_<pod_name>_<pod_uid>`.
+    // K8s namespace and pod names never contain `_`, and UID uses `-`.
+    let first_us: u64 = try {
+        pod_dir.find("_")?
+    } catch {
+        std.NotFound => return Option.None,
+    }
+    let last_us: u64 = try {
+        pod_dir.rfind("_")?
+    } catch {
+        std.NotFound => return Option.None,
+    }
+    if first_us == 0u64 || last_us <= first_us + 1u64 || last_us + 1u64 >= pod_dir.len() {
+        return Option.None
+    }
+
+    let ns: str = pod_dir[0..first_us].clone()
+    let pod_name: str = pod_dir[first_us + 1u64..last_us].clone()
+    let pod_uid: str = pod_dir[last_us + 1u64..pod_dir.len()].clone()
+
+    Option.Some(PodLogPath {
+        pod_namespace: ns
+        pod_name: pod_name
+        pod_uid: pod_uid
+        container_name: container_name.clone()
+        restart_count: restart_count
+    })
+}
+
+/// Parses one CRI log line (without trailing `\r`/`\n`):
+/// `<RFC3339Nano> <stdout|stderr> <F|P> <payload...>`
+pub fn parse_cri_line(line: [u8]) -> Option<CriLine> {
+    let n: u64 = line.len()
+    let sp1: u64 = std.bytes.find_byte(line, 0u64, n, 32u8)
+    if sp1 == 0u64 || sp1 >= n {
+        return Option.None
+    }
+    let sp2: u64 = std.bytes.find_byte(line, sp1 + 1u64, n, 32u8)
+    if sp2 <= sp1 + 1u64 || sp2 >= n {
+        return Option.None
+    }
+    let sp3: u64 = std.bytes.find_byte(line, sp2 + 1u64, n, 32u8)
+    let tag_end: u64 = if sp3 < n { sp3 } else { n }
+    if tag_end != sp2 + 2u64 {
+        return Option.None
+    }
+
+    let tag_byte: u8 = line[sp2 + 1u64]
+    let is_partial: bool = if tag_byte == 80u8 { // 'P'
+        true
+    } else if tag_byte == 70u8 { // 'F'
+        false
+    } else {
+        return Option.None
+    }
+
+    let stream_bytes: [u8] = line[sp1 + 1u64..sp2]
+    let stream: str = std.text.from_utf8_lossy(stream_bytes)
+
+    let ts_str: str = std.text.from_utf8_lossy(line[0u64..sp1])
+    let ts: std.time.Timestamp = try {
+        std.time.parse_rfc3339(ts_str)?
+    } catch {
+        std.Malformed => return Option.None,
+    }
+
+    let payload_start: u64 = if sp3 < n { sp3 + 1u64 } else { n }
+    Option.Some(CriLine {
+        timestamp_ns: ts.ns
+        stream: stream
+        is_partial: is_partial
+        payload_start: payload_start
+    })
+}
+
+/// Strips trailing `\r` and `\n` from a line slice.
+pub fn trim_line_ending(line: [u8]) -> [u8] {
+    let end: u64 = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    line[0u64..end]
+}

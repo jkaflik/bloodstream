@@ -41,22 +41,38 @@ COPY tools ./tools
 RUN mkdir -p /out && \
     blood pkg fetch && \
     blood check && \
-    blood build bloodstream.main --release -o /out/bloodstream
+    blood build bloodstream.main --release -o /out/bloodstream-prw && \
+    blood build bloodstream_otel.main --release -o /out/bloodstream-otel
 
-FROM ubuntu:24.04
+FROM ubuntu:24.04 AS otel
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-USER 65532:65532
+ENV MALLOC_ARENA_MAX=2
+
+COPY --from=build /out/bloodstream-otel /usr/local/bin/bloodstream-otel
+
+EXPOSE 4318
+
+ENTRYPOINT ["/usr/local/bin/bloodstream-otel"]
+
+FROM ubuntu:24.04 AS prw
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
 # Keep glibc per-thread malloc arenas bounded so freed batch memory returns
 # cleanly to the OS under concurrent worker load.
 ENV MALLOC_ARENA_MAX=2
 
-COPY --from=build /out/bloodstream /usr/local/bin/bloodstream
+COPY --from=build /out/bloodstream-prw /usr/local/bin/bloodstream-prw
+RUN ln -s /usr/local/bin/bloodstream-prw /usr/local/bin/bloodstream
+
+USER 65532:65532
 
 EXPOSE 9090
 
-ENTRYPOINT ["/usr/local/bin/bloodstream"]
+ENTRYPOINT ["/usr/local/bin/bloodstream-prw"]

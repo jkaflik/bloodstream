@@ -1,0 +1,86 @@
+namespace bs_spool
+
+test "format_segment_name and parse_segment_name roundtrip with compression" {
+    let name: str = format_segment_name(42u64, 1500u64, "zstd")
+    assert name == "00000000000000000042_0000001500_zstd.chz"
+    match parse_segment_name(name) {
+        .Some((seq, rec, comp)) => {
+            assert seq == 42u64
+            assert rec == 1500u64
+            assert comp == "zstd"
+        },
+        .None => assert false,
+    }
+    let lz4_name: str = format_segment_name(7u64, 10u64, "lz4")
+    match parse_segment_name(lz4_name) {
+        .Some((seq, rec, comp)) => {
+            assert seq == 7u64
+            assert rec == 10u64
+            assert comp == "lz4"
+        },
+        .None => assert false,
+    }
+    // Legacy 2-part filenames default to zstd.
+    match parse_segment_name("00000000000000000005_0000000099.chz") {
+        .Some((seq, rec, comp)) => {
+            assert seq == 5u64
+            assert rec == 99u64
+            assert comp == "zstd"
+        },
+        .None => assert false,
+    }
+    assert (parse_segment_name("not-a-segment.tmp") is .None)
+    assert (parse_segment_name("0001_0002_gzip.chz") is .None)
+}
+
+test "Spool persists FIFO segments, distinguishes Full vs Oversized, handles nack, and recovers" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let spool: Spool = Spool.open("/spool", 10u64)?
+        assert spool.enqueue(10u64, "zstd", [1u8, 2u8, 3u8, 4u8])?
+        assert spool.enqueue(20u64, "lz4", [5u8, 6u8, 7u8, 8u8])?
+        // 4 + 4 + 4 > 10 -> blocked (temporarily Full), not Oversized.
+        assert !spool.enqueue(5u64, "zstd", [9u8, 10u8, 11u8, 12u8])?
+        // Segment larger than entire spool -> explicit Oversized outcome.
+        assert (spool.reserve(1u64, 11u64, "zstd") is .Oversized)
+
+        let st1: SpoolStats = spool.stats()
+        assert st1.total_bytes == 8u64
+        assert st1.pending_segments == 2u64
+        assert st1.in_flight_segments == 0u64
+
+        // Claim first segment, nack it, ensure it is re-claimed before seq 2.
+        let .Some(s1) = spool.claim_next() else { assert false }
+        assert s1.seq == 1u64
+        assert s1.records == 10u64
+        assert s1.compression == "zstd"
+        spool.nack(s1.seq)
+
+        let .Some(s1_again) = spool.claim_next() else { assert false }
+        assert s1_again.seq == 1u64
+        let data1: Vec<u8> = read_segment(s1_again)?
+        assert data1.len() == 4u64
+        assert data1[0u64] == 1u8
+        spool.ack(s1_again.seq)?
+
+        let st2: SpoolStats = spool.stats()
+        assert st2.total_bytes == 4u64
+        assert st2.pending_segments == 1u64
+
+        // Reopen from disk to simulate crash recovery with seq 2 remaining.
+        let recovered: Spool = Spool.open("/spool", 10u64)?
+        let st3: SpoolStats = recovered.stats()
+        assert st3.total_bytes == 4u64
+        assert st3.pending_segments == 1u64
+
+        let .Some(s2) = recovered.claim_next() else { assert false }
+        assert s2.seq == 2u64
+        assert s2.records == 20u64
+        assert s2.compression == "lz4"
+        let data2: Vec<u8> = read_segment(s2)?
+        assert data2[0u64] == 5u8
+        recovered.ack(s2.seq)?
+
+        assert (recovered.claim_next() is .None)
+        assert recovered.stats().total_bytes == 0u64
+    }
+}

@@ -1,0 +1,12 @@
+/// `bs_otel`: OpenTelemetry log ingestion (CRI pod tailer, K8s enricher, journald, OTLP/HTTP).
+Package {
+    name: "bs_otel"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "proto", source: .Blood }
+    ]
+}

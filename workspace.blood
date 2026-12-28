@@ -5,7 +5,10 @@ Workspace {
         "packages/bs_prw",
         "packages/bs_pipeline",
         "packages/bs_clickhouse",
-        "apps/bloodstream",
+        "packages/bs_spool",
+        "packages/bs_otel",
+        "apps/bloodstream-prw",
+        "apps/bloodstream-otel",
         "tools/bs_chaos",
     ]
     grants: [

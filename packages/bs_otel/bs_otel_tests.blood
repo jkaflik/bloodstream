@@ -1,0 +1,241 @@
+/// Unit and SimFs tests for `bs_otel`: CRI parser, K8s enrichment, journald parser,
+/// rotation/truncation-safe PodTailer, and OTLP/HTTP `/v1/logs` protobuf decoder.
+namespace bs_otel
+
+test "parse_pod_log_path extracts namespace, pod, uid, container, and restart count" {
+    let p: PodLogPath = parse_pod_log_path(
+        "/var/log/pods/argocd_argocd-application-controller-0_c8677772-54ed-4fbb-8eda-3ade0864b827/application-controller/0.log",
+    ) ?? PodLogPath { pod_namespace: "", pod_name: "", pod_uid: "", container_name: "", restart_count: "" }
+    assert p.pod_namespace == "argocd"
+    assert p.pod_name == "argocd-application-controller-0"
+    assert p.pod_uid == "c8677772-54ed-4fbb-8eda-3ade0864b827"
+    assert p.container_name == "application-controller"
+    assert p.restart_count == "0"
+    assert (parse_pod_log_path("/var/log/pods/not-a-log.gz") is .None)
+}
+
+test "parse_cri_line parses RFC3339Nano timestamps, stream, F/P tag, and payload" {
+    let line: [u8] = "2026-12-28T00:12:21.695476481Z stderr F hello world"
+    let parsed: CriLine = parse_cri_line(line) ?? CriLine { timestamp_ns: 0i64, stream: "", is_partial: true, payload_start: 0u64 }
+    assert parsed.timestamp_ns > 1_700_000_000_000_000_000i64
+    assert parsed.stream == "stderr"
+    assert !parsed.is_partial
+    assert std.text.from_utf8_lossy(line[parsed.payload_start..line.len()]) == "hello world"
+
+    let partial: [u8] = "2026-12-28T00:12:21.695476481Z stdout P first half "
+    let pp: CriLine = parse_cri_line(partial) ?? CriLine { timestamp_ns: 0i64, stream: "", is_partial: false, payload_start: 0u64 }
+    assert pp.stream == "stdout"
+    assert pp.is_partial
+    assert std.text.from_utf8_lossy(partial[pp.payload_start..partial.len()]) == "first half "
+}
+
+test "parse_k8s_pod_list extracts pod metadata, service.name, labels, and container image" {
+    let pod_list: [u8] = "{\"items\":[{\"metadata\":{\"uid\":\"uid-1\",\"name\":\"app-0\",\"namespace\":\"prod\",\"labels\":{\"app.kubernetes.io/instance\":\"payments\",\"app.kubernetes.io/version\":\"1.2.3\"},\"annotations\":{\"custom/key\":\"val\",\"kubectl.kubernetes.io/last-applied-configuration\":\"huge-secret\"},\"ownerReferences\":[{\"kind\":\"StatefulSet\",\"name\":\"app\",\"uid\":\"sts-1\"}]},\"spec\":{\"containers\":[{\"name\":\"api\",\"image\":\"ghcr.io/example/api:1.2.3\"}]},\"status\":{\"startTime\":\"2026-12-03T10:44:00Z\",\"podIP\":\"192.0.2.5\"}}]}"
+    let cache: K8sPodCache = parse_k8s_pod_list(pod_list)
+    assert cache.len() == 1u64
+    assert cache.contains_uid("uid-1")
+
+    let res_keys: Vec<str> = []
+    let res_vals: Vec<str> = []
+    let pod_path = PodLogPath {
+        pod_namespace: "prod"
+        pod_name: "app-0"
+        pod_uid: "uid-1"
+        container_name: "api"
+        restart_count: "0"
+    }
+    let svc: str = populate_pod_resource_attrs(cache, pod_path, "node-a", mut res_keys, mut res_vals)
+    assert svc == "payments"
+
+    let found_img: bool = false
+    let found_sts: bool = false
+    let found_ann: bool = false
+    let found_last_applied: bool = false
+    let i: u64 = 0u64
+    while i < res_keys.len() {
+        if res_keys[i] == "container.image.name" && res_vals[i] == "ghcr.io/example/api:1.2.3" {
+            found_img = true
+        }
+        if res_keys[i] == "k8s.statefulset.name" && res_vals[i] == "app" {
+            found_sts = true
+        }
+        if res_keys[i] == "custom/key" && res_vals[i] == "val" {
+            found_ann = true
+        }
+        if res_keys[i] == "kubectl.kubernetes.io/last-applied-configuration" {
+            found_last_applied = true
+        }
+        i += 1u64
+    }
+    assert found_img
+    assert found_sts
+    assert found_ann
+    assert !found_last_applied
+}
+
+test "parse_journald_line extracts microsecond timestamp, cursor, and node-journal schema" {
+    let line: [u8] = "{\"__CURSOR\":\"s=abc;i=1\",\"__REALTIME_TIMESTAMP\":\"1798417039157165\",\"MESSAGE\":\"kernel ready\"}\n"
+    let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+    let cursor: Option<str> = parse_journald_line(line, "node-3", 0i64, "bloodstream-otel", "0.1.0", mut batch)
+    assert cursor == Option.Some("s=abc;i=1")
+    assert batch.len() == 1u64
+    assert batch.timestamps_ns[0u64] == 1_798_417_039_157_165_000i64
+    assert batch.service_name(0u64) == "node-journal"
+    assert batch.body_str_at(0u64).contains("kernel ready")
+}
+
+test "PodTailer reassembles CRI partial lines, detects truncation, and restores checkpoints on SimFs" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log_dir: str = "/var/log/pods/o11y_demo-0_uid-42/web"
+        let log_file: str = "${log_dir}/0.log"
+        std.sys.Fs.make_dir_all(log_dir)?
+        std.sys.Fs.make_dir_all("/var/lib/bloodstream-otel")?
+
+        let content1: Vec<u8> = []
+        content1.push_str("2026-12-28T00:12:21.100000000Z stdout P hello \n")
+        content1.push_str("2026-12-28T00:12:21.150000000Z stderr F err interleaved\n")
+        content1.push_str("2026-12-28T00:12:21.200000000Z stdout F world\n")
+        std.sys.Fs.write(log_file, content1)?
+
+        let cfg = TailerConfig {
+            pods_log_dir: "/var/log/pods"
+            checkpoint_file: "/var/lib/bloodstream-otel/filelog.checkpoints"
+            node_name: "node-1"
+            start_at_end: false
+        }
+        let tailer: PodTailer = PodTailer.new(cfg)
+        let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+        let cache: K8sPodCache = K8sPodCache.new()
+        let (n1, unknown1): (u64, bool) = tailer.poll_once(cache, 100i64, mut batch)
+        assert n1 == 2u64
+        assert unknown1
+        assert batch.len() == 2u64
+        assert batch.body_str_at(0u64) == "err interleaved"
+        assert batch.body_str_at(1u64) == "hello world"
+        assert batch.service_name(0u64) == "o11y"
+
+        tailer.save_checkpoints()
+
+        // Restart tailer with start_at_end=true and APPEND a second line to the same inode:
+        // checkpoint should resume from end of line 2 without re-reading line 1.
+        let append_fd: std.os.Fd = std.sys.Fs.open(log_file, std.sys.OpenHow.Append)?
+        let w_res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.write_all(append_fd, "2026-12-28T00:12:22.000000000Z stderr F second line\n")?
+        }
+        std.sys.Fs.close_quiet(move append_fd)
+        w_res?
+
+        let cfg2 = TailerConfig {
+            pods_log_dir: "/var/log/pods"
+            checkpoint_file: "/var/lib/bloodstream-otel/filelog.checkpoints"
+            node_name: "node-1"
+            start_at_end: true
+        }
+        let tailer2: PodTailer = PodTailer.new(cfg2)
+        let batch2: bs_core.LogBatch = bs_core.LogBatch.new()
+        let (n2, _): (u64, bool) = tailer2.poll_once(cache, 200i64, mut batch2)
+        assert n2 == 1u64
+        assert batch2.body_str_at(0u64) == "second line"
+
+        // Atomic replace (new inode = log rotation) and verify tailer resets to offset 0.
+        let content3: Vec<u8> = []
+        content3.push_str("2026-12-28T00:12:23.000000000Z stdout F fresh\n")
+        std.sys.Fs.write(log_file, content3)?
+        let batch3: bs_core.LogBatch = bs_core.LogBatch.new()
+        let (n3, _): (u64, bool) = tailer2.poll_once(cache, 300i64, mut batch3)
+        assert n3 == 1u64
+        assert batch3.body_str_at(0u64) == "fresh"
+
+        // Newly created pod discovered AFTER initial startup scan starts at offset 0 even when start_at_end=true.
+        let new_dir: str = "/var/log/pods/o11y_newpod-0_uid-99/app"
+        std.sys.Fs.make_dir_all(new_dir)?
+        let new_file: str = "${new_dir}/0.log"
+        let new_content: Vec<u8> = []
+        new_content.push_str("2026-12-28T00:12:24.000000000Z stdout F startup line\n")
+        std.sys.Fs.write(new_file, new_content)?
+        let batch4: bs_core.LogBatch = bs_core.LogBatch.new()
+        let (n4, _): (u64, bool) = tailer2.poll_once(cache, 400i64, mut batch4)
+        assert n4 == 1u64
+        assert batch4.body_str_at(0u64) == "startup line"
+    }
+}
+
+test "decode_otlp_logs_protobuf decodes ExportLogsServiceRequest into LogBatch" {
+    let av_svc = proto.Writer.new()
+    av_svc.string(1u32, "checkout")
+    let kv_svc = proto.Writer.new()
+    kv_svc.string(1u32, "service.name")
+    kv_svc.message(2u32, av_svc.finish())
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_svc.finish())
+
+    let scope_w = proto.Writer.new()
+    scope_w.string(1u32, "my.logger")
+    scope_w.string(2u32, "1.0")
+
+    let av_body = proto.Writer.new()
+    av_body.string(1u32, "order placed")
+    let av_attr = proto.Writer.new()
+    av_attr.int64(3u32, 42i64)
+    let kv_attr = proto.Writer.new()
+    kv_attr.string(1u32, "order.id")
+    kv_attr.message(2u32, av_attr.finish())
+
+    let lr_w = proto.Writer.new()
+    lr_w.fixed64(1u32, 1_700_000_000_000_000_000u64)
+    lr_w.enum_i32(2u32, 9i32)
+    lr_w.string(3u32, "INFO")
+    lr_w.message(5u32, av_body.finish())
+    lr_w.message(6u32, kv_attr.finish())
+    lr_w.fixed32(8u32, 1u32)
+    lr_w.bytes(
+        9u32,
+        [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8, 0x10u8, 0x32u8, 0x54u8, 0x76u8, 0x98u8, 0xbau8, 0xdcu8, 0xfeu8],
+    )
+    lr_w.bytes(10u32, [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x01u8, 0x02u8, 0x03u8, 0x04u8])
+
+    // Second record with structured kvlist_value body and missing timestamp (uses fallback).
+    let av_val = proto.Writer.new()
+    av_val.string(1u32, "ok")
+    let kv_inner = proto.Writer.new()
+    kv_inner.string(1u32, "status")
+    kv_inner.message(2u32, av_val.finish())
+    let kvl = proto.Writer.new()
+    kvl.message(1u32, kv_inner.finish())
+    let av_struct = proto.Writer.new()
+    av_struct.message(6u32, kvl.finish())
+    let lr2_w = proto.Writer.new()
+    lr2_w.message(5u32, av_struct.finish())
+
+    let sl_w = proto.Writer.new()
+    sl_w.message(1u32, scope_w.finish())
+    sl_w.message(2u32, lr_w.finish())
+    sl_w.message(2u32, lr2_w.finish())
+
+    let rl_w = proto.Writer.new()
+    rl_w.message(1u32, res_w.finish())
+    rl_w.message(2u32, sl_w.finish())
+
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rl_w.finish())
+
+    let batch: bs_core.LogBatch = decode_otlp_logs_protobuf(
+        req_w.finish().view_of(),
+        1000u64,
+        1_048_576u64,
+        1_750_000_000_000_000_000i64,
+    )?
+    assert batch.len() == 2u64
+    assert batch.service_name(0u64) == "checkout"
+    assert batch.severity_text(0u64) == "INFO"
+    assert batch.severity_numbers[0u64] == 9u8
+    assert batch.trace_flags[0u64] == 1u8
+    assert batch.strings.get_str(batch.trace_id_ids[0u64]) == "0123456789abcdef1032547698badcfe"
+    assert batch.strings.get_str(batch.span_id_ids[0u64]) == "deadbeef01020304"
+    assert batch.body_str_at(0u64) == "order placed"
+    assert batch.log_attr_offsets[0u64] == 1u32
+    assert batch.strings.get_str(batch.log_attr_key_ids[0u64]) == "order.id"
+    assert batch.strings.get_str(batch.log_attr_val_ids[0u64]) == "42"
+    assert batch.timestamps_ns[1u64] == 1_750_000_000_000_000_000i64
+    assert batch.body_str_at(1u64) == "{\"status\":\"ok\"}"
+}

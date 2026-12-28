@@ -1,0 +1,447 @@
+/// Durable, crash-safe FIFO disk spool for pre-compressed ClickHouse insert payloads.
+///
+/// Each enqueued batch is persisted as a single `<seq:020>_<records:010>_<comp>.chz`
+/// segment via `std.sys.Fs.write` (atomic temp file + `fsync` + rename + dir
+/// `fsync`), eliminating embedded database compaction and heap retention.
+///
+/// Note on ordering: segments are claimed in strict FIFO sequence order; when
+/// multiple delivery workers run concurrently, HTTP completions may finish out
+/// of order while ClickHouse timestamps preserve event ordering.
+namespace bs_spool
+
+@derive(Eq, Show)
+pub struct SpoolError {
+    pub msg: str
+    pub is_missing: bool = false
+}
+
+@derive(Eq, Show)
+pub struct SpoolSegment {
+    pub seq: u64
+    pub records: u64
+    pub bytes: u64
+    pub compression: str
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub enum ReserveOutcome {
+    Reserved { seg: SpoolSegment }
+    Full
+    Oversized
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpoolStats {
+    pub total_bytes: u64
+    pub max_bytes: u64
+    pub pending_segments: u64
+    pub in_flight_segments: u64
+}
+
+pub struct Spool {
+    priv dir: str
+    priv max_bytes: u64
+    priv next_seq: u64
+    priv total_bytes: u64
+    priv retry_queue: Vec<SpoolSegment>
+    priv pending: Vec<SpoolSegment>
+    priv pending_head: u64
+    priv in_flight: Vec<SpoolSegment>
+}
+
+priv fn push_u64_padded(mut out: str, val: u64, width: u64) {
+    let digits: str = "${val}"
+    let pad: u64 = std.u64.saturating_sub(width, digits.len())
+    let i: u64 = 0u64
+    while i < pad {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(digits)
+}
+
+priv fn sanitize_compression_tag(comp: str) -> str {
+    if comp == "lz4" {
+        "lz4"
+    } else if comp == "none" {
+        "none"
+    } else {
+        "zstd"
+    }
+}
+
+/// Formats a zero-padded FIFO segment filename `<seq:020>_<records:010>_<comp>.chz`.
+pub fn format_segment_name(seq: u64, records: u64, compression: str) -> str {
+    let name: str = ""
+    push_u64_padded(mut name, seq, 20u64)
+    name.push("_")
+    push_u64_padded(mut name, records, 10u64)
+    name.push("_")
+    name.push(sanitize_compression_tag(compression))
+    name.push(".chz")
+    name
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    let out: str = dir.clone()
+    if !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(leaf)
+    out
+}
+
+/// Parses `<seq>_<records>[_<comp>].chz` into `(seq, records, compression)`,
+/// returning `.None` for unrelated or malformed filenames.
+pub fn parse_segment_name(name: str) -> Option<(u64, u64, str)> {
+    if !name.ends_with(".chz") || name.len() <= 5u64 {
+        return Option.None
+    }
+    let stem: str = name[0..name.len() - 4u64].clone()
+    let parts: Vec<str> = stem.split("_")
+    if parts.len() != 2u64 && parts.len() != 3u64 {
+        return Option.None
+    }
+    let seq_opt: Option<u64> = try std.text.parse_u64(parts[0u64])
+    let .Some(seq) = seq_opt else { return Option.None }
+    let rec_opt: Option<u64> = try std.text.parse_u64(parts[1u64])
+    let .Some(rec) = rec_opt else { return Option.None }
+    let comp: str = if parts.len() == 3u64 {
+        let tag: str = parts[2u64]
+        if tag != "zstd" && tag != "lz4" && tag != "none" {
+            return Option.None
+        }
+        tag.clone()
+    } else {
+        "zstd"
+    }
+    Option.Some((seq, rec, comp))
+}
+
+priv fn sort_segments_by_seq(mut segs: Vec<SpoolSegment>) {
+    let i: u64 = 1u64
+    while i < segs.len() {
+        let j: u64 = i
+        while j > 0u64 && segs[j - 1u64].seq > segs[j].seq {
+            let tmp: SpoolSegment = segs[j - 1u64].clone()
+            segs[j - 1u64] = segs[j].clone()
+            segs[j] = tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Opens (or creates) a durable disk spool in `dir` capped at `max_bytes`,
+/// recovering all persisted `.chz` segments in strict FIFO order and removing
+/// any leftover temp files from prior crashes.
+pub fn Spool.open(
+    dir: str,
+    max_bytes: u64,
+) -> Spool needs { std.sys.Fs } fails { SpoolError } {
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail SpoolError { msg: "failed to create spool dir ${dir}: ${err.kind}" },
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail SpoolError { msg: "failed to list spool dir ${dir}: ${err.kind}" },
+    }
+
+    let pending: Vec<SpoolSegment> = []
+    let total_bytes: u64 = 0u64
+    let max_seq: u64 = 0u64
+    let saw_any: bool = false
+
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let full_path: str = join_path(dir, entry.name)
+        match parse_segment_name(entry.name) {
+            .Some((seq, records, comp)) => {
+                let st: std.sys.Stat = try {
+                    std.sys.Fs.stat(full_path)?
+                } catch {
+                    err => fail SpoolError { msg: "failed to stat spool segment ${full_path}: ${err.kind}" },
+                }
+                if st.len == 0u64 {
+                    match (try std.sys.Fs.remove(full_path)) {
+                        .Ok(()) => (),
+                        .Err(_) => (),
+                    }
+                } else {
+                    pending.push(SpoolSegment {
+                        seq: seq
+                        records: records
+                        bytes: st.len
+                        compression: comp
+                        path: full_path
+                    })
+                    total_bytes = std.u64.saturating_add(total_bytes, st.len)
+                    if !saw_any || seq > max_seq {
+                        max_seq = seq
+                        saw_any = true
+                    }
+                }
+            },
+            .None => {
+                if entry.name.ends_with(".tmp") || entry.name.starts_with(".") {
+                    match (try std.sys.Fs.remove(full_path)) {
+                        .Ok(()) => (),
+                        .Err(_) => (),
+                    }
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    sort_segments_by_seq(mut pending)
+    let next_seq: u64 = if saw_any { std.u64.saturating_add(max_seq, 1u64) } else { 1u64 }
+
+    Spool {
+        dir: dir.clone()
+        max_bytes: max_bytes
+        next_seq: next_seq
+        total_bytes: total_bytes
+        retry_queue: []
+        pending: pending
+        pending_head: 0u64
+        in_flight: []
+    }
+}
+
+pub fn Spool.stats(s: Spool) -> SpoolStats {
+    SpoolStats {
+        total_bytes: s.total_bytes
+        max_bytes: s.max_bytes
+        pending_segments: std.u64.saturating_add(
+            s.retry_queue.len(),
+            std.u64.saturating_sub(s.pending.len(), s.pending_head),
+        )
+        in_flight_segments: s.in_flight.len()
+    }
+}
+
+/// Returns `true` when the spool has room for at least `additional_bytes`.
+pub fn Spool.has_capacity(s: Spool, additional_bytes: u64) -> bool {
+    std.u64.saturating_add(s.total_bytes, additional_bytes) <= s.max_bytes
+}
+
+/// Reserves a sequence number and quota bytes for a segment to be written
+/// outside the spool lock. Always follow `.Reserved { seg }` with either
+/// `commit(seg)` after `write_segment_file` succeeds, or `abort(seg)` on error.
+pub fn Spool.reserve(
+    mut s: Spool,
+    records: u64,
+    bytes: u64,
+    compression: str,
+) -> ReserveOutcome {
+    if bytes > s.max_bytes {
+        return ReserveOutcome.Oversized
+    }
+    if std.u64.saturating_add(s.total_bytes, bytes) > s.max_bytes {
+        return ReserveOutcome.Full
+    }
+    let seq: u64 = s.next_seq
+    s.next_seq = std.u64.saturating_add(seq, 1u64)
+    s.total_bytes = std.u64.saturating_add(s.total_bytes, bytes)
+    let comp: str = sanitize_compression_tag(compression)
+    let name: str = format_segment_name(seq, records, comp)
+    let full_path: str = join_path(s.dir, name)
+    ReserveOutcome.Reserved {
+        seg: SpoolSegment {
+            seq: seq
+            records: records
+            bytes: bytes
+            compression: comp
+            path: full_path
+        },
+    }
+}
+
+/// Writes `payload` durably to `seg.path` via atomic temp + `fsync` + rename.
+/// Safe to execute without holding the `Spool` mutex.
+pub fn write_segment_file(
+    seg: SpoolSegment,
+    payload: Vec<u8>,
+) needs { std.sys.Fs } fails { SpoolError } {
+    try {
+        std.sys.Fs.write(seg.path, payload)?
+    } catch {
+        err => fail SpoolError { msg: "failed to persist spool segment ${seg.path}: ${err.kind}" },
+    }
+}
+
+/// Publishes a previously reserved and durably written segment to the pending queue.
+pub fn Spool.commit(mut s: Spool, seg: SpoolSegment) {
+    // Keep pending sorted by `seq` even when concurrent writers finish out of order.
+    if s.pending.is_empty() || s.pending[s.pending.len() - 1u64].seq < seg.seq {
+        s.pending.push(seg.clone())
+        return
+    }
+    s.pending.push(seg.clone())
+    let j: u64 = s.pending.len() - 1u64
+    while j > s.pending_head && s.pending[j - 1u64].seq > s.pending[j].seq {
+        let tmp: SpoolSegment = s.pending[j - 1u64].clone()
+        s.pending[j - 1u64] = s.pending[j].clone()
+        s.pending[j] = tmp
+        j -= 1u64
+    }
+}
+
+/// Releases reserved quota for a segment whose disk write failed.
+pub fn Spool.abort(mut s: Spool, seg: SpoolSegment) {
+    s.total_bytes = std.u64.saturating_sub(s.total_bytes, seg.bytes)
+}
+
+/// Convenience helper: reserve + write + commit in one call.
+/// Returns `false` when the spool is temporarily full; fails on oversized or I/O error.
+pub fn Spool.enqueue(
+    mut s: Spool,
+    records: u64,
+    compression: str,
+    move payload: Vec<u8>,
+) -> bool needs { std.sys.Fs } fails { SpoolError } {
+    let size: u64 = payload.len()
+    if records == 0u64 || size == 0u64 {
+        return true
+    }
+    match s.reserve(records, size, compression) {
+        .Full => return false,
+        .Oversized => fail SpoolError {
+            msg: "segment (${size} bytes) exceeds spool max_bytes (${s.max_bytes})",
+        },
+        .Reserved { seg } => {
+            let wr: Result<(), SpoolError> = try {
+                write_segment_file(seg, payload)?
+            }
+            match wr {
+                .Ok(()) => {
+                    s.commit(seg)
+                    true
+                },
+                .Err(err) => {
+                    s.abort(seg)
+                    fail err
+                },
+            }
+        },
+    }
+}
+
+priv fn compact_pending(mut s: Spool) {
+    if s.pending_head == 0u64 {
+        return
+    }
+    if s.pending_head >= s.pending.len() {
+        s.pending.clear()
+        s.pending_head = 0u64
+        return
+    }
+    if s.pending_head >= 64u64 && s.pending_head * 2u64 >= s.pending.len() {
+        let rest: Vec<SpoolSegment> = Vec.with_capacity(s.pending.len() - s.pending_head)
+        let i: u64 = s.pending_head
+        while i < s.pending.len() {
+            rest.push(s.pending[i].clone())
+            i += 1u64
+        }
+        s.pending = rest
+        s.pending_head = 0u64
+    }
+}
+
+/// Claims the oldest pending (or retried) segment for delivery by a worker.
+pub fn Spool.claim_next(mut s: Spool) -> Option<SpoolSegment> {
+    if !s.retry_queue.is_empty() {
+        // `retry_queue` stores highest-seq at index 0, lowest-seq at the tail so pop is O(1).
+        match (try s.retry_queue.pop()) {
+            .Ok(seg) => {
+                s.in_flight.push(seg.clone())
+                return Option.Some(seg)
+            },
+            .Err(_) => (),
+        }
+    }
+    if s.pending_head >= s.pending.len() {
+        compact_pending(mut s)
+        return Option.None
+    }
+    let seg: SpoolSegment = s.pending[s.pending_head].clone()
+    s.pending_head += 1u64
+    compact_pending(mut s)
+    s.in_flight.push(seg.clone())
+    Option.Some(seg)
+}
+
+/// Reads the raw persisted compressed bytes of a claimed segment from disk.
+pub fn read_segment(seg: SpoolSegment) -> Vec<u8> needs { std.sys.Fs } fails { SpoolError } {
+    try {
+        std.sys.Fs.read(seg.path)?
+    } catch {
+        err => fail SpoolError {
+            msg: "failed to read spool segment ${seg.path}: ${err.kind}"
+            is_missing: err.kind == std.sys.IoKind.NotFound
+        },
+    }
+}
+
+priv fn find_in_flight(s: Spool, seq: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.in_flight.len() {
+        if s.in_flight[i].seq == seq {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn remove_in_flight_at(mut s: Spool, idx: u64) -> SpoolSegment {
+    let found: SpoolSegment = s.in_flight[idx].clone()
+    let last_idx: u64 = s.in_flight.len() - 1u64
+    if idx != last_idx {
+        s.in_flight[idx] = s.in_flight[last_idx].clone()
+    }
+    match (try s.in_flight.pop()) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    found
+}
+
+/// Acknowledges successful delivery of `seq`, deleting its file from disk and
+/// releasing its byte quota ONLY after removal is confirmed (or already missing).
+pub fn Spool.ack(mut s: Spool, seq: u64) needs { std.sys.Fs } fails { SpoolError } {
+    let .Some(idx) = find_in_flight(s, seq) else { return }
+    let seg: SpoolSegment = s.in_flight[idx].clone()
+    match (try std.sys.Fs.remove(seg.path)) {
+        .Ok(()) => (),
+        .Err(err) => {
+            if err.kind != std.sys.IoKind.NotFound {
+                fail SpoolError { msg: "failed to remove acked segment ${seg.path}: ${err.kind}" }
+            }
+        },
+    }
+    let _ = remove_in_flight_at(mut s, idx)
+    s.total_bytes = std.u64.saturating_sub(s.total_bytes, seg.bytes)
+}
+
+/// Returns a failed in-flight segment back to the O(workers) retry queue in
+/// sequence order so a worker will retry it before newer pending segments.
+pub fn Spool.nack(mut s: Spool, seq: u64) {
+    let .Some(idx) = find_in_flight(s, seq) else { return }
+    let seg: SpoolSegment = remove_in_flight_at(mut s, idx)
+    // Keep `retry_queue` sorted descending by `seq` so `pop()` returns the smallest `seq`.
+    s.retry_queue.push(seg)
+    let j: u64 = s.retry_queue.len() - 1u64
+    while j > 0u64 && s.retry_queue[j - 1u64].seq < s.retry_queue[j].seq {
+        let tmp: SpoolSegment = s.retry_queue[j - 1u64].clone()
+        s.retry_queue[j - 1u64] = s.retry_queue[j].clone()
+        s.retry_queue[j] = tmp
+        j -= 1u64
+    }
+}

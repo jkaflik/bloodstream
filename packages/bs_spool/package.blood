@@ -1,0 +1,7 @@
+/// `bs_spool`: Durable, crash-safe FIFO disk spool for pre-compressed ClickHouse payloads.
+Package {
+    name: "bs_spool"
+    src: "."
+    caps: [.Fs]
+    deps: []
+}

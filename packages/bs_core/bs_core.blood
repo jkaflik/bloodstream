@@ -536,6 +536,356 @@ pub fn SampleBatch.clear(mut b: SampleBatch) {
     b.expanded_str_bytes = 0u64
 }
 
+/// Scalar metadata fields for one OTel log record (matches ClickHouse `otel_logs`).
+pub struct LogRecordMeta {
+    pub timestamp_ns: i64 = 0i64
+    pub trace_id: str = ""
+    pub span_id: str = ""
+    pub trace_flags: u8 = 0u8
+    pub severity_text: str = ""
+    pub severity_number: u8 = 0u8
+    pub service_name: str = ""
+    pub resource_schema_url: str = ""
+    pub scope_schema_url: str = ""
+    pub scope_name: str = ""
+    pub scope_version: str = ""
+}
+
+/// Compact columnar batch of OpenTelemetry log records (`otel_logs` v2 schema).
+///
+/// Low-cardinality metadata and attribute strings are interned in `strings` for
+/// O(1) ClickHouse `LowCardinality` encoding, while unique log `Body` payloads
+/// live in a separate contiguous `body_bytes` + `body_offsets` buffer so log
+/// lines never pollute the string interning hash map.
+@derive(Eq)
+pub struct LogBatch {
+    pub rows: u64
+    pub strings: StringPool
+    pub timestamps_ns: Vec<i64>
+    pub trace_id_ids: Vec<u32>
+    pub span_id_ids: Vec<u32>
+    pub trace_flags: Vec<u8>
+    pub severity_text_ids: Vec<u32>
+    pub severity_numbers: Vec<u8>
+    pub service_name_ids: Vec<u32>
+    pub body_bytes: Vec<u8>
+    pub body_offsets: Vec<u32>
+    pub resource_schema_url_ids: Vec<u32>
+    pub res_attr_offsets: Vec<u32>
+    pub res_attr_key_ids: Vec<u32>
+    pub res_attr_val_ids: Vec<u32>
+    pub scope_schema_url_ids: Vec<u32>
+    pub scope_name_ids: Vec<u32>
+    pub scope_version_ids: Vec<u32>
+    pub scope_attr_offsets: Vec<u32>
+    pub scope_attr_key_ids: Vec<u32>
+    pub scope_attr_val_ids: Vec<u32>
+    pub log_attr_offsets: Vec<u32>
+    pub log_attr_key_ids: Vec<u32>
+    pub log_attr_val_ids: Vec<u32>
+    pub expanded_str_bytes: u64 = 0u64
+}
+
+pub fn LogBatch.new() -> LogBatch {
+    LogBatch {
+        rows: 0u64
+        strings: StringPool.new()
+        timestamps_ns: []
+        trace_id_ids: []
+        span_id_ids: []
+        trace_flags: []
+        severity_text_ids: []
+        severity_numbers: []
+        service_name_ids: []
+        body_bytes: []
+        body_offsets: [0u32]
+        resource_schema_url_ids: []
+        res_attr_offsets: []
+        res_attr_key_ids: []
+        res_attr_val_ids: []
+        scope_schema_url_ids: []
+        scope_name_ids: []
+        scope_version_ids: []
+        scope_attr_offsets: []
+        scope_attr_key_ids: []
+        scope_attr_val_ids: []
+        log_attr_offsets: []
+        log_attr_key_ids: []
+        log_attr_val_ids: []
+        expanded_str_bytes: 0u64
+    }
+}
+
+pub fn LogBatch.is_empty(b: LogBatch) -> bool {
+    b.rows == 0u64
+}
+
+pub fn LogBatch.len(b: LogBatch) -> u64 {
+    b.rows
+}
+
+pub fn LogBatch.body_bytes_at(b: LogBatch, row: u64) -> [u8] {
+    if row + 1u64 >= b.body_offsets.len() {
+        return []
+    }
+    let start: u64 = b.body_offsets[row].to_u64()
+    let end: u64 = b.body_offsets[row + 1u64].to_u64()
+    b.body_bytes.view_of()[start..end]
+}
+
+pub fn LogBatch.body_str_at(b: LogBatch, row: u64) -> str {
+    std.text.from_utf8_lossy(b.body_bytes_at(row))
+}
+
+pub fn LogBatch.service_name(b: LogBatch, row: u64) -> str {
+    b.strings.get_str(b.service_name_ids[row])
+}
+
+pub fn LogBatch.severity_text(b: LogBatch, row: u64) -> str {
+    b.strings.get_str(b.severity_text_ids[row])
+}
+
+pub fn LogBatch.freeze(mut b: LogBatch) {
+    b.strings.freeze()
+}
+
+pub fn LogBatch.approx_bytes(b: LogBatch) -> u64 {
+    // Per row: i64 timestamp (8) + 8x u32 IDs (32) + 2x u8 (2) + 4x u32 offsets (16) = 58 bytes.
+    let fixed: u64 = std.u64.saturating_mul(b.rows, 58u64)
+    let attr_ids: u64 = b.res_attr_key_ids.len() + b.res_attr_val_ids.len()
+        + b.scope_attr_key_ids.len() + b.scope_attr_val_ids.len()
+        + b.log_attr_key_ids.len() + b.log_attr_val_ids.len()
+    let attr_bytes: u64 = std.u64.saturating_mul(attr_ids, 4u64)
+    let pool_bytes: u64 = std.u64.saturating_add(
+        b.strings.bytes.len(),
+        std.u64.saturating_mul(b.strings.offsets.len(), 4u64),
+    )
+    let body_total: u64 = b.body_bytes.len()
+    std.u64.saturating_add(
+        std.u64.saturating_add(fixed, attr_bytes),
+        std.u64.saturating_add(pool_bytes, body_total),
+    )
+}
+
+pub fn LogBatch.expanded_bytes(b: LogBatch) -> u64 {
+    std.u64.saturating_add(b.approx_bytes(), b.expanded_str_bytes)
+}
+
+pub fn LogBatch.allocated_bytes(b: LogBatch) -> u64 {
+    let u32_caps: u64 = b.trace_id_ids.cap()
+        + b.span_id_ids.cap()
+        + b.severity_text_ids.cap()
+        + b.service_name_ids.cap()
+        + b.body_offsets.cap()
+        + b.resource_schema_url_ids.cap()
+        + b.res_attr_offsets.cap()
+        + b.res_attr_key_ids.cap()
+        + b.res_attr_val_ids.cap()
+        + b.scope_schema_url_ids.cap()
+        + b.scope_name_ids.cap()
+        + b.scope_version_ids.cap()
+        + b.scope_attr_offsets.cap()
+        + b.scope_attr_key_ids.cap()
+        + b.scope_attr_val_ids.cap()
+        + b.log_attr_offsets.cap()
+        + b.log_attr_key_ids.cap()
+        + b.log_attr_val_ids.cap()
+    let other_caps: u64 = std.u64.saturating_mul(b.timestamps_ns.cap(), 8u64)
+        + b.trace_flags.cap()
+        + b.severity_numbers.cap()
+        + b.body_bytes.cap()
+    std.u64.saturating_add(
+        std.u64.saturating_add(std.u64.saturating_mul(u32_caps, 4u64), other_caps),
+        b.strings.allocated_bytes(),
+    )
+}
+
+/// Appends one log record to `b`, storing `body` in the flat body buffer and
+/// interning metadata and attribute strings in `b.strings`.
+pub fn LogBatch.push_log(
+    mut b: LogBatch,
+    meta: LogRecordMeta,
+    body: [u8],
+    res_keys: [str],
+    res_vals: [str],
+    scope_keys: [str],
+    scope_vals: [str],
+    log_keys: [str],
+    log_vals: [str],
+) {
+    assert body.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.body_bytes.len())
+    let trace_id: u32 = b.strings.intern(meta.trace_id)
+    let span_id: u32 = b.strings.intern(meta.span_id)
+    let sev_id: u32 = b.strings.intern(meta.severity_text)
+    let svc_id: u32 = b.strings.intern(meta.service_name)
+    let res_schema_id: u32 = b.strings.intern(meta.resource_schema_url)
+    let scope_schema_id: u32 = b.strings.intern(meta.scope_schema_url)
+    let scope_name_id: u32 = b.strings.intern(meta.scope_name)
+    let scope_ver_id: u32 = b.strings.intern(meta.scope_version)
+
+    b.timestamps_ns.push(meta.timestamp_ns)
+    b.trace_id_ids.push(trace_id)
+    b.span_id_ids.push(span_id)
+    b.trace_flags.push(meta.trace_flags)
+    b.severity_text_ids.push(sev_id)
+    b.severity_numbers.push(meta.severity_number)
+    b.service_name_ids.push(svc_id)
+
+    b.body_bytes.push_bytes(body)
+    b.body_offsets.push(b.body_bytes.len().to_u32())
+
+    b.resource_schema_url_ids.push(res_schema_id)
+    b.scope_schema_url_ids.push(scope_schema_id)
+    b.scope_name_ids.push(scope_name_id)
+    b.scope_version_ids.push(scope_ver_id)
+
+    let added_expanded: u64 = meta.trace_id.len() + meta.span_id.len()
+        + meta.scope_name.len() + meta.scope_version.len()
+
+    let rn: u64 = std.num.min<u64>(res_keys.len(), res_vals.len())
+    assert rn <= std.u64.saturating_sub(MAX_POOL_BYTES, b.res_attr_key_ids.len())
+    let ri: u64 = 0u64
+    while ri < rn {
+        let kid: u32 = b.strings.intern(res_keys[ri])
+        let vid: u32 = b.strings.intern(res_vals[ri])
+        b.res_attr_key_ids.push(kid)
+        b.res_attr_val_ids.push(vid)
+        added_expanded = std.u64.saturating_add(added_expanded, res_vals[ri].len())
+        ri += 1u64
+    }
+    b.res_attr_offsets.push(b.res_attr_key_ids.len().to_u32())
+
+    let sn: u64 = std.num.min<u64>(scope_keys.len(), scope_vals.len())
+    assert sn <= std.u64.saturating_sub(MAX_POOL_BYTES, b.scope_attr_key_ids.len())
+    let si: u64 = 0u64
+    while si < sn {
+        let kid: u32 = b.strings.intern(scope_keys[si])
+        let vid: u32 = b.strings.intern(scope_vals[si])
+        b.scope_attr_key_ids.push(kid)
+        b.scope_attr_val_ids.push(vid)
+        added_expanded = std.u64.saturating_add(added_expanded, scope_vals[si].len())
+        si += 1u64
+    }
+    b.scope_attr_offsets.push(b.scope_attr_key_ids.len().to_u32())
+
+    let ln: u64 = std.num.min<u64>(log_keys.len(), log_vals.len())
+    assert ln <= std.u64.saturating_sub(MAX_POOL_BYTES, b.log_attr_key_ids.len())
+    let li: u64 = 0u64
+    while li < ln {
+        let kid: u32 = b.strings.intern(log_keys[li])
+        let vid: u32 = b.strings.intern(log_vals[li])
+        b.log_attr_key_ids.push(kid)
+        b.log_attr_val_ids.push(vid)
+        added_expanded = std.u64.saturating_add(added_expanded, log_vals[li].len())
+        li += 1u64
+    }
+    b.log_attr_offsets.push(b.log_attr_key_ids.len().to_u32())
+
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, added_expanded)
+    b.rows += 1u64
+}
+
+/// Appends all rows from `src` into `dst`, remapping `src.strings` once and
+/// copying `body_bytes` as one contiguous block.
+pub fn LogBatch.append_from(mut dst: LogBatch, src: LogBatch) {
+    if src.rows == 0u64 {
+        return
+    }
+    assert src.body_bytes.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.body_bytes.len())
+    assert src.res_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.res_attr_key_ids.len())
+    assert src.scope_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.scope_attr_key_ids.len())
+    assert src.log_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.log_attr_key_ids.len())
+
+    let src_pool_len: u64 = src.strings.len()
+    let remap: Vec<u32> = Vec.with_capacity(src_pool_len)
+    if src_pool_len > 0u64 {
+        remap.push(0u32)
+        let s_id: u64 = 1u64
+        while s_id < src_pool_len {
+            remap.push(dst.strings.intern_bytes(src.strings.get_bytes(s_id.to_u32())))
+            s_id += 1u64
+        }
+    }
+
+    let body_base: u32 = dst.body_bytes.len().to_u32()
+    dst.body_bytes.push_bytes(src.body_bytes.view_of())
+
+    let res_base: u32 = dst.res_attr_key_ids.len().to_u32()
+    let scope_base: u32 = dst.scope_attr_key_ids.len().to_u32()
+    let log_base: u32 = dst.log_attr_key_ids.len().to_u32()
+
+    let i: u64 = 0u64
+    while i < src.rows {
+        dst.timestamps_ns.push(src.timestamps_ns[i])
+        dst.trace_id_ids.push(remap[src.trace_id_ids[i].to_u64()])
+        dst.span_id_ids.push(remap[src.span_id_ids[i].to_u64()])
+        dst.trace_flags.push(src.trace_flags[i])
+        dst.severity_text_ids.push(remap[src.severity_text_ids[i].to_u64()])
+        dst.severity_numbers.push(src.severity_numbers[i])
+        dst.service_name_ids.push(remap[src.service_name_ids[i].to_u64()])
+        dst.body_offsets.push(body_base + src.body_offsets[i + 1u64])
+        dst.resource_schema_url_ids.push(remap[src.resource_schema_url_ids[i].to_u64()])
+        dst.res_attr_offsets.push(res_base + src.res_attr_offsets[i])
+        dst.scope_schema_url_ids.push(remap[src.scope_schema_url_ids[i].to_u64()])
+        dst.scope_name_ids.push(remap[src.scope_name_ids[i].to_u64()])
+        dst.scope_version_ids.push(remap[src.scope_version_ids[i].to_u64()])
+        dst.scope_attr_offsets.push(scope_base + src.scope_attr_offsets[i])
+        dst.log_attr_offsets.push(log_base + src.log_attr_offsets[i])
+        i += 1u64
+    }
+
+    let r: u64 = 0u64
+    while r < src.res_attr_key_ids.len() {
+        dst.res_attr_key_ids.push(remap[src.res_attr_key_ids[r].to_u64()])
+        dst.res_attr_val_ids.push(remap[src.res_attr_val_ids[r].to_u64()])
+        r += 1u64
+    }
+    let s: u64 = 0u64
+    while s < src.scope_attr_key_ids.len() {
+        dst.scope_attr_key_ids.push(remap[src.scope_attr_key_ids[s].to_u64()])
+        dst.scope_attr_val_ids.push(remap[src.scope_attr_val_ids[s].to_u64()])
+        s += 1u64
+    }
+    let l: u64 = 0u64
+    while l < src.log_attr_key_ids.len() {
+        dst.log_attr_key_ids.push(remap[src.log_attr_key_ids[l].to_u64()])
+        dst.log_attr_val_ids.push(remap[src.log_attr_val_ids[l].to_u64()])
+        l += 1u64
+    }
+
+    dst.rows += src.rows
+    dst.expanded_str_bytes = std.u64.saturating_add(dst.expanded_str_bytes, src.expanded_str_bytes)
+}
+
+pub fn LogBatch.clear(mut b: LogBatch) {
+    b.rows = 0u64
+    b.strings.clear()
+    b.timestamps_ns.clear()
+    b.trace_id_ids.clear()
+    b.span_id_ids.clear()
+    b.trace_flags.clear()
+    b.severity_text_ids.clear()
+    b.severity_numbers.clear()
+    b.service_name_ids.clear()
+    b.body_bytes.clear()
+    b.body_offsets.clear()
+    b.body_offsets.push(0u32)
+    b.resource_schema_url_ids.clear()
+    b.res_attr_offsets.clear()
+    b.res_attr_key_ids.clear()
+    b.res_attr_val_ids.clear()
+    b.scope_schema_url_ids.clear()
+    b.scope_name_ids.clear()
+    b.scope_version_ids.clear()
+    b.scope_attr_offsets.clear()
+    b.scope_attr_key_ids.clear()
+    b.scope_attr_val_ids.clear()
+    b.log_attr_offsets.clear()
+    b.log_attr_key_ids.clear()
+    b.log_attr_val_ids.clear()
+    b.expanded_str_bytes = 0u64
+}
+
 @derive(Copy, Eq, Show)
 pub enum SinkErrorKind {
     Retryable
@@ -637,4 +987,65 @@ test "SampleBatch push and append_from preserves CSR offsets and deduplicates st
     a.freeze()
     let id_again: u32 = a.strings.intern("service.name")
     assert id_again == a.res_attr_key_ids[0u64]
+}
+
+test "LogBatch stores Body flat without polluting StringPool and preserves CSR offsets on append_from" {
+    let a = LogBatch.new()
+    let m1 = LogRecordMeta {
+        timestamp_ns: 1_700_000_000_123_456_789i64
+        severity_text: "INFO"
+        severity_number: 9u8
+        service_name: "argocd"
+        scope_name: "bloodstream-otel"
+    }
+    a.push_log(
+        m1,
+        "first unique log line",
+        ["k8s.namespace.name", "service.name"],
+        ["argocd", "argocd"],
+        [],
+        [],
+        ["log.iostream"],
+        ["stderr"],
+    )
+
+    let b = LogBatch.new()
+    let m2 = LogRecordMeta {
+        timestamp_ns: 1_700_000_001_000_000_000i64
+        trace_id: "0123456789abcdef0123456789abcdef"
+        span_id: "0123456789abcdef"
+        trace_flags: 1u8
+        severity_text: "ERROR"
+        severity_number: 17u8
+        service_name: "node-journal"
+        scope_name: "bloodstream-otel"
+    }
+    b.push_log(
+        m2,
+        "second unique log line",
+        ["host.name", "service.name"],
+        ["node-1", "node-journal"],
+        ["scope.k"],
+        ["scope.v"],
+        [],
+        [],
+    )
+    b.freeze()
+
+    a.append_from(b)
+    assert a.len() == 2u64
+    assert a.body_str_at(0u64) == "first unique log line"
+    assert a.body_str_at(1u64) == "second unique log line"
+    assert a.service_name(0u64) == "argocd"
+    assert a.service_name(1u64) == "node-journal"
+    assert a.severity_text(0u64) == "INFO"
+    assert a.severity_text(1u64) == "ERROR"
+    assert a.res_attr_offsets[0u64] == 2u32
+    assert a.res_attr_offsets[1u64] == 4u32
+    assert a.scope_attr_offsets[0u64] == 0u32
+    assert a.scope_attr_offsets[1u64] == 1u32
+    assert a.log_attr_offsets[0u64] == 1u32
+    assert a.log_attr_offsets[1u64] == 1u32
+    // Unique Body strings are stored in body_bytes, not in StringPool.
+    assert a.body_bytes.len() == 43u64
 }

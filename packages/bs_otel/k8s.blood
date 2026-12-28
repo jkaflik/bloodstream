@@ -1,0 +1,418 @@
+/// Lightweight Kubernetes pod metadata cache for node-local log enrichment.
+///
+/// Queries `/api/v1/pods?fieldSelector=spec.nodeName=<node>` over the in-cluster
+/// API server and extracts pod labels, annotations, container images, owner
+/// references, and OTel `service.name` conventions matching `otel-ds`.
+namespace bs_otel
+
+pub struct ContainerImage {
+    pub name: str
+    pub image: str
+}
+
+pub struct PodMeta {
+    pub uid: str
+    pub name: str
+    pub pod_namespace: str
+    pub start_time: str
+    pub pod_ip: str
+    pub service_name: str
+    pub service_version: str
+    pub owner_kind: str
+    pub owner_name: str
+    pub owner_uid: str
+    pub attr_keys: Vec<str>
+    pub attr_vals: Vec<str>
+    pub containers: Vec<ContainerImage>
+}
+
+pub struct K8sPodCache {
+    priv by_uid: std.Map<str, u64>
+    priv pods: Vec<PodMeta>
+}
+
+pub fn K8sPodCache.new() -> K8sPodCache {
+    K8sPodCache {
+        by_uid: std.Map.new<str, u64>()
+        pods: []
+    }
+}
+
+pub fn K8sPodCache.len(c: K8sPodCache) -> u64 {
+    c.pods.len()
+}
+
+pub fn K8sPodCache.contains_uid(c: K8sPodCache, uid: str) -> bool {
+    c.by_uid.contains_str(uid)
+}
+
+priv fn json_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match (try cur.get_field(key)) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn json_str(cur: std.json.Cursor, key: str) -> str {
+    match (try cur.str_or(key, "")) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn json_next_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    match (try cur.next_elem()) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn json_next_field(mut cur: std.json.Cursor) -> Option<std.json.Field> {
+    match (try cur.next_field()) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn extract_string_map(
+    obj: std.json.Cursor,
+    mut keys: Vec<str>,
+    mut vals: Vec<str>,
+    mut instance_label: str,
+    mut name_label: str,
+    mut app_label: str,
+    mut version_label: str,
+    capture_service_labels: bool,
+    max_entries: u64,
+) {
+    let cur: std.json.Cursor = obj
+    let added: u64 = 0u64
+    while true {
+        let .Some(f) = json_next_field(mut cur) else { break }
+        let val_res: Result<str, std.json.Bad> = try {
+            f.value.as_str()?
+        }
+        match val_res {
+            .Ok(v) => {
+                let k: str = std.text.from_utf8_lossy(f.key_raw)
+                if capture_service_labels {
+                    if k == "app.kubernetes.io/instance" && !v.is_empty() {
+                        instance_label = v.clone()
+                    } else if k == "app.kubernetes.io/name" && !v.is_empty() {
+                        name_label = v.clone()
+                    } else if k == "app" && !v.is_empty() {
+                        app_label = v.clone()
+                    } else if k == "app.kubernetes.io/version" && !v.is_empty() {
+                        version_label = v.clone()
+                    }
+                }
+                // Skip huge or potentially sensitive Kubernetes manifest annotations.
+                if !capture_service_labels
+                    && (k == "kubectl.kubernetes.io/last-applied-configuration"
+                        || k.ends_with("/last-applied-configuration"))
+                {
+                    continue
+                }
+                if added >= max_entries || k.len() > 256u64 || v.len() > 1024u64 {
+                    continue
+                }
+                keys.push(k)
+                vals.push(v)
+                added += 1u64
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn parse_one_pod(item: std.json.Cursor) -> Option<PodMeta> {
+    let .Some(meta) = json_field(item, "metadata") else { return Option.None }
+
+    let uid: str = json_str(meta, "uid")
+    if uid.is_empty() {
+        return Option.None
+    }
+    let name: str = json_str(meta, "name")
+    let pod_ns: str = json_str(meta, "namespace")
+
+    let attr_keys: Vec<str> = []
+    let attr_vals: Vec<str> = []
+    let instance_label: str = ""
+    let name_label: str = ""
+    let app_label: str = ""
+    let version_label: str = ""
+
+    match json_field(meta, "labels") {
+        .Some(lc) => extract_string_map(
+            lc,
+            mut attr_keys,
+            mut attr_vals,
+            mut instance_label,
+            mut name_label,
+            mut app_label,
+            mut version_label,
+            true,
+            64u64,
+        ),
+        .None => (),
+    }
+
+    match json_field(meta, "annotations") {
+        .Some(ac) => {
+            let unused1: str = ""
+            let unused2: str = ""
+            let unused3: str = ""
+            let unused4: str = ""
+            extract_string_map(
+                ac,
+                mut attr_keys,
+                mut attr_vals,
+                mut unused1,
+                mut unused2,
+                mut unused3,
+                mut unused4,
+                false,
+                32u64,
+            )
+        },
+        .None => (),
+    }
+
+    let owner_kind: str = ""
+    let owner_name: str = ""
+    let owner_uid: str = ""
+    match json_field(meta, "ownerReferences") {
+        .Some(oc) => {
+            let oc_cur: std.json.Cursor = oc
+            match json_next_elem(mut oc_cur) {
+                .Some(o) => {
+                    owner_kind = json_str(o, "kind")
+                    owner_name = json_str(o, "name")
+                    owner_uid = json_str(o, "uid")
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let containers: Vec<ContainerImage> = []
+    match json_field(item, "spec") {
+        .Some(sc) => {
+            match json_field(sc, "containers") {
+                .Some(cc) => {
+                    let c_cur: std.json.Cursor = cc
+                    while true {
+                        let .Some(c) = json_next_elem(mut c_cur) else { break }
+                        let cname: str = json_str(c, "name")
+                        let cimg: str = json_str(c, "image")
+                        if !cname.is_empty() {
+                            containers.push(ContainerImage { name: cname, image: cimg })
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    let start_time: str = ""
+    let pod_ip: str = ""
+    match json_field(item, "status") {
+        .Some(st) => {
+            start_time = json_str(st, "startTime")
+            pod_ip = json_str(st, "podIP")
+        },
+        .None => (),
+    }
+
+    let service_name: str = if !instance_label.is_empty() {
+        instance_label
+    } else if !name_label.is_empty() {
+        name_label
+    } else if !app_label.is_empty() {
+        app_label
+    } else if !pod_ns.is_empty() {
+        pod_ns.clone()
+    } else {
+        name.clone()
+    }
+
+    Option.Some(PodMeta {
+        uid: uid
+        name: name
+        pod_namespace: pod_ns
+        start_time: start_time
+        pod_ip: pod_ip
+        service_name: service_name
+        service_version: version_label
+        owner_kind: owner_kind
+        owner_name: owner_name
+        owner_uid: owner_uid
+        attr_keys: attr_keys
+        attr_vals: attr_vals
+        containers: containers
+    })
+}
+
+/// Parses a Kubernetes `PodList` JSON payload into a `K8sPodCache`.
+pub fn parse_k8s_pod_list(body: [u8]) -> K8sPodCache {
+    let cache: K8sPodCache = K8sPodCache.new()
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let .Some(items_cur) = json_field(root, "items") else { return cache }
+    let cur: std.json.Cursor = items_cur
+    while true {
+        let .Some(item) = json_next_elem(mut cur) else { break }
+        match parse_one_pod(item) {
+            .Some(pod) => {
+                let idx: u64 = cache.pods.len()
+                let uid_key: str = pod.uid.clone()
+                cache.pods.push(pod)
+                cache.by_uid.insert(uid_key, idx)
+            },
+            .None => (),
+        }
+    }
+    cache
+}
+
+@derive(Eq, Show)
+pub struct K8sFetchError {
+    pub msg: str
+}
+
+/// Fetches the current pod list scheduled on `node_name` from the Kubernetes API server.
+pub fn fetch_node_pods(
+    api_url: str,
+    token: str,
+    node_name: str,
+    timeout_ms: u64,
+) -> K8sPodCache needs { http.Client } fails { K8sFetchError } {
+    if node_name.is_empty() {
+        fail K8sFetchError { msg: "node_name is required for node-scoped K8s pod enrichment" }
+    }
+    if !token.is_empty() && !api_url.starts_with("https://") {
+        fail K8sFetchError { msg: "refusing to send K8s bearer token over non-HTTPS URL" }
+    }
+    let base: str = api_url.clone()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0..base.len() - 1u64].clone()
+    }
+    let url: str = base
+    let enc_node: str = ""
+    std.url.encode_component(mut enc_node, "spec.nodeName=${node_name}")
+    url.push("/api/v1/pods?fieldSelector=")
+    url.push(enc_node)
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: timeout_ms
+        headers_ms: timeout_ms
+        total_ms: timeout_ms
+        idle_ms: timeout_ms
+    }
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(timeout)
+    if !token.is_empty() {
+        req = try {
+            req.with_header("Authorization", "Bearer ${token}")?
+        } catch {
+            _ => fail K8sFetchError { msg: "invalid K8s service account token header" },
+        }
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail K8sFetchError { msg: "K8s API request failed: ${err.describe()}" },
+    }
+    if !resp.is_ok() {
+        fail K8sFetchError { msg: "K8s API returned HTTP ${resp.status}" }
+    }
+    parse_k8s_pod_list(resp.body.view_of())
+}
+
+/// Populates OTel `ResourceAttributes` for a pod log line and returns the resolved `ServiceName`.
+pub fn populate_pod_resource_attrs(
+    cache: K8sPodCache,
+    pod_path: PodLogPath,
+    node_name: str,
+    mut res_keys: Vec<str>,
+    mut res_vals: Vec<str>,
+) -> str {
+    res_keys.clear()
+    res_vals.clear()
+
+    if !node_name.is_empty() {
+        res_keys.push("host.name")
+        res_vals.push(node_name.clone())
+        res_keys.push("k8s.node.name")
+        res_vals.push(node_name.clone())
+    }
+    res_keys.push("k8s.namespace.name")
+    res_vals.push(pod_path.pod_namespace.clone())
+    res_keys.push("k8s.pod.name")
+    res_vals.push(pod_path.pod_name.clone())
+    res_keys.push("k8s.pod.uid")
+    res_vals.push(pod_path.pod_uid.clone())
+    res_keys.push("k8s.container.name")
+    res_vals.push(pod_path.container_name.clone())
+    res_keys.push("k8s.container.restart_count")
+    res_vals.push(pod_path.restart_count.clone())
+
+    let service_name: str = pod_path.pod_namespace.clone()
+    match cache.by_uid.lookup_str(pod_path.pod_uid) {
+        .Some(idx) => {
+            let pod = cache.pods[idx]
+            service_name = pod.service_name.clone()
+            if !pod.start_time.is_empty() {
+                res_keys.push("k8s.pod.start_time")
+                res_vals.push(pod.start_time.clone())
+            }
+            if !pod.service_version.is_empty() {
+                res_keys.push("service.version")
+                res_vals.push(pod.service_version.clone())
+            }
+            if !pod.owner_name.is_empty() {
+                if pod.owner_kind == "StatefulSet" {
+                    res_keys.push("k8s.statefulset.name")
+                    res_vals.push(pod.owner_name.clone())
+                    if !pod.owner_uid.is_empty() {
+                        res_keys.push("k8s.statefulset.uid")
+                        res_vals.push(pod.owner_uid.clone())
+                    }
+                } else if pod.owner_kind == "DaemonSet" {
+                    res_keys.push("k8s.daemonset.name")
+                    res_vals.push(pod.owner_name.clone())
+                } else if pod.owner_kind == "ReplicaSet" {
+                    res_keys.push("k8s.replicaset.name")
+                    res_vals.push(pod.owner_name.clone())
+                } else if pod.owner_kind == "Job" {
+                    res_keys.push("k8s.job.name")
+                    res_vals.push(pod.owner_name.clone())
+                }
+            }
+            let ci: u64 = 0u64
+            while ci < pod.containers.len() {
+                if pod.containers[ci].name == pod_path.container_name && !pod.containers[ci].image.is_empty() {
+                    res_keys.push("container.image.name")
+                    res_vals.push(pod.containers[ci].image.clone())
+                    break
+                }
+                ci += 1u64
+            }
+            let ai: u64 = 0u64
+            while ai < pod.attr_keys.len() && ai < pod.attr_vals.len() {
+                res_keys.push(pod.attr_keys[ai].clone())
+                res_vals.push(pod.attr_vals[ai].clone())
+                ai += 1u64
+            }
+        },
+        .None => (),
+    }
+
+    res_keys.push("service.name")
+    res_vals.push(service_name.clone())
+    res_keys.push("service.namespace")
+    res_vals.push(pod_path.pod_namespace.clone())
+    res_keys.push("service.instance.id")
+    res_vals.push("${pod_path.pod_namespace}.${pod_path.pod_name}.${pod_path.container_name}")
+    service_name
+}

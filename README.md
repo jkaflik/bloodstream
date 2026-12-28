@@ -106,18 +106,24 @@ The key takeaway is methodological: **good systems engineering still comes down 
 
 | Path | Description |
 |---|---|
-| `packages/bs_core` | Shared columnar `SampleBatch`, `Sink` trait, error and stats types (`caps: []`). |
+| `packages/bs_core` | Shared columnar `SampleBatch` and `LogBatch`, interned `StringPool`, `Sink` trait, error and stats types (`caps: []`). |
 | `packages/bs_prw` | Prometheus Remote Write 2.0 Snappy + Protobuf decoder (`caps: []`). |
+| `packages/bs_otel` | CRI container log tailer, Kubernetes pod metadata enricher, `journald` JSON receiver, and OTLP/HTTP `/v1/logs` protobuf decoder. |
+| `packages/bs_spool` | Durable, crash-safe FIFO disk spool with atomic `fsync` segments and bounded byte quota. |
 | `packages/bs_pipeline` | Batcher, bounded channel queue, worker pool, retry loop, and Prometheus metrics. |
-| `packages/bs_clickhouse` | ClickHouse HTTP destination built on `sdairs/bloodhouse` (`bh_types`, `bh_codec`). |
-| `apps/bloodstream` | Executable server, TOML + environment configuration, HTTP routing, and graceful shutdown. |
+| `packages/bs_clickhouse` | ClickHouse HTTP destination (`Native` + `RowBinary`, `zstd` / `bh_codec` LZ4) for `otel_metrics_gauge` and `otel_logs` v2. |
+| `apps/bloodstream-prw` | Prometheus Remote Write 2.0 router/writer binary (`ghcr.io/jkaflik/bloodstream-prw`, alias `ghcr.io/jkaflik/bloodstream`). |
+| `apps/bloodstream-otel` | Lightweight OpenTelemetry log agent & OTLP/HTTP receiver binary (`ghcr.io/jkaflik/bloodstream-otel`). |
 | `tools/bs_chaos` | Deterministic PRW 2.0 fuzz, backpressure, and live load/chaos driver. |
 
 ---
 
 ## Configuration
 
-Bloodstream reads an optional TOML configuration file (`--config path/to/config.toml` or `BLOODSTREAM_CONFIG`) and allows overriding any setting via environment variables (recommended for secrets).
+Bloodstream ships two binaries:
+
+- **`bloodstream-prw`** (`ghcr.io/jkaflik/bloodstream-prw`, legacy alias `ghcr.io/jkaflik/bloodstream`): Prometheus Remote Write 2.0 router/writer. Reads an optional TOML configuration file (`--config path/to/config.toml` or `BLOODSTREAM_CONFIG`) and allows overriding any setting via environment variables (recommended for secrets).
+- **`bloodstream-otel`** (`ghcr.io/jkaflik/bloodstream-otel`): Lightweight OpenTelemetry log agent & OTLP/HTTP `POST /v1/logs` receiver targeting ClickHouse's standard 15-column `otel_logs` v2 schema with a durable `fsync` disk spool. Configured via environment variables (`BLOODSTREAM_CLICKHOUSE_*`, `BLOODSTREAM_STATE_DIR`, `BLOODSTREAM_SPOOL_MAX_BYTES`, `BLOODSTREAM_FILELOG_ENABLED`, `BLOODSTREAM_JOURNALD_ENABLED`, `BLOODSTREAM_K8S_ENABLED`, `K8S_NODE_NAME`, `BLOODSTREAM_START_AT=end|beginning`). For receiver-only non-root deployments, set `BLOODSTREAM_FILELOG_ENABLED=false`, `BLOODSTREAM_JOURNALD_ENABLED=false`, and `BLOODSTREAM_K8S_ENABLED=false`. For Kubernetes DaemonSet collection, mount `/var/log/pods` (ro), `/` at `/host` (ro, for `chroot /host /usr/bin/journalctl`), a persistent hostPath for `BLOODSTREAM_STATE_DIR`, and grant a ServiceAccount `pods: get, list, watch` RBAC.
 
 See [`config.example.toml`](config.example.toml) for a full example.
 

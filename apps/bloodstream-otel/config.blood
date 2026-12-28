@@ -1,0 +1,256 @@
+/// Runtime configuration for `bloodstream-otel` loaded from environment variables.
+namespace bloodstream_otel
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// Complete configuration for `bloodstream-otel`.
+/// Omits `Show` so credentials cannot be leaked by debug formatting.
+@derive(Eq)
+pub struct OtelConfig {
+    pub listen_addr: str = "0.0.0.0"
+    pub listen_port: u16 = 4318u16
+    pub max_body_bytes: u64 = 4_194_304u64
+    pub drain_ms: u64 = 10_000u64
+
+    pub node_name: str = ""
+    pub state_dir: str = "/var/lib/bloodstream-otel"
+    pub spool_max_bytes: u64 = 536_870_912u64
+
+    pub filelog_enabled: bool = true
+    pub pods_log_dir: str = "/var/log/pods"
+    pub start_at_end: bool = true
+
+    pub journald_enabled: bool = true
+    pub journald_root: str = "/host"
+    pub journald_dir: str = "/var/log/journal"
+    pub journalctl_path: str = "/usr/bin/journalctl"
+
+    pub k8s_enabled: bool = true
+    pub k8s_api_url: str = "https://kubernetes.default.svc"
+    pub k8s_token_file: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    pub k8s_ca_file: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    pub k8s_refresh_secs: u64 = 30u64
+
+    pub ch_url: str = "http://localhost:8123"
+    pub ch_database: str = "default"
+    pub ch_table: str = "otel_logs"
+    pub ch_username: str = "default"
+    pub ch_password: str = ""
+    pub ch_compression: bs_clickhouse.Compression = bs_clickhouse.Compression.Zstd
+    pub ch_async_insert: bool = true
+    pub ch_wait_for_async_insert: bool = true
+    pub ch_allow_private_ips: bool = false
+
+    pub scope_name: str = "bloodstream-otel"
+    pub scope_version: str = "0.1.0"
+    pub workers: u64 = 2u64
+    pub batch_max_rows: u64 = 5_000u64
+    pub batch_max_bytes: u64 = 1_048_576u64
+    pub batch_flush_ms: u64 = 1_000u64
+    pub timeout_ms: u64 = 15_000u64
+}
+
+pub fn OtelConfig.default() -> OtelConfig {
+    OtelConfig {}
+}
+
+priv fn env_opt(key: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(key)
+}
+
+priv fn parse_bool_str(key: str, raw: str) -> bool fails { ConfigError } {
+    let s: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(s, "true") || s == "1" || std.text.eq_ignore_ascii_case(s, "yes") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(s, "false") || s == "0" || std.text.eq_ignore_ascii_case(s, "no") {
+        return false
+    }
+    fail ConfigError { msg: "invalid boolean for ${key}: ${raw}" }
+}
+
+priv fn parse_u64_str(key: str, raw: str) -> u64 fails { ConfigError } {
+    let s: str = raw.trim()
+    try {
+        std.text.parse_u64(s)?
+    } catch {
+        _ => fail ConfigError { msg: "invalid integer for ${key}: ${raw}" },
+    }
+}
+
+priv fn parse_compression(raw: str) -> bs_clickhouse.Compression fails { ConfigError } {
+    let s: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(s, "zstd") {
+        bs_clickhouse.Compression.Zstd
+    } else if std.text.eq_ignore_ascii_case(s, "lz4") {
+        bs_clickhouse.Compression.Lz4
+    } else if std.text.eq_ignore_ascii_case(s, "none") {
+        bs_clickhouse.Compression.None
+    } else {
+        fail ConfigError { msg: "unsupported compression: ${raw}" }
+    }
+}
+
+/// Loads `OtelConfig` from environment variables and validates safety bounds.
+pub fn load_config() -> OtelConfig needs { std.sys.Env } fails { ConfigError } {
+    let cfg: OtelConfig = OtelConfig.default()
+
+    if env_opt("BLOODSTREAM_LISTEN_ADDR") is .Some(v) { cfg.listen_addr = v }
+    if env_opt("BLOODSTREAM_LISTEN_PORT") is .Some(v) {
+        let p: u64 = parse_u64_str("BLOODSTREAM_LISTEN_PORT", v)?
+        if p == 0u64 || p > 65535u64 {
+            fail ConfigError { msg: "BLOODSTREAM_LISTEN_PORT out of range: ${p}" }
+        }
+        cfg.listen_port = p.to_u16()
+    }
+    if env_opt("BLOODSTREAM_NODE_NAME") is .Some(v) {
+        cfg.node_name = v
+    } else if env_opt("K8S_NODE_NAME") is .Some(v) {
+        cfg.node_name = v
+    }
+    if env_opt("BLOODSTREAM_STATE_DIR") is .Some(v) { cfg.state_dir = v }
+    if env_opt("BLOODSTREAM_SPOOL_MAX_BYTES") is .Some(v) {
+        cfg.spool_max_bytes = parse_u64_str("BLOODSTREAM_SPOOL_MAX_BYTES", v)?
+    }
+    if env_opt("BLOODSTREAM_FILELOG_ENABLED") is .Some(v) {
+        cfg.filelog_enabled = parse_bool_str("BLOODSTREAM_FILELOG_ENABLED", v)?
+    }
+    if env_opt("BLOODSTREAM_PODS_LOG_DIR") is .Some(v) { cfg.pods_log_dir = v }
+    if env_opt("BLOODSTREAM_START_AT") is .Some(v) {
+        let s: str = v.trim()
+        if std.text.eq_ignore_ascii_case(s, "beginning") {
+            cfg.start_at_end = false
+        } else if std.text.eq_ignore_ascii_case(s, "end") {
+            cfg.start_at_end = true
+        } else {
+            fail ConfigError { msg: "BLOODSTREAM_START_AT must be 'end' or 'beginning'" }
+        }
+    }
+    if env_opt("BLOODSTREAM_JOURNALD_ENABLED") is .Some(v) {
+        cfg.journald_enabled = parse_bool_str("BLOODSTREAM_JOURNALD_ENABLED", v)?
+    }
+    if env_opt("BLOODSTREAM_JOURNALD_ROOT") is .Some(v) { cfg.journald_root = v }
+    if env_opt("BLOODSTREAM_JOURNALD_DIR") is .Some(v) { cfg.journald_dir = v }
+    if env_opt("BLOODSTREAM_JOURNALCTL_PATH") is .Some(v) { cfg.journalctl_path = v }
+    if env_opt("BLOODSTREAM_K8S_ENABLED") is .Some(v) {
+        cfg.k8s_enabled = parse_bool_str("BLOODSTREAM_K8S_ENABLED", v)?
+    }
+    if env_opt("BLOODSTREAM_K8S_API_URL") is .Some(v) { cfg.k8s_api_url = v }
+    if env_opt("BLOODSTREAM_K8S_TOKEN_FILE") is .Some(v) { cfg.k8s_token_file = v }
+    if env_opt("BLOODSTREAM_K8S_CA_FILE") is .Some(v) { cfg.k8s_ca_file = v }
+    if env_opt("BLOODSTREAM_K8S_REFRESH_SECS") is .Some(v) {
+        cfg.k8s_refresh_secs = parse_u64_str("BLOODSTREAM_K8S_REFRESH_SECS", v)?
+    }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_URL") is .Some(v) { cfg.ch_url = v }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_DATABASE") is .Some(v) { cfg.ch_database = v }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_TABLE") is .Some(v) { cfg.ch_table = v }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_USER") is .Some(v) { cfg.ch_username = v }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_PASSWORD") is .Some(v) { cfg.ch_password = v }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_COMPRESSION") is .Some(v) {
+        cfg.ch_compression = parse_compression(v)?
+    }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT") is .Some(v) {
+        cfg.ch_async_insert = parse_bool_str("BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT", v)?
+    }
+    if env_opt("BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT") is .Some(v) {
+        cfg.ch_wait_for_async_insert = parse_bool_str("BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT", v)?
+    }
+    if env_opt("BLOODSTREAM_ALLOW_PRIVATE_IPS") is .Some(v) {
+        cfg.ch_allow_private_ips = parse_bool_str("BLOODSTREAM_ALLOW_PRIVATE_IPS", v)?
+    }
+    if env_opt("BLOODSTREAM_WORKERS") is .Some(v) {
+        cfg.workers = parse_u64_str("BLOODSTREAM_WORKERS", v)?
+    }
+    if env_opt("BLOODSTREAM_BATCH_MAX_ROWS") is .Some(v) {
+        cfg.batch_max_rows = parse_u64_str("BLOODSTREAM_BATCH_MAX_ROWS", v)?
+    }
+    if env_opt("BLOODSTREAM_BATCH_MAX_BYTES") is .Some(v) {
+        cfg.batch_max_bytes = parse_u64_str("BLOODSTREAM_BATCH_MAX_BYTES", v)?
+    }
+    if env_opt("BLOODSTREAM_BATCH_FLUSH_MS") is .Some(v) {
+        cfg.batch_flush_ms = parse_u64_str("BLOODSTREAM_BATCH_FLUSH_MS", v)?
+    }
+    if env_opt("BLOODSTREAM_TIMEOUT_MS") is .Some(v) {
+        cfg.timeout_ms = parse_u64_str("BLOODSTREAM_TIMEOUT_MS", v)?
+    }
+    if env_opt("BLOODSTREAM_DRAIN_MS") is .Some(v) {
+        cfg.drain_ms = parse_u64_str("BLOODSTREAM_DRAIN_MS", v)?
+    }
+
+    if !bs_clickhouse.is_valid_sql_ident(cfg.ch_database) || !bs_clickhouse.is_valid_sql_ident(cfg.ch_table) {
+        fail ConfigError { msg: "invalid ClickHouse database or table identifier" }
+    }
+    if !(cfg.ch_url.starts_with("http://") || cfg.ch_url.starts_with("https://")) {
+        fail ConfigError { msg: "BLOODSTREAM_CLICKHOUSE_URL must start with http:// or https://" }
+    }
+    validate_clickhouse_url(cfg.ch_url, cfg.ch_allow_private_ips)?
+    if cfg.k8s_enabled && !cfg.k8s_api_url.starts_with("https://") {
+        fail ConfigError { msg: "BLOODSTREAM_K8S_API_URL must use https:// when K8s enrichment is enabled" }
+    }
+    if cfg.workers == 0u64 || cfg.workers > 64u64 {
+        fail ConfigError { msg: "BLOODSTREAM_WORKERS must be in 1..=64" }
+    }
+    if cfg.batch_max_rows == 0u64 || cfg.batch_max_bytes < 1024u64 {
+        fail ConfigError { msg: "batch_max_rows and batch_max_bytes must be positive" }
+    }
+    if cfg.spool_max_bytes < 65_536u64 || cfg.spool_max_bytes < cfg.batch_max_bytes {
+        fail ConfigError {
+            msg: "BLOODSTREAM_SPOOL_MAX_BYTES must be >= 65536 and >= BLOODSTREAM_BATCH_MAX_BYTES",
+        }
+    }
+    cfg
+}
+
+priv fn validate_clickhouse_url(url: str, allow_private_ips: bool) fails { ConfigError } {
+    let scheme_end: u64 = if url.starts_with("https://") { 8u64 } else { 7u64 }
+    let rest: str = url[scheme_end..url.len()].clone()
+    let slash_pos: u64 = match (try rest.find("/")) {
+        .Ok(idx) => idx,
+        .Err(_) => rest.len(),
+    }
+    let authority: str = rest[0..slash_pos].clone()
+    if authority.is_empty() {
+        fail ConfigError { msg: "BLOODSTREAM_CLICKHOUSE_URL missing host" }
+    }
+    if authority.contains("@") {
+        fail ConfigError {
+            msg: "BLOODSTREAM_CLICKHOUSE_URL must not contain embedded credentials; use BLOODSTREAM_CLICKHOUSE_USER / BLOODSTREAM_CLICKHOUSE_PASSWORD",
+        }
+    }
+    let host: str = match (try authority.find(":")) {
+        .Ok(idx) => authority[0..idx].clone(),
+        .Err(_) => authority,
+    }
+    if !allow_private_ips
+        && (std.text.eq_ignore_ascii_case(host, "localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]")
+    {
+        fail ConfigError {
+            msg: "ClickHouse URL points to loopback (${host}) while BLOODSTREAM_ALLOW_PRIVATE_IPS=false; set BLOODSTREAM_ALLOW_PRIVATE_IPS=true for local ClickHouse",
+        }
+    }
+}
+
+/// Parses a dotted IPv4 address string into host-order `u32`.
+pub fn parse_ipv4_addr(raw: str) -> u32 fails { ConfigError } {
+    let parts: Vec<str> = raw.split(".")
+    if parts.len() != 4u64 {
+        fail ConfigError { msg: "invalid IPv4 listen address: ${raw}" }
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let oct: u64 = parse_u64_str("listen_addr", parts[i])?
+        if oct > 255u64 {
+            fail ConfigError { msg: "IPv4 octet out of range in ${raw}" }
+        }
+        acc = (acc << 8u32) | oct.to_u32()
+        i += 1u64
+    }
+    acc
+}

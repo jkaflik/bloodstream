@@ -1,0 +1,196 @@
+/// End-to-end tests for `bloodstream-otel`: durable HTTP OTLP `/v1/logs`,
+/// health/metrics, batching into `bs_spool` on `SimFs`, and ClickHouse Stub delivery.
+namespace bloodstream_otel
+
+priv fn make_test_otlp_payload(svc: str, body: str) -> Vec<u8> {
+    let av_svc = proto.Writer.new()
+    av_svc.string(1u32, svc)
+    let kv_svc = proto.Writer.new()
+    kv_svc.string(1u32, "service.name")
+    kv_svc.message(2u32, av_svc.finish())
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_svc.finish())
+
+    let av_body = proto.Writer.new()
+    av_body.string(1u32, body)
+    let lr_w = proto.Writer.new()
+    lr_w.fixed64(1u32, 1_700_000_000_000_000_000u64)
+    lr_w.enum_i32(2u32, 9i32)
+    lr_w.string(3u32, "INFO")
+    lr_w.message(5u32, av_body.finish())
+
+    let sl_w = proto.Writer.new()
+    sl_w.message(2u32, lr_w.finish())
+    let rl_w = proto.Writer.new()
+    rl_w.message(1u32, res_w.finish())
+    rl_w.message(2u32, sl_w.finish())
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rl_w.finish())
+    req_w.finish()
+}
+
+test "OtelHandler persists OTLP /v1/logs durably to spool before returning HTTP 200" {
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        let cfg = OtelConfig {
+            state_dir: "/var/lib/otel-otlp-test"
+            ch_url: "https://clickhouse.example.com:8443"
+            ..OtelConfig.default()
+        }
+        let ch_cfg = to_clickhouse_config(cfg)
+        let spool: bs_spool.Spool = bs_spool.Spool.open("${cfg.state_dir}/spool", 1_048_576u64)?
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let batcher_done = std.sync.Shared.new_atomic(false)
+        let queued_bytes = std.sync.Shared.new_atomic(0u64)
+        let ingest_ch: std.sync.Channel<IngestMsg> = std.sync.Channel.new<IngestMsg>(4u64)
+        let ingest_sink: std.sync.Sink<IngestMsg> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+        let pm: OtelMetrics = OtelMetrics.new(1_048_576u64)
+
+        scope {
+            let batcher_task = fork {
+                let b_pm: OtelMetrics = pm.share()
+                run_log_batcher(cfg, ch_cfg, ingest_ch, queued_bytes, shared_spool, stop_flag, batcher_done, b_pm)
+                b_pm.close()
+            }
+
+            let handler: OtelHandler = OtelHandler.new(
+                move handler_sink,
+                queued_bytes.share(),
+                pm.share(),
+                1_048_576u64,
+            )
+
+            let h_resp: http.Response = handler.dispatch(http.Method.Get, "/healthz", .None, .None, [])
+            assert h_resp.status == 200u16
+
+            let payload: Vec<u8> = make_test_otlp_payload("orders", "payment confirmed")
+            let r_ok: http.Response = handler.dispatch(
+                http.Method.Post,
+                "/v1/logs",
+                .Some("application/x-protobuf"),
+                .None,
+                payload.view_of(),
+            )
+            assert r_ok.status == 200u16
+
+            // Segment is ALREADY durably committed to spool before HTTP 200 returned.
+            let st: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |mut s| { s.stats() })
+            assert st.pending_segments == 1u64
+            assert st.total_bytes > 0u64
+
+            let r_bad_ct: http.Response = handler.dispatch(
+                http.Method.Post,
+                "/v1/logs",
+                .Some("application/json"),
+                .None,
+                [],
+            )
+            assert r_bad_ct.status == 415u16
+
+            let m_resp: http.Response = handler.dispatch(http.Method.Get, "/metrics", .None, .None, [])
+            assert m_resp.status == 200u16
+
+            handler.close()
+            ingest_sink.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+        }
+
+        ingest_sink.release()
+        release_ingest_channel(move ingest_ch)
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.Spool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move batcher_done)
+        std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    }
+}
+
+test "flush_pending_to_spool and run_spool_worker persist to SimFs and deliver to ClickHouse Stub" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let spool: bs_spool.Spool = bs_spool.Spool.open("/var/lib/otel-test/spool", 1_048_576u64)?
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let batcher_done = std.sync.Shared.new_atomic(true)
+        let pm: OtelMetrics = OtelMetrics.new(1_048_576u64)
+
+        let cfg = OtelConfig {
+            ch_url: "https://clickhouse.example.com:8443"
+            ch_database: "default"
+            ch_table: "otel_logs"
+            ch_username: "otel"
+            ch_password: "secret"
+            ..OtelConfig.default()
+        }
+        let ch_cfg = to_clickhouse_config(cfg)
+
+        let pending: bs_core.LogBatch = bs_core.LogBatch.new()
+        pending.push_log(
+            bs_core.LogRecordMeta {
+                timestamp_ns: 1_700_000_000_000_000_000i64
+                service_name: "demo"
+                scope_name: "bloodstream-otel"
+            },
+            "hello spool",
+            ["host.name"],
+            ["node-1"],
+            [],
+            [],
+            [],
+            [],
+        )
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert flush_pending_to_spool(ch_cfg, mut pending, mut scratch, shared_spool, stop_flag, pm)
+        assert pending.is_empty()
+
+        let st_before: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |mut s| { s.stats() })
+        assert st_before.pending_segments == 1u64
+        assert st_before.total_bytes > 0u64
+
+        run_spool_worker(ch_cfg, shared_spool, stop_flag, batcher_done, pm)
+
+        let st_after: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |mut s| { s.stats() })
+        assert st_after.pending_segments == 0u64
+        assert st_after.total_bytes == 0u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        let exported: str = pm.export_prometheus()
+        assert exported.contains("bloodstream_logs_written_records_total{sink=\"clickhouse\"} 1")
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.Spool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move batcher_done)
+    }
+}
+
+test "validate_clickhouse_url rejects loopback without allow_private_ips and embedded userinfo" {
+    let r1: Result<(), ConfigError> = try {
+        validate_clickhouse_url("http://localhost:8123", false)?
+    }
+    assert (r1 is .Err(_))
+
+    let r2: Result<(), ConfigError> = try {
+        validate_clickhouse_url("http://localhost:8123", true)?
+    }
+    assert (r2 is .Ok(_))
+
+    let r3: Result<(), ConfigError> = try {
+        validate_clickhouse_url("https://user:pass@clickhouse.example.com:8443", false)?
+    }
+    assert (r3 is .Err(_))
+}

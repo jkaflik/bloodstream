@@ -891,6 +891,189 @@ pub fn encode_native_batch(
     }
 }
 
+/// Encodes `batch` directly in ClickHouse `Native` (`client_revision = 0`)
+/// wire format for the standard 15-column `otel_logs` v2 schema.
+pub fn encode_native_logs_batch(
+    batch: bs_core.LogBatch,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.rows
+    bh_types.write_varuint(15u64, mut out)
+    bh_types.write_varuint(rows, mut out)
+
+    let pool_len: u64 = batch.strings.len()
+    let remap: Vec<u32> = Vec.with_capacity(pool_len)
+    if rows > 0u64 {
+        let p: u64 = 0u64
+        while p < pool_len {
+            remap.push(NO_LC_REMAP)
+            p += 1u64
+        }
+    }
+    let dict_ids: Vec<u32> = Vec.with_capacity(64u64)
+    let max_lc: u64 = std.num.max<u64>(
+        rows,
+        std.num.max<u64>(
+            batch.res_attr_key_ids.len(),
+            std.num.max<u64>(batch.scope_attr_key_ids.len(), batch.log_attr_key_ids.len()),
+        ),
+    )
+    let col_indices: Vec<u32> = if rows > 0u64 { Vec.with_capacity(max_lc) } else { [] }
+
+    // 1. Timestamp: DateTime64(9)
+    write_native_string("Timestamp", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        bh_types.write_i64_le(batch.timestamps_ns[r], mut out)
+        r += 1u64
+    }
+    // 2. TraceId: String
+    write_native_string_col_from_ids("TraceId", batch.strings, batch.trace_id_ids.view_of(), rows, mut out)
+    // 3. SpanId: String
+    write_native_string_col_from_ids("SpanId", batch.strings, batch.span_id_ids.view_of(), rows, mut out)
+    // 4. TraceFlags: UInt8
+    write_native_string("TraceFlags", mut out)
+    write_native_string("UInt8", mut out)
+    r = 0u64
+    while r < rows {
+        out.push_byte(batch.trace_flags[r])
+        r += 1u64
+    }
+    // 5. SeverityText: LowCardinality(String)
+    write_native_string("SeverityText", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.severity_text_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 6. SeverityNumber: UInt8
+    write_native_string("SeverityNumber", mut out)
+    write_native_string("UInt8", mut out)
+    r = 0u64
+    while r < rows {
+        out.push_byte(batch.severity_numbers[r])
+        r += 1u64
+    }
+    // 7. ServiceName: LowCardinality(String)
+    write_native_string("ServiceName", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.service_name_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 8. Body: String (streamed directly from flat body_bytes without pool interning)
+    write_native_string("Body", mut out)
+    write_native_string("String", mut out)
+    r = 0u64
+    while r < rows {
+        write_native_bytes(batch.body_bytes_at(r), mut out)
+        r += 1u64
+    }
+    // 9. ResourceSchemaUrl: LowCardinality(String)
+    write_native_string("ResourceSchemaUrl", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.resource_schema_url_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 10. ResourceAttributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "ResourceAttributes",
+        batch.strings,
+        rows,
+        batch.res_attr_offsets.view_of(),
+        batch.res_attr_key_ids.view_of(),
+        batch.res_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut col_indices,
+        mut out,
+    )
+    // 11. ScopeSchemaUrl: LowCardinality(String)
+    write_native_string("ScopeSchemaUrl", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.scope_schema_url_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 12. ScopeName: String
+    write_native_string_col_from_ids("ScopeName", batch.strings, batch.scope_name_ids.view_of(), rows, mut out)
+    // 13. ScopeVersion: LowCardinality(String)
+    write_native_string("ScopeVersion", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            batch.strings,
+            batch.scope_version_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut col_indices,
+            mut out,
+        )
+    }
+    // 14. ScopeAttributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "ScopeAttributes",
+        batch.strings,
+        rows,
+        batch.scope_attr_offsets.view_of(),
+        batch.scope_attr_key_ids.view_of(),
+        batch.scope_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut col_indices,
+        mut out,
+    )
+    // 15. LogAttributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "LogAttributes",
+        batch.strings,
+        rows,
+        batch.log_attr_offsets.view_of(),
+        batch.log_attr_key_ids.view_of(),
+        batch.log_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut col_indices,
+        mut out,
+    )
+}
+
 // ---------------------------------------------------------------------------
 // ClickHouse `RowBinary` encoder.
 // ---------------------------------------------------------------------------
@@ -1050,14 +1233,14 @@ priv fn wire_format_name(format: WireFormat) -> str {
     }
 }
 
-/// Builds the ClickHouse HTTP `INSERT` URL with the URL-encoded SQL query and
-/// insert/compression options.
-pub fn build_insert_url(cfg: ClickHouseConfig) -> str {
+priv fn build_insert_url_with_cols(cfg: ClickHouseConfig, cols: str) -> str {
     let sql: str = "INSERT INTO "
     sql.push(cfg.database)
     sql.push(".")
     sql.push(cfg.table)
-    sql.push(" (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags) FORMAT ")
+    sql.push(" ")
+    sql.push(cols)
+    sql.push(" FORMAT ")
     sql.push(wire_format_name(cfg.format))
 
     let encoded_query: str = ""
@@ -1085,6 +1268,23 @@ pub fn build_insert_url(cfg: ClickHouseConfig) -> str {
         url.push("&decompress=1")
     }
     url
+}
+
+/// Builds the ClickHouse HTTP `INSERT` URL for `otel_metrics_gauge`.
+pub fn build_insert_url(cfg: ClickHouseConfig) -> str {
+    build_insert_url_with_cols(
+        cfg,
+        "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags)",
+    )
+}
+
+/// Builds the ClickHouse HTTP `INSERT` URL for `otel_logs` (15 columns;
+/// `TimestampTime` is populated by ClickHouse via `DEFAULT toDateTime(Timestamp)`).
+pub fn build_logs_insert_url(cfg: ClickHouseConfig) -> str {
+    build_insert_url_with_cols(
+        cfg,
+        "(Timestamp, TraceId, SpanId, TraceFlags, SeverityText, SeverityNumber, ServiceName, Body, ResourceSchemaUrl, ResourceAttributes, ScopeSchemaUrl, ScopeName, ScopeVersion, ScopeAttributes, LogAttributes)",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,4 +1563,94 @@ pub fn send_batch_owned(
     let samples: u64 = batch.len()
     let payload: Vec<u8> = encode_owned_payload(cfg, move batch)?
     send_compressed(cfg, samples, move payload)?
+}
+
+/// Encodes and compresses a `LogBatch` in ClickHouse `Native` format using
+/// caller-owned reusable `scratch`, returning an exact-sized compressed payload.
+pub fn encode_and_compress_logs_with_buf(
+    cfg: ClickHouseConfig,
+    batch: bs_core.LogBatch,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+    scratch.clear()
+    let want: u64 = std.u64.saturating_add(batch.expanded_bytes(), 512u64)
+    if scratch.cap() < want {
+        scratch.grow(want)
+    }
+    encode_native_logs_batch(batch, mut scratch)
+    compress_payload(scratch.view_of(), cfg.compression)?
+}
+
+/// Sends a pre-encoded, pre-compressed `otel_logs` payload to ClickHouse.
+pub fn send_compressed_logs(
+    cfg: ClickHouseConfig,
+    records: u64,
+    move payload: Vec<u8>,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    if records == 0u64 {
+        return bs_core.WriteStats { samples: 0u64, bytes_sent: 0u64 }
+    }
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+    let payload_len: u64 = payload.len()
+    let url: str = build_logs_insert_url(cfg)
+    let req: http.ClientRequest = build_request(cfg, url, move payload)?
+    let sched: schedule.Schedule = retry_schedule(cfg)
+    let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(records, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
+    let outcome: Result<bool, bs_core.SinkError> = schedule.retry_with(
+        sched,
+        jitter_seed,
+        |_attempt: u64| -> Result<bool, bs_core.SinkError> {
+            attempt_send(req)
+        },
+        |err: bs_core.SinkError| -> bool {
+            err.kind == bs_core.SinkErrorKind.Retryable
+        },
+        |_err: bs_core.SinkError| -> Option<u64> {
+            Option.None
+        },
+    )
+    match outcome {
+        .Ok(_) => bs_core.WriteStats { samples: records, bytes_sent: payload_len },
+        .Err(err) => fail err,
+    }
+}
+
+/// Sends a pre-compressed `otel_logs` payload using an explicit compression
+/// override (so replayed spool segments always match their recorded encoding).
+pub fn send_compressed_logs_as(
+    cfg: ClickHouseConfig,
+    records: u64,
+    compression: Compression,
+    move payload: Vec<u8>,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    let eff: ClickHouseConfig = ClickHouseConfig {
+        url: cfg.url.clone()
+        database: cfg.database.clone()
+        table: cfg.table.clone()
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        scope_name: cfg.scope_name.clone()
+        scope_version: cfg.scope_version.clone()
+        format: cfg.format
+        compression: compression
+        async_insert: cfg.async_insert
+        wait_for_async_insert: cfg.wait_for_async_insert
+        timeout_ms: cfg.timeout_ms
+        allow_private_ips: cfg.allow_private_ips
+        retry_max_attempts: cfg.retry_max_attempts
+        retry_initial_ms: cfg.retry_initial_ms
+        retry_max_ms: cfg.retry_max_ms
+    }
+    send_compressed_logs(eff, records, move payload)?
 }

@@ -1043,3 +1043,77 @@ test "send_batch sends RowBinary with Lz4 framing and no Content-Encoding" {
         assert raw.view_of() == expected.view_of()
     }
 }
+
+test "encode_native_logs_batch and send_compressed_logs emit valid 15-column otel_logs Native payload" {
+    let batch: bs_core.LogBatch = bs_core.LogBatch.new()
+    batch.push_log(
+        bs_core.LogRecordMeta {
+            timestamp_ns: 1_700_000_000_500_000_000i64
+            severity_text: "INFO"
+            severity_number: 9u8
+            service_name: "argocd"
+            scope_name: "bloodstream-otel"
+            scope_version: "0.1.0"
+        },
+        "reconciling application",
+        ["host.name", "service.name"],
+        ["node-1", "argocd"],
+        [],
+        [],
+        ["log.iostream"],
+        ["stdout"],
+    )
+    batch.push_log(
+        bs_core.LogRecordMeta {
+            timestamp_ns: 1_700_000_001_000_000_000i64
+            service_name: "node-journal"
+            scope_name: "bloodstream-otel"
+            scope_version: "0.1.0"
+        },
+        "{\"MESSAGE\":\"systemd started\"}",
+        ["host.name", "service.name"],
+        ["node-1", "node-journal"],
+        [],
+        [],
+        [],
+        [],
+    )
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg: ClickHouseConfig = ClickHouseConfig {
+            table: "otel_logs"
+            username: "otel"
+            password: "secret"
+        }
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let payload: Vec<u8> = encode_and_compress_logs_with_buf(cfg, batch, mut scratch)?
+        let stats: bs_core.WriteStats = send_compressed_logs(cfg, batch.len(), move payload)?
+        assert stats.samples == 2u64
+        assert stats.bytes_sent > 0u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let req: http.ClientRequest = sent[0u64].clone()
+        assert req.url.contains("otel_logs")
+        assert req.url.contains("Timestamp")
+        assert req.url.contains("LogAttributes")
+        assert !req.url.contains("TimestampTime")
+
+        let body: Vec<u8> = request_body_bytes(req)
+        let raw: Vec<u8> = std.compress.zstd.decompress(body.view_of(), 4_194_304u64)?
+        // 15 columns, 2 rows, column 1 name "Timestamp" (len 9)
+        assert raw[0u64] == 15u8
+        assert raw[1u64] == 2u8
+        assert raw[2u64] == 9u8
+        // Verify ScopeVersion column header declares LowCardinality(String) matching otel_logs v2 DDL.
+        let wire_text: str = std.text.from_utf8_lossy(raw.view_of())
+        assert wire_text.contains("Timestamp")
+        assert wire_text.contains("DateTime64(9)")
+        assert wire_text.contains("SeverityText")
+        assert wire_text.contains("ServiceName")
+        assert wire_text.contains("ScopeVersion\u{0016}LowCardinality(String)")
+        assert wire_text.contains("ResourceAttributes")
+        assert wire_text.contains("LogAttributes")
+    }
+}
