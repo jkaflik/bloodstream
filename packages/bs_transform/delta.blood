@@ -1,0 +1,717 @@
+/// Stateful cumulative-to-delta converter for OTLP `Sum` metrics.
+///
+/// Tracks per-series state keyed by canonical `(metric_name, service_name, scope_name,
+/// scope_version, sorted resource attrs, sorted scope attrs, sorted datapoint attrs)`
+/// inside a bounded HashDoS-resistant `std.SecureMap`.
+/// Preserves exact `Int64` arithmetic for values above `2^53`, handles counter resets
+/// and out-of-order timestamps, and supports lossless checkpoint serialization without
+/// requiring filesystem capabilities.
+namespace bs_transform
+
+/// Default SipHash key used when callers construct a converter with `DeltaConverter.new`.
+const DEFAULT_SIP_KEY_BYTES: [u8; 16] = [
+    0x62u8, 0x73u8, 0x5fu8, 0x74u8, 0x72u8, 0x61u8, 0x6eu8, 0x73u8,
+    0x66u8, 0x6fu8, 0x72u8, 0x6du8, 0x64u8, 0x65u8, 0x6cu8, 0x74u8,
+]
+
+/// Header line emitted by `DeltaConverter.snapshot_state`.
+const SNAPSHOT_HEADER: str = "BSD1"
+
+/// IEEE-754 binary64 exponent mask used to detect `NaN` and `Inf` values.
+const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000u64
+
+/// Upper bound for accepted snapshot timestamps (`std.i64.MAX / 2`).
+const SNAPSHOT_MAX_TIME_NS: i64 = 4_611_686_018_427_387_903i64
+
+/// Upper bound for accepted snapshot insertion orders (`1u64 << 60u64`).
+const SNAPSHOT_MAX_ORDER: u64 = 1_152_921_504_606_846_976u64
+
+/// Controls whether the first observation of a cumulative series is emitted as a delta.
+@derive(Copy, Eq, Show)
+pub enum InitialValueMode {
+    Auto
+    Drop
+    Keep
+}
+
+/// Configuration for stateful cumulative-to-delta conversion on `Sum` metrics.
+pub struct DeltaConfig {
+    pub enabled: bool = false
+    pub metrics: Vec<str> = []
+    pub initial_value: InitialValueMode = InitialValueMode.Auto
+    pub max_series: u64 = 100_000u64
+    pub stale_ttl_ns: u64 = 3_600_000_000_000u64
+}
+
+/// Stored last observation for one cumulative metric series.
+@derive(Copy, Eq)
+priv struct SeriesState {
+    last_time_ns: i64
+    start_time_ns: i64
+    value_kind: bs_core.NumberValueKind
+    last_i64: i64
+    last_f64: f64
+    last_seen_order: u64
+}
+
+/// Staged delta converter mutations computed by `convert_batch_staged` and
+/// committed atomically via `apply_patch` once downstream spooling succeeds.
+pub struct DeltaPatch {
+    priv updates: Vec<(str, SeriesState)>
+    priv max_seen_time_ns: i64
+    priv next_order: u64
+}
+
+/// Returns `true` when `p` contains no series state updates to apply.
+pub fn DeltaPatch.is_empty(p: DeltaPatch) -> bool {
+    p.updates.is_empty()
+}
+
+/// Canonical `(key, value)` pair used when sorting attributes into a series key.
+priv struct AttrPair {
+    key: str
+    val: str
+}
+
+/// Stateful converter transforming cumulative `Sum` datapoints into delta `Sum` datapoints.
+pub struct DeltaConverter {
+    priv cfg: DeltaConfig
+    priv series: std.SecureMap<str, SeriesState>
+    priv next_order: u64
+    priv max_seen_time_ns: i64
+}
+
+/// Creates a new `DeltaConverter` with the default keyed `std.SecureMap`.
+pub fn DeltaConverter.new(cfg: DeltaConfig) -> DeltaConverter {
+    DeltaConverter.with_key(cfg, std.crypto.SipKey.from_bytes(DEFAULT_SIP_KEY_BYTES))
+}
+
+priv fn clone_delta_config(cfg: DeltaConfig) -> DeltaConfig {
+    DeltaConfig {
+        enabled: cfg.enabled
+        metrics: clone_str_vec(cfg.metrics.view_of())
+        initial_value: cfg.initial_value
+        max_series: cfg.max_series
+        stale_ttl_ns: cfg.stale_ttl_ns
+    }
+}
+
+/// Creates a new `DeltaConverter` using a caller-supplied SipHash key.
+pub fn DeltaConverter.with_key(cfg: DeltaConfig, key: std.crypto.SipKey) -> DeltaConverter {
+    DeltaConverter {
+        cfg: clone_delta_config(cfg)
+        series: std.SecureMap.with_key<str, SeriesState>(key)
+        next_order: 1u64
+        max_seen_time_ns: std.i64.MIN
+    }
+}
+
+/// Returns the number of series currently tracked in state.
+pub fn DeltaConverter.series_count(dc: DeltaConverter) -> u64 {
+    dc.series.len()
+}
+
+priv fn should_convert_row(cfg: DeltaConfig, src: bs_core.MetricBatch, row: u64) -> bool {
+    if src.kinds[row] != bs_core.MetricKind.Sum {
+        return false
+    }
+    if src.temporalities[row] != bs_core.Temporality.Cumulative {
+        return false
+    }
+    if cfg.metrics.is_empty() {
+        return true
+    }
+    let name: str = src.metric_name(row)
+    let i: u64 = 0u64
+    while i < cfg.metrics.len() {
+        if name == cfg.metrics[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn collect_sorted_attrs(
+    pool: bs_core.StringPool,
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    row: u64,
+    mut out: Vec<AttrPair>,
+) {
+    out.clear()
+    if row >= offsets.len() {
+        return
+    }
+    let start: u64 = if row == 0u64 { 0u64 } else { offsets[row - 1u64].to_u64() }
+    let end: u64 = offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        out.push(AttrPair {
+            key: pool.get_str(key_ids[i])
+            val: pool.get_str(val_ids[i])
+        })
+        i += 1u64
+    }
+    out.sort_by({ a, b =>
+        let kc: Ordering = std.text.cmp(a.key, b.key)
+        match kc {
+            .Equal => std.text.cmp(a.val, b.val)
+            _ => kc
+        }
+    })
+}
+
+priv fn push_len_prefixed(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64(s.len())
+    buf.push_byte(':')
+    buf.push_str(s)
+    buf.push_byte(';')
+}
+
+priv fn push_attr_section(mut buf: std.bytes.Bytes, pairs: [AttrPair]) {
+    buf.push_u64(pairs.len())
+    buf.push_byte('[')
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        push_len_prefixed(mut buf, pairs[i].key)
+        push_len_prefixed(mut buf, pairs[i].val)
+        i += 1u64
+    }
+    buf.push_byte(']')
+}
+
+priv fn build_series_key(
+    src: bs_core.MetricBatch,
+    row: u64,
+    mut key_buf: std.bytes.Bytes,
+    mut scratch: Vec<AttrPair>,
+) -> str {
+    key_buf.clear()
+    push_len_prefixed(mut key_buf, src.metric_name(row))
+    push_len_prefixed(mut key_buf, src.service_name(row))
+    push_len_prefixed(mut key_buf, src.scope_name(row))
+    push_len_prefixed(mut key_buf, src.scope_version(row))
+    collect_sorted_attrs(
+        src.strings,
+        src.res_attr_offsets.view_of(),
+        src.res_attr_key_ids.view_of(),
+        src.res_attr_val_ids.view_of(),
+        row,
+        mut scratch,
+    )
+    push_attr_section(mut key_buf, scratch.view_of())
+    collect_sorted_attrs(
+        src.strings,
+        src.scope_attr_offsets.view_of(),
+        src.scope_attr_key_ids.view_of(),
+        src.scope_attr_val_ids.view_of(),
+        row,
+        mut scratch,
+    )
+    push_attr_section(mut key_buf, scratch.view_of())
+    collect_sorted_attrs(
+        src.strings,
+        src.attr_offsets.view_of(),
+        src.attr_key_ids.view_of(),
+        src.attr_val_ids.view_of(),
+        row,
+        mut scratch,
+    )
+    push_attr_section(mut key_buf, scratch.view_of())
+    key_buf.to_str() ?? ""
+}
+
+priv fn is_entry_stale(last_time_ns: i64, now_ns: i64, stale_ttl_ns: u64) -> bool {
+    if now_ns <= last_time_ns {
+        return false
+    }
+    let age_u64: u64 = std.i64.cast_unsigned(std.i64.wrapping_sub(now_ns, last_time_ns))
+    age_u64 > stale_ttl_ns
+}
+
+priv fn evict_oldest_batch(mut dc: DeltaConverter, batch: u64) {
+    let vals: [SeriesState] = dc.series.values_view()
+    let n: u64 = vals.len()
+    if n == 0u64 {
+        return
+    }
+    let drop_count: u64 = std.num.min<u64>(batch, n)
+    let orders: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        orders.push(vals[i].last_seen_order)
+        i += 1u64
+    }
+    orders.sort_by({ a, b =>
+        if a < b {
+            .Less
+        } else if a > b {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let drop_idx: u64 = drop_count - 1u64
+    let cutoff: u64 = orders[drop_idx]
+    let has_strict_boundary: bool = drop_idx + 1u64 < n && orders[drop_idx + 1u64] > cutoff
+    if has_strict_boundary {
+        dc.series.retain({ _, st =>
+            st.last_seen_order > cutoff
+        })
+        return
+    }
+    let keys: [str] = dc.series.keys_view()
+    let victims: Vec<str> = Vec.with_capacity(drop_count)
+    let k: u64 = 0u64
+    while k < n && victims.len() < drop_count {
+        if vals[k].last_seen_order <= cutoff {
+            victims.push(keys[k].clone())
+        }
+        k += 1u64
+    }
+    let v: u64 = 0u64
+    while v < victims.len() {
+        let _ = dc.series.remove(victims[v])
+        v += 1u64
+    }
+}
+
+priv fn evict_if_full(mut dc: DeltaConverter, now_ns: i64) {
+    if dc.series.len() < dc.cfg.max_series {
+        return
+    }
+    let ref_now: i64 = std.num.max<i64>(now_ns, dc.max_seen_time_ns)
+    let ttl: u64 = dc.cfg.stale_ttl_ns
+    dc.series.retain({ _, st =>
+        !is_entry_stale(st.last_time_ns, ref_now, ttl)
+    })
+    if dc.series.len() < dc.cfg.max_series {
+        return
+    }
+    let batch: u64 = std.num.max<u64>(1u64, dc.cfg.max_series / 10u64)
+    evict_oldest_batch(mut dc, batch)
+}
+
+priv fn recompute_next_order(mut dc: DeltaConverter) {
+    let max_order: u64 = 0u64
+    let vals: [SeriesState] = dc.series.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i].last_seen_order > max_order {
+            max_order = vals[i].last_seen_order
+        }
+        i += 1u64
+    }
+    dc.next_order = std.u64.saturating_add(max_order, 1u64)
+}
+
+priv fn record_max_time(mut dc: DeltaConverter, time_ns: i64) {
+    if time_ns > dc.max_seen_time_ns {
+        dc.max_seen_time_ns = time_ns
+    }
+}
+
+priv fn is_finite_f64(v: f64) -> bool {
+    (std.f64.to_bits(v) & F64_EXP_MASK) != F64_EXP_MASK
+}
+
+priv fn i64_sub_overflows(curr: i64, prev: i64) -> bool {
+    (prev < 0i64 && curr > std.i64.MAX + prev)
+        || (prev > 0i64 && curr < std.i64.MIN + prev)
+}
+
+priv fn is_start_time_reset(curr_start: i64, prev_start: i64) -> bool {
+    prev_start > 0i64 && curr_start > prev_start
+}
+
+priv fn emit_delta_row(
+    src: bs_core.MetricBatch,
+    row: u64,
+    start_time_ns: i64,
+    value_kind: bs_core.NumberValueKind,
+    val_i64: i64,
+    val_f64: f64,
+    mut dst: bs_core.MetricBatch,
+) {
+    src.copy_row_into(row, mut dst)
+    let out_idx: u64 = dst.rows - 1u64
+    dst.temporalities[out_idx] = bs_core.Temporality.Delta
+    dst.start_time_ns[out_idx] = start_time_ns
+    dst.value_kinds[out_idx] = value_kind
+    match value_kind {
+        .Int64 => {
+            dst.values_i64[out_idx] = val_i64
+            dst.values_f64[out_idx] = val_i64.to_f64()
+        }
+        .Float64 => {
+            dst.values_f64[out_idx] = val_f64
+            dst.values_i64[out_idx] = 0i64
+        }
+    }
+}
+
+priv fn is_counter_reset_i64(
+    curr_val: i64,
+    prev_val: i64,
+    curr_start: i64,
+    prev_start: i64,
+    is_monotonic: bool,
+) -> bool {
+    if is_start_time_reset(curr_start, prev_start) {
+        return true
+    }
+    is_monotonic && curr_val < prev_val
+}
+
+priv fn is_counter_reset_f64(
+    curr_val: f64,
+    prev_val: f64,
+    curr_start: i64,
+    prev_start: i64,
+    is_monotonic: bool,
+) -> bool {
+    if is_start_time_reset(curr_start, prev_start) {
+        return true
+    }
+    is_monotonic && curr_val < prev_val
+}
+
+priv fn should_emit_first(mode: InitialValueMode, start_time_ns: i64, time_ns: i64) -> bool {
+    match mode {
+        .Drop => false
+        .Keep => true
+        .Auto => start_time_ns > 0i64 && start_time_ns < time_ns
+    }
+}
+
+priv fn convert_cumulative_row_staged(
+    dc: DeltaConverter,
+    src: bs_core.MetricBatch,
+    row: u64,
+    mut overlay: Map<str, SeriesState>,
+    mut next_order: u64,
+    mut max_seen_time_ns: i64,
+    mut key_buf: std.bytes.Bytes,
+    mut scratch: Vec<AttrPair>,
+    mut dst: bs_core.MetricBatch,
+) {
+    if (src.flags[row] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32 {
+        return
+    }
+    let curr_kind: bs_core.NumberValueKind = src.value_kinds[row]
+    let curr_f64: f64 = src.values_f64[row]
+    if curr_kind == .Float64 && !is_finite_f64(curr_f64) {
+        return
+    }
+    let curr_time: i64 = src.time_ns[row]
+    let curr_start: i64 = src.start_time_ns[row]
+    let curr_i64: i64 = src.values_i64[row]
+    let is_monotonic: bool = src.is_monotonic[row] != 0u8
+    let key: str = build_series_key(src, row, mut key_buf, mut scratch)
+    if curr_time > max_seen_time_ns {
+        max_seen_time_ns = curr_time
+    }
+
+    let ov_idx: Option<u64> = overlay.index_of_str_opt(key)
+    let prev_opt: Option<SeriesState> = match ov_idx {
+        .Some(idx) => .Some(overlay.values_view()[idx]),
+        .None => match dc.series.index_of_str_opt(key) {
+            .Some(didx) => .Some(dc.series.values_view()[didx]),
+            .None => .None,
+        },
+    }
+    match prev_opt {
+        .None => {
+            if dc.cfg.max_series == 0u64 {
+                if should_emit_first(dc.cfg.initial_value, curr_start, curr_time) {
+                    emit_delta_row(src, row, curr_start, curr_kind, curr_i64, curr_f64, mut dst)
+                }
+                return
+            }
+            let ord: u64 = next_order
+            next_order = std.u64.saturating_add(next_order, 1u64)
+            let st: SeriesState = SeriesState {
+                last_time_ns: curr_time
+                start_time_ns: curr_start
+                value_kind: curr_kind
+                last_i64: curr_i64
+                last_f64: curr_f64
+                last_seen_order: ord
+            }
+            overlay.insert(move key, move st)
+            if should_emit_first(dc.cfg.initial_value, curr_start, curr_time) {
+                emit_delta_row(src, row, curr_start, curr_kind, curr_i64, curr_f64, mut dst)
+            }
+        }
+        .Some(prev) => {
+            if curr_time <= prev.last_time_ns {
+                return
+            }
+            let ord: u64 = next_order
+            next_order = std.u64.saturating_add(next_order, 1u64)
+            let next_state: SeriesState = SeriesState {
+                last_time_ns: curr_time
+                start_time_ns: curr_start
+                value_kind: curr_kind
+                last_i64: curr_i64
+                last_f64: curr_f64
+                last_seen_order: ord
+            }
+            match ov_idx {
+                .Some(idx) => {
+                    overlay.with_value_mut(idx, { mut slot =>
+                        slot = next_state
+                    })
+                }
+                .None => {
+                    overlay.insert(move key, move next_state)
+                }
+            }
+            if curr_kind == .Int64 && prev.value_kind == .Int64 {
+                if is_counter_reset_i64(curr_i64, prev.last_i64, curr_start, prev.start_time_ns, is_monotonic) {
+                    emit_delta_row(src, row, curr_start, .Int64, curr_i64, 0.0, mut dst)
+                } else if i64_sub_overflows(curr_i64, prev.last_i64) {
+                    let delta_f64: f64 = curr_i64.to_f64() - prev.last_i64.to_f64()
+                    emit_delta_row(src, row, prev.last_time_ns, .Float64, 0i64, delta_f64, mut dst)
+                } else {
+                    let delta_i64: i64 = curr_i64 - prev.last_i64
+                    emit_delta_row(src, row, prev.last_time_ns, .Int64, delta_i64, 0.0, mut dst)
+                }
+            } else {
+                let curr_val_f: f64 = if curr_kind == .Int64 { curr_i64.to_f64() } else { curr_f64 }
+                let prev_val_f: f64 = if prev.value_kind == .Int64 { prev.last_i64.to_f64() } else { prev.last_f64 }
+                if is_counter_reset_f64(curr_val_f, prev_val_f, curr_start, prev.start_time_ns, is_monotonic) {
+                    emit_delta_row(src, row, curr_start, .Float64, 0i64, curr_val_f, mut dst)
+                } else {
+                    let delta_f64: f64 = curr_val_f - prev_val_f
+                    emit_delta_row(src, row, prev.last_time_ns, .Float64, 0i64, delta_f64, mut dst)
+                }
+            }
+        }
+    }
+}
+
+/// Converts matching cumulative `Sum` rows in `src` to delta rows without
+/// mutating `dc`, returning the converted batch and a `DeltaPatch` containing
+/// the final per-key updates (O(batch_rows)). Call `apply_patch` only after
+/// downstream persistence succeeds.
+pub fn DeltaConverter.convert_batch_staged(
+    dc: DeltaConverter,
+    src: bs_core.MetricBatch,
+) -> (bs_core.MetricBatch, DeltaPatch) {
+    let dst: bs_core.MetricBatch = bs_core.MetricBatch.with_capacity(src.rows)
+    if !dc.cfg.enabled {
+        dst.append_from(src)
+        dst.freeze()
+        return (dst, DeltaPatch {
+            updates: []
+            max_seen_time_ns: dc.max_seen_time_ns
+            next_order: dc.next_order
+        })
+    }
+    let overlay: Map<str, SeriesState> = Map.new()
+    let next_order: u64 = dc.next_order
+    let max_seen_time_ns: i64 = dc.max_seen_time_ns
+    let key_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let scratch: Vec<AttrPair> = Vec.with_capacity(8u64)
+    let row: u64 = 0u64
+    while row < src.rows {
+        if should_convert_row(dc.cfg, src, row) {
+            convert_cumulative_row_staged(
+                dc,
+                src,
+                row,
+                mut overlay,
+                mut next_order,
+                mut max_seen_time_ns,
+                mut key_buf,
+                mut scratch,
+                mut dst,
+            )
+        } else {
+            src.copy_row_into(row, mut dst)
+        }
+        row += 1u64
+    }
+    dst.freeze()
+    let ov_keys: [str] = overlay.keys_view()
+    let ov_vals: [SeriesState] = overlay.values_view()
+    let updates: Vec<(str, SeriesState)> = Vec.with_capacity(ov_keys.len())
+    let i: u64 = 0u64
+    while i < ov_keys.len() {
+        updates.push((ov_keys[i].clone(), ov_vals[i]))
+        i += 1u64
+    }
+    (dst, DeltaPatch {
+        updates: updates
+        max_seen_time_ns: max_seen_time_ns
+        next_order: next_order
+    })
+}
+
+/// Applies a staged `DeltaPatch` to `dc`, updating timestamps, insertion order,
+/// and series entries (evicting when inserting a new key into a full map).
+pub fn DeltaConverter.apply_patch(mut dc: DeltaConverter, patch: DeltaPatch) {
+    if patch.max_seen_time_ns > dc.max_seen_time_ns {
+        dc.max_seen_time_ns = patch.max_seen_time_ns
+    }
+    if patch.next_order > dc.next_order {
+        dc.next_order = patch.next_order
+    }
+    if dc.cfg.max_series == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < patch.updates.len() {
+        let (key, st) = patch.updates[i]
+        match dc.series.index_of_str_opt(key) {
+            .Some(idx) => {
+                dc.series.with_value_mut(idx, { mut slot =>
+                    slot = st
+                })
+            }
+            .None => {
+                evict_if_full(mut dc, st.last_time_ns)
+                dc.series.insert(key.clone(), st)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Converts matching cumulative `Sum` rows in `src` to delta rows, passing all other rows through unchanged.
+pub fn DeltaConverter.convert_batch(mut dc: DeltaConverter, src: bs_core.MetricBatch) -> bs_core.MetricBatch {
+    let (dst, patch) = dc.convert_batch_staged(src)
+    dc.apply_patch(patch)
+    dst
+}
+
+/// Serializes all tracked series state to a lossless text snapshot suitable for atomic persistence.
+pub fn DeltaConverter.snapshot_state(dc: DeltaConverter) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_mul(dc.series.len(), 64u64))
+    out.push_str(SNAPSHOT_HEADER)
+    out.push_byte('\n')
+    let keys: [str] = dc.series.keys_view()
+    let vals: [SeriesState] = dc.series.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key_bytes: Vec<u8> = std.bytes.of_str(keys[i])
+        let key_hex: str = std.text.to_hex(key_bytes)
+        let st: SeriesState = vals[i]
+        out.push_str(key_hex)
+        out.push_byte('\t')
+        out.push_i64(st.last_time_ns)
+        out.push_byte('\t')
+        out.push_i64(st.start_time_ns)
+        out.push_byte('\t')
+        match st.value_kind {
+            .Int64 => {
+                out.push_byte('i')
+                out.push_byte('\t')
+                out.push_i64(st.last_i64)
+            }
+            .Float64 => {
+                out.push_byte('f')
+                out.push_byte('\t')
+                out.push_u64(std.f64.to_bits(st.last_f64))
+            }
+        }
+        out.push_byte('\t')
+        out.push_u64(st.last_seen_order)
+        out.push_byte('\n')
+        i += 1u64
+    }
+    out.to_str() ?? SNAPSHOT_HEADER
+}
+
+priv fn parse_snapshot_line(line: str) -> Option<(str, SeriesState)> {
+    let parts: Vec<str> = line.split("\t")
+    if parts.len() != 6u64 {
+        return .None
+    }
+    let key_bytes: Vec<u8> = (try std.text.from_hex(parts[0u64])).ok() ?? return .None
+    let key: str = (try std.text.from_utf8(key_bytes)).ok() ?? return .None
+    let last_time_ns: i64 = (try std.num.parse_i64(parts[1u64])).ok() ?? return .None
+    if last_time_ns <= 0i64 || last_time_ns >= SNAPSHOT_MAX_TIME_NS {
+        return .None
+    }
+    let start_time_ns: i64 = (try std.num.parse_i64(parts[2u64])).ok() ?? return .None
+    let order: u64 = (try std.num.parse_u64(parts[5u64])).ok() ?? return .None
+    if order >= SNAPSHOT_MAX_ORDER {
+        return .None
+    }
+    let kind_s: str = parts[3u64]
+    if kind_s == "i" {
+        let val_i64: i64 = (try std.num.parse_i64(parts[4u64])).ok() ?? return .None
+        .Some((key, SeriesState {
+            last_time_ns: last_time_ns
+            start_time_ns: start_time_ns
+            value_kind: .Int64
+            last_i64: val_i64
+            last_f64: val_i64.to_f64()
+            last_seen_order: order
+        }))
+    } else if kind_s == "f" {
+        let bits: u64 = (try std.num.parse_u64(parts[4u64])).ok() ?? return .None
+        let val_f64: f64 = std.f64.from_bits(bits)
+        if !is_finite_f64(val_f64) {
+            return .None
+        }
+        .Some((key, SeriesState {
+            last_time_ns: last_time_ns
+            start_time_ns: start_time_ns
+            value_kind: .Float64
+            last_i64: 0i64
+            last_f64: val_f64
+            last_seen_order: order
+        }))
+    } else {
+        .None
+    }
+}
+
+/// Restores series state from a text snapshot produced by `snapshot_state`.
+/// Requires the first non-empty line to be `BSD1`; returns `0` if missing.
+/// Returns the number of restored series entries; malformed or out-of-range lines are ignored.
+pub fn DeltaConverter.restore_state(mut dc: DeltaConverter, data: str) -> u64 {
+    if dc.cfg.max_series == 0u64 {
+        return 0u64
+    }
+    let lines: Vec<str> = data.lines()
+    let saw_header: bool = false
+    let restored: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        i += 1u64
+        if line.is_empty() {
+            continue
+        }
+        if !saw_header {
+            if line != SNAPSHOT_HEADER {
+                return 0u64
+            }
+            saw_header = true
+            continue
+        }
+        if line == SNAPSHOT_HEADER {
+            continue
+        }
+        if restored >= dc.cfg.max_series {
+            break
+        }
+        let .Some((key, st)) = parse_snapshot_line(line) else {
+            continue
+        }
+        if !dc.series.contains_str(key) && dc.series.len() >= dc.cfg.max_series {
+            continue
+        }
+        record_max_time(mut dc, st.last_time_ns)
+        dc.series.insert(move key, move st)
+        restored += 1u64
+    }
+    recompute_next_order(mut dc)
+    restored
+}

@@ -1,0 +1,1138 @@
+/// End-to-end and unit tests for `bloodstream-metrics`: TOML config parsing,
+/// HTTP handler dispatch (`/healthz`, `/readyz`, `/metrics`, `/v1/metrics` with
+/// raw/gzip/zstd), default typed OTel multi-route delivery, custom pipeline
+/// transform + stateful delta + projection, and spool/delta crash recovery.
+namespace bloodstream_metrics
+
+priv fn kv_string(key: str, val: str) -> Vec<u8> {
+    let av = proto.Writer.new()
+    av.string(1u32, val)
+    let kv = proto.Writer.new()
+    kv.string(1u32, key)
+    kv.message(2u32, av.finish().view_of())
+    kv.finish()
+}
+
+priv fn make_all_kinds_otlp_payload() -> Vec<u8> {
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_string("service.name", "demo-api").view_of())
+
+    // Gauge
+    let g_dp = proto.Writer.new()
+    g_dp.fixed64(3u32, 1_700_000_001_000_000_000u64)
+    g_dp.present_double(4u32, 42.5)
+    let g_w = proto.Writer.new()
+    g_w.message(1u32, g_dp.finish().view_of())
+    let m_gauge = proto.Writer.new()
+    m_gauge.string(1u32, "cpu.usage")
+    m_gauge.message(5u32, g_w.finish().view_of())
+
+    // Sum
+    let s_dp = proto.Writer.new()
+    s_dp.fixed64(3u32, 1_700_000_002_000_000_000u64)
+    s_dp.present_sfixed64(6u32, 10i64)
+    let s_w = proto.Writer.new()
+    s_w.message(1u32, s_dp.finish().view_of())
+    s_w.enum_i32(2u32, 1i32) // Delta
+    s_w.bool(3u32, true)
+    let m_sum = proto.Writer.new()
+    m_sum.string(1u32, "http.requests")
+    m_sum.message(7u32, s_w.finish().view_of())
+
+    // Histogram
+    let h_dp = proto.Writer.new()
+    h_dp.fixed64(3u32, 1_700_000_003_000_000_000u64)
+    h_dp.fixed64(4u32, 3u64)
+    h_dp.present_double(5u32, 25.0)
+    h_dp.packed_fixed64(6u32, [1u64, 2u64])
+    h_dp.packed_double(7u32, [10.0])
+    let h_w = proto.Writer.new()
+    h_w.message(1u32, h_dp.finish().view_of())
+    h_w.enum_i32(2u32, 1i32)
+    let m_hist = proto.Writer.new()
+    m_hist.string(1u32, "http.latency")
+    m_hist.message(9u32, h_w.finish().view_of())
+
+    // Summary
+    let q50 = proto.Writer.new()
+    q50.present_double(1u32, 0.5)
+    q50.present_double(2u32, 15.0)
+    let su_dp = proto.Writer.new()
+    su_dp.fixed64(3u32, 1_700_000_004_000_000_000u64)
+    su_dp.fixed64(4u32, 5u64)
+    su_dp.present_double(5u32, 75.0)
+    su_dp.message(6u32, q50.finish().view_of())
+    let su_w = proto.Writer.new()
+    su_w.message(1u32, su_dp.finish().view_of())
+    let m_sumy = proto.Writer.new()
+    m_sumy.string(1u32, "rpc.duration")
+    m_sumy.message(11u32, su_w.finish().view_of())
+
+    let sm_w = proto.Writer.new()
+    sm_w.message(2u32, m_gauge.finish().view_of())
+    sm_w.message(2u32, m_sum.finish().view_of())
+    sm_w.message(2u32, m_hist.finish().view_of())
+    sm_w.message(2u32, m_sumy.finish().view_of())
+
+    let rm_w = proto.Writer.new()
+    rm_w.message(1u32, res_w.finish().view_of())
+    rm_w.message(2u32, sm_w.finish().view_of())
+
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rm_w.finish().view_of())
+    req_w.finish()
+}
+
+priv fn make_cumulative_sum_otlp_payload(
+    metric_name: str,
+    env_val: str,
+    req_id: str,
+    route_val: str,
+    time_ns: u64,
+    val_i64: i64,
+) -> Vec<u8> {
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_string("service.name", "transfer-svc").view_of())
+    res_w.message(1u32, kv_string("env", env_val).view_of())
+
+    let dp = proto.Writer.new()
+    dp.fixed64(2u32, 1_700_000_000_000_000_000u64)
+    dp.fixed64(3u32, time_ns)
+    dp.present_sfixed64(6u32, val_i64)
+    dp.message(7u32, kv_string("request_id", req_id).view_of())
+    dp.message(7u32, kv_string("route", route_val).view_of())
+
+    let s_w = proto.Writer.new()
+    s_w.message(1u32, dp.finish().view_of())
+    s_w.enum_i32(2u32, 2i32) // Cumulative
+    s_w.bool(3u32, true)
+
+    let m_w = proto.Writer.new()
+    m_w.string(1u32, metric_name)
+    m_w.message(7u32, s_w.finish().view_of())
+
+    // Also add an excluded metric to verify transform filtering.
+    let ex_dp = proto.Writer.new()
+    ex_dp.fixed64(3u32, time_ns)
+    ex_dp.present_sfixed64(6u32, 999i64)
+    let ex_s = proto.Writer.new()
+    ex_s.message(1u32, ex_dp.finish().view_of())
+    ex_s.enum_i32(2u32, 2i32)
+    ex_s.bool(3u32, true)
+    let ex_m = proto.Writer.new()
+    ex_m.string(1u32, "app.transfer.internal.debug")
+    ex_m.message(7u32, ex_s.finish().view_of())
+
+    let sm_w = proto.Writer.new()
+    sm_w.message(2u32, m_w.finish().view_of())
+    sm_w.message(2u32, ex_m.finish().view_of())
+
+    let rm_w = proto.Writer.new()
+    rm_w.message(1u32, res_w.finish().view_of())
+    rm_w.message(2u32, sm_w.finish().view_of())
+
+    let req_w = proto.Writer.new()
+    req_w.message(1u32, rm_w.finish().view_of())
+    req_w.finish()
+}
+
+priv fn req_body_bytes(req: http.ClientRequest) -> Vec<u8> {
+    match req.body {
+        .Bytes { data } => data.clone(),
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
+        .Empty => [],
+    }
+}
+
+priv fn url_query(url: str) -> str {
+    let b: [u8] = url
+    let q: u64 = std.bytes.find_byte(b, 0u64, b.len(), '?')
+    if q < b.len() { url[(q + 1u64)..b.len()].clone() } else { "" }
+}
+
+priv fn read_le_f64(data: [u8], off: u64) -> f64 {
+    let bits: u64 = data[off].to_u64()
+        | (data[off + 1u64].to_u64() << 8u64)
+        | (data[off + 2u64].to_u64() << 16u64)
+        | (data[off + 3u64].to_u64() << 24u64)
+        | (data[off + 4u64].to_u64() << 32u64)
+        | (data[off + 5u64].to_u64() << 40u64)
+        | (data[off + 6u64].to_u64() << 48u64)
+        | (data[off + 7u64].to_u64() << 56u64)
+    std.f64.from_bits(bits)
+}
+
+priv fn custom_pipeline_toml(state_dir: str, ch_url: str) -> str {
+    """
+[server]
+addr = "127.0.0.1"
+port = 14318
+max_body_bytes = 4194304
+drain_ms = 5000
+
+[spool]
+state_dir = "${state_dir}"
+max_bytes = 2097152
+per_route_max_bytes = 1048576
+
+[clickhouse]
+url = "${ch_url}"
+database = "default"
+username = "writer"
+password = "secret"
+compression = "zstd"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 10000
+allow_private_ips = true
+workers = 1
+
+[[pipeline]]
+name = "app_transfer_metrics"
+
+[pipeline.filter]
+include_metrics = ["app.transfer.*"]
+exclude_metrics = ["app.transfer.internal.*"]
+include_kinds = ["sum"]
+drop_zero_values = true
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "prod" }]
+drop_if_attrs = [{ scope = "datapoint", key = "debug", op = "exists" }]
+
+[[pipeline.rename]]
+from = "app.transfer.bytes_total"
+to = "app.transfer.bytes"
+
+[[pipeline.attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+
+[[pipeline.attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[pipeline.delta]
+enabled = true
+metrics = ["app.transfer.bytes"]
+initial_value = "drop"
+max_series = 1000
+stale_ttl_ns = 3600000000000
+
+[pipeline.projection]
+table = "app_transfer_events"
+on_error = "drop_row"
+match_metrics = ["app.transfer.bytes"]
+match_kinds = ["sum"]
+
+[[pipeline.projection.column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[pipeline.projection.column]]
+name = "request_id"
+type = "UUID"
+expr = "uuid(attr.request_id)"
+
+[[pipeline.projection.column]]
+name = "metric"
+type = "LowCardinality(String)"
+expr = "metric_name()"
+
+[[pipeline.projection.column]]
+name = "route"
+type = "LowCardinality(String)"
+expr = "attr.route"
+
+[[pipeline.projection.column]]
+name = "value"
+type = "Float64"
+expr = "value()"
+"""
+}
+
+test "parse_toml_config parses example config and validates constraints" {
+    let example_src: str = """
+[server]
+addr = "0.0.0.0"
+port = 4318
+max_body_bytes = 16777216
+drain_ms = 10000
+
+[spool]
+state_dir = "/var/lib/bloodstream-metrics"
+max_bytes = 536870912
+per_route_max_bytes = 0
+
+[clickhouse]
+url = "https://clickhouse.example.com:8443"
+database = "default"
+username = "default"
+password = ""
+compression = "zstd"
+async_insert = true
+wait_for_async_insert = true
+timeout_ms = 15000
+allow_private_ips = false
+workers = 2
+otel_gauge_table = "otel_metrics_gauge"
+otel_sum_table = "otel_metrics_sum"
+otel_histogram_table = "otel_metrics_histogram"
+otel_summary_table = "otel_metrics_summary"
+
+[[pipeline]]
+name = "app_transfer_metrics"
+
+[pipeline.filter]
+include_metrics = ["app.transfer.*"]
+exclude_metrics = ["app.transfer.internal.*"]
+include_kinds = ["sum"]
+drop_zero_values = true
+require_attrs = [{ scope = "resource", key = "env", op = "equals", value = "prod" }]
+drop_if_attrs = [{ scope = "datapoint", key = "debug", op = "exists" }]
+
+[[pipeline.rename]]
+from = "app.transfer.bytes_total"
+to = "app.transfer.bytes"
+
+[[pipeline.attr_rule]]
+op = "replace_regex"
+scope = "datapoint"
+key = "route"
+pattern = "/[0-9]+"
+replacement = "/:id"
+
+[[pipeline.attr_rule]]
+op = "lowercase"
+scope = "resource"
+key = "env"
+
+[pipeline.delta]
+enabled = true
+metrics = ["app.transfer.bytes"]
+initial_value = "drop"
+max_series = 100000
+stale_ttl_ns = 3600000000000
+
+[pipeline.projection]
+table = "app_transfer_events"
+on_error = "drop_row"
+match_metrics = ["app.transfer.bytes"]
+match_kinds = ["sum"]
+
+[[pipeline.projection.column]]
+name = "event_time"
+type = "DateTime"
+expr = "timestamp_sec()"
+
+[[pipeline.projection.column]]
+name = "request_id"
+type = "UUID"
+expr = "uuid(coalesce(attr.request_id, resource.service_id))"
+
+[[pipeline.projection.column]]
+name = "metric"
+type = "LowCardinality(String)"
+expr = "metric_name()"
+
+[[pipeline.projection.column]]
+name = "value"
+type = "Float64"
+expr = "value()"
+
+[[pipeline.projection.column]]
+name = "label_keys"
+type = "Array(LowCardinality(String))"
+expr = "label_keys()"
+
+[[pipeline.projection.column]]
+name = "label_values"
+type = "Array(LowCardinality(String))"
+expr = "label_values()"
+"""
+    let cfg: MetricsAppConfig = parse_toml_config(example_src, MetricsAppConfig.default())?
+    cfg_validate(cfg)?
+    assert cfg.listen_port == 4318u16
+    assert cfg.pipelines.len() == 1u64
+    assert cfg.pipelines[0u64].name == "app_transfer_metrics"
+    let .Some(pspec) = cfg.pipelines[0u64].projection else {
+        assert false
+        return
+    }
+    assert pspec.name == "app_transfer_metrics"
+    assert pspec.database == "default"
+    assert pspec.table == "app_transfer_events"
+    assert pspec.columns.len() == 6u64
+
+    // Verify invalid configs are rejected.
+    let bad_url: Result<(), ConfigError> = try {
+        validate_clickhouse_url("http://localhost:8123", false)?
+    }
+    assert (bad_url is .Err(_))
+
+    let bad_auth_url: Result<(), ConfigError> = try {
+        validate_clickhouse_url("https://user:pass@clickhouse.example.com:8443", false)?
+    }
+    assert (bad_auth_url is .Err(_))
+
+    let bad_workers: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        workers: 0u64
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(bad_workers)) is .Err(_))
+
+    let bad_spool: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        spool_max_bytes: 1_024u64
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(bad_spool)) is .Err(_))
+
+    let bad_ident: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        ch_database: "bad;drop"
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(bad_ident)) is .Err(_))
+
+    let bad_route: Result<MetricsAppConfig, ConfigError> = try {
+        parse_toml_config("""
+[[pipeline]]
+name = "../escape"
+""", MetricsAppConfig.default())?
+    }
+    assert (bad_route is .Err(_))
+
+    let dup_pipe: MetricsAppConfig = parse_toml_config("""
+[[pipeline]]
+name = "dup"
+[[pipeline]]
+name = "dup"
+""", MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        ..MetricsAppConfig.default()
+    })?
+    assert ((try cfg_validate(dup_pipe)) is .Err(_))
+
+    // IPv4 parser checks.
+    assert parse_ipv4_addr("127.0.0.1")? == 0x7f00_0001u32
+    assert ((try parse_ipv4_addr("999.0.0.1")) is .Err(_))
+}
+
+test "load_config applies env overrides cleanly" {
+    let mem_env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODSTREAM_LISTEN_PORT", "14319"),
+        ("BLOODSTREAM_CLICKHOUSE_URL", "http://127.0.0.1:8123"),
+        ("BLOODSTREAM_ALLOW_PRIVATE_IPS", "true"),
+        ("BLOODSTREAM_WORKERS", "4"),
+        ("BLOODSTREAM_CLICKHOUSE_COMPRESSION", "lz4"),
+        ("BLOODSTREAM_SPOOL_MAX_BYTES", "131072"),
+    ])?
+
+    provide {
+        std.sys.Env.Fixed(move mem_env),
+        std.sys.Fs.Empty,
+    } {
+        let cfg: MetricsAppConfig = load_config([])?
+        assert cfg.listen_port == 14_319u16
+        assert cfg.ch_url == "http://127.0.0.1:8123"
+        assert cfg.ch_allow_private_ips
+        assert cfg.workers == 4u64
+        assert cfg.ch_compression == bs_clickhouse.Compression.Lz4
+        assert cfg.spool_max_bytes == 131_072u64
+    }
+}
+
+test "MetricsHandler dispatches health, metrics, and raw/gzip/zstd OTLP /v1/metrics" {
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        std.tasks.PoolTasks,
+    } {
+        let cfg: MetricsAppConfig = MetricsAppConfig {
+            state_dir: "/var/lib/bs-metrics-handler-test"
+            ch_url: "https://clickhouse.example.com:8443"
+            spool_max_bytes: 1_048_576u64
+            ..MetricsAppConfig.default()
+        }
+        let engine: MetricsEngine = MetricsEngine.new(cfg)?
+        let routes: Vec<str> = engine.route_names()
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg.state_dir}/spool",
+            routes.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+        let shared_engine = std.sync.Shared.new_mutex(move engine)
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let ingest_done = std.sync.Shared.new_atomic(false)
+        let queued_bytes = std.sync.Shared.new_atomic(0u64)
+        let ingest_ch: std.sync.Channel<IngestMsg> = std.sync.Channel.new<IngestMsg>(4u64)
+        let ingest_sink: std.sync.Sink<IngestMsg> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<IngestMsg> = ingest_sink.share()
+        let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+
+        scope {
+            let ingest_task = fork {
+                let i_pm: MetricsTelemetry = pm.share()
+                run_metrics_ingest(shared_engine, ingest_ch, queued_bytes, shared_spool, ingest_done, i_pm)
+                i_pm.close()
+            }
+            let handler: MetricsHandler = MetricsHandler.new(
+                move handler_sink,
+                queued_bytes.share(),
+                pm.share(),
+                1_048_576u64,
+            )
+
+            assert handler.dispatch(http.Method.Get, "/healthz", .None, .None, []).status == 200u16
+            assert handler.dispatch(http.Method.Get, "/readyz", .None, .None, []).status == 200u16
+            assert handler.dispatch(http.Method.Get, "/missing", .None, .None, []).status == 404u16
+
+            let raw: Vec<u8> = make_all_kinds_otlp_payload()
+            let r_raw = handler.dispatch(
+                http.Method.Post,
+                "/v1/metrics",
+                .Some("application/x-protobuf"),
+                .None,
+                raw.view_of(),
+            )
+            assert r_raw.status == 200u16
+
+            let gz: Vec<u8> = std.compress.gzip.compress(raw.view_of())
+            let r_gz = handler.dispatch(
+                http.Method.Post,
+                "/v1/metrics",
+                .Some("application/x-protobuf"),
+                .Some("gzip"),
+                gz.view_of(),
+            )
+            assert r_gz.status == 200u16
+
+            let zs: Vec<u8> = std.compress.zstd.compress(raw.view_of())
+            let r_zs = handler.dispatch(
+                http.Method.Post,
+                "/v1/metrics",
+                .Some("application/x-protobuf"),
+                .Some("zstd"),
+                zs.view_of(),
+            )
+            assert r_zs.status == 200u16
+
+            assert handler.dispatch(
+                http.Method.Post,
+                "/v1/metrics",
+                .Some("application/json"),
+                .None,
+                [],
+            ).status == 415u16
+
+            assert handler.dispatch(
+                http.Method.Post,
+                "/v1/metrics",
+                .Some("application/x-protobuf"),
+                .Some("zstd"),
+                [1u8, 2u8, 3u8, 4u8],
+            ).status == 400u16
+
+            let m_resp = handler.dispatch(http.Method.Get, "/metrics", .None, .None, [])
+            assert m_resp.status == 200u16
+            let m_text: str = match m_resp.body {
+                .Text(s) => s.clone(),
+                .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+                _ => "",
+            }
+            assert m_text.contains("bloodstream_metrics_received_points_total{source=\"otlp\"} 12")
+
+            handler.close()
+            ingest_sink.close()
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move ingest_task)
+        }
+
+        ingest_sink.release()
+        release_ingest_channel(move ingest_ch)
+        pm.close()
+        std.sync.Shared.release_mutex<MetricsEngine>(move shared_engine)
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+        std.sync.Shared.release_atomic<u64>(move queued_bytes)
+    }
+}
+
+test "default typed OTel routes all four kinds through MultiSpool to ClickHouse Stub" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg: MetricsAppConfig = MetricsAppConfig {
+            state_dir: "/var/lib/bs-metrics-default-e2e"
+            ch_url: "https://clickhouse.example.com:8443"
+            spool_max_bytes: 1_048_576u64
+            ..MetricsAppConfig.default()
+        }
+        let engine: MetricsEngine = MetricsEngine.new(cfg)?
+        let routes: Vec<str> = engine.route_names()
+        assert routes == ["otel_gauge", "otel_sum", "otel_histogram", "otel_summary"]
+        let worker_routes: Vec<RouteTarget> = engine.route_targets()
+
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg.state_dir}/spool",
+            routes.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+        let raw: Vec<u8> = make_all_kinds_otlp_payload()
+        let batch: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(
+            raw.view_of(),
+            10_000u64,
+            1_048_576u64,
+            0i64,
+        )?
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ingest_done = std.sync.Shared.new_atomic(true)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+
+        let status: u16 = engine.process_and_spool(mut batch, shared_spool, pm)
+        assert status == 200u16
+
+        let st_before: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
+        assert st_before.pending_segments == 4u64
+
+        run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
+
+        let st_after: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
+        assert st_after.pending_segments == 0u64
+        assert st_after.total_bytes == 0u64
+        assert http.ClientStubCtrl.request_count() == 4u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let saw_gauge: bool = false
+        let saw_sum: bool = false
+        let saw_hist: bool = false
+        let saw_sumy: bool = false
+        let i: u64 = 0u64
+        while i < sent.len() {
+            let req = sent[i]
+            let q: str = (try std.url.query_param(url_query(req.url), "query")).ok() ?? ""
+            let body: Vec<u8> = req_body_bytes(req)
+            assert !body.is_empty()
+            assert req.headers.get("Content-Encoding") == .Some("zstd")
+            if q.starts_with("INSERT INTO default.otel_metrics_gauge ") { saw_gauge = true }
+            if q.starts_with("INSERT INTO default.otel_metrics_sum ") { saw_sum = true }
+            if q.starts_with("INSERT INTO default.otel_metrics_histogram ") { saw_hist = true }
+            if q.starts_with("INSERT INTO default.otel_metrics_summary ") { saw_sumy = true }
+            i += 1u64
+        }
+        assert saw_gauge && saw_sum && saw_hist && saw_sumy
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+    }
+}
+
+test "custom pipeline applies filter, regex attr rule, stateful delta, and projection end-to-end" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let state_dir: str = "/var/lib/bs-metrics-custom-e2e"
+        let cfg: MetricsAppConfig = parse_toml_config(
+            custom_pipeline_toml(state_dir, "https://clickhouse.example.com:8443"),
+            MetricsAppConfig.default(),
+        )?
+        let engine: MetricsEngine = MetricsEngine.new(cfg)?
+        let routes: Vec<str> = engine.route_names()
+        assert routes == ["app_transfer_metrics"]
+        let worker_routes: Vec<RouteTarget> = engine.route_targets()
+
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg.state_dir}/spool",
+            routes.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+        // First cumulative observation (100): initial_value="drop" emits 0 rows, persists delta state.
+        let p1: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total",
+            "prod",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "/orders/12345",
+            1_700_000_010_000_000_000u64,
+            100i64,
+        )
+        let b1: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p1.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        // Second cumulative observation (135): emits delta 35 with regex-normalized route "/orders/:id".
+        let p2: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total",
+            "prod",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "/orders/12345",
+            1_700_000_020_000_000_000u64,
+            135i64,
+        )
+        let b2: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p2.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ingest_done = std.sync.Shared.new_atomic(true)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+
+        assert engine.process_and_spool(mut b1, shared_spool, pm) == 200u16
+        let st1: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
+        assert st1.pending_segments == 0u64
+
+        assert engine.process_and_spool(mut b2, shared_spool, pm) == 200u16
+        let st2: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool, |ms| { ms.stats() })
+        assert st2.pending_segments == 1u64
+
+        run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
+        assert http.ClientStubCtrl.request_count() == 1u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let req = sent[0u64]
+        let q: str = (try std.url.query_param(url_query(req.url), "query")).ok() ?? ""
+        assert q == "INSERT INTO default.app_transfer_events (event_time, request_id, metric, route, value) FORMAT Native"
+
+        // Decompress Native Zstd body and verify normalized route string and exact delta 35.0.
+        let body: Vec<u8> = req_body_bytes(req)
+        let raw_native: Vec<u8> = (try std.compress.zstd.decompress(body.view_of(), 1_048_576u64)).ok() ?? []
+        assert raw_native.len() >= 8u64
+        let native_text: str = std.text.from_utf8_lossy(raw_native.view_of())
+        assert native_text.contains("/orders/:id")
+        assert !native_text.contains("/orders/12345")
+        assert native_text.contains("app.transfer.bytes")
+        // Last column is `value: Float64` (1 row = last 8 bytes of the Native block).
+        let delta_val: f64 = read_le_f64(raw_native.view_of(), raw_native.len() - 8u64)
+        assert delta_val == 35.0
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+    }
+}
+
+test "crash recovery retains segments across 503 and reloads persisted delta state" {
+    let state_dir: str = "/var/lib/bs-metrics-recovery-e2e"
+    let cfg_src: str = custom_pipeline_toml(state_dir, "https://clickhouse.example.com:8443")
+
+    // Phase 1: ClickHouse returns 503; segment must stay on disk and delta state must be persisted.
+    let stub1: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub1),
+    } {
+        http.ClientStubCtrl.on_post("/", 503u16, "temporarily unavailable")
+        let cfg1: MetricsAppConfig = parse_toml_config(cfg_src, MetricsAppConfig.default())?
+        let engine1: MetricsEngine = MetricsEngine.new(cfg1)?
+        let routes1: Vec<str> = engine1.route_names()
+        let worker_routes1: Vec<RouteTarget> = engine1.route_targets()
+        let spool1: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg1.state_dir}/spool",
+            routes1.view_of(),
+            cfg1.spool_max_bytes,
+            cfg1.per_route_max_bytes,
+        )?
+        // Seed baseline = 50 (dropped, state saved).
+        let p1: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total",
+            "prod",
+            "550e8400-e29b-41d4-a716-446655440001",
+            "/items/10",
+            1_700_000_010_000_000_000u64,
+            50i64,
+        )
+        let b1: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p1.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        // Second observation = 90 -> delta 40 spooled.
+        let p2: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total",
+            "prod",
+            "550e8400-e29b-41d4-a716-446655440001",
+            "/items/10",
+            1_700_000_020_000_000_000u64,
+            90i64,
+        )
+        let b2: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p2.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        // Third observation = 115 after restart -> delta MUST be 25 (115 - 90).
+        let p3: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total",
+            "prod",
+            "550e8400-e29b-41d4-a716-446655440001",
+            "/items/10",
+            1_700_000_030_000_000_000u64,
+            115i64,
+        )
+        let b3: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p3.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+
+        let shared_spool1 = std.sync.Shared.new_mutex(move spool1)
+        let stop1 = std.sync.Shared.new_atomic(false)
+        let done1 = std.sync.Shared.new_atomic(true)
+        let pm1: MetricsTelemetry = MetricsTelemetry.new(cfg1.spool_max_bytes)
+
+        assert engine1.process_and_spool(mut b1, shared_spool1, pm1) == 200u16
+        assert engine1.process_and_spool(mut b2, shared_spool1, pm1) == 200u16
+
+        let claimed_opt: Option<bs_spool.SpoolSegment> = std.sync.Shared.with_mutex(shared_spool1, |mut ms| {
+            ms.claim_next("app_transfer_metrics")
+        })
+        let .Some(seg) = claimed_opt else {
+            pm1.close()
+            std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool1)
+            std.sync.Shared.release_atomic<bool>(move stop1)
+            std.sync.Shared.release_atomic<bool>(move done1)
+            assert false
+            return
+        }
+        let payload_res: Result<Vec<u8>, bs_spool.SpoolError> = try { bs_spool.read_segment(seg)? }
+        match move payload_res {
+            .Ok(payload) => {
+                let res: Result<bs_core.WriteStats, bs_core.SinkError> = try {
+                    worker_routes1[0u64].prepared.send(seg.records, bs_clickhouse.Compression.Zstd, move payload)?
+                }
+                assert (res is .Err(_))
+            },
+            .Err(_) => assert false,
+        }
+        std.sync.Shared.with_mutex(shared_spool1, |mut ms| {
+            ms.nack("app_transfer_metrics", seg.seq)
+        })
+        let st_retained: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool1, |ms| { ms.stats() })
+        assert st_retained.pending_segments == 1u64
+
+        pm1.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool1)
+        std.sync.Shared.release_atomic<bool>(move stop1)
+        std.sync.Shared.release_atomic<bool>(move done1)
+
+        // Phase 2: Reopen MultiSpool and MetricsEngine (reloading delta state!), ClickHouse now returns 200.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+
+        let cfg2: MetricsAppConfig = parse_toml_config(cfg_src, MetricsAppConfig.default())?
+        let engine2: MetricsEngine = MetricsEngine.new(cfg2)?
+        let routes2: Vec<str> = engine2.route_names()
+        let worker_routes2: Vec<RouteTarget> = engine2.route_targets()
+        let spool2: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg2.state_dir}/spool",
+            routes2.view_of(),
+            cfg2.spool_max_bytes,
+            cfg2.per_route_max_bytes,
+        )?
+        let shared_spool2 = std.sync.Shared.new_mutex(move spool2)
+        let stop2 = std.sync.Shared.new_atomic(false)
+        let done2 = std.sync.Shared.new_atomic(true)
+        let pm2: MetricsTelemetry = MetricsTelemetry.new(cfg2.spool_max_bytes)
+
+        let st_recovered: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool2, |ms| { ms.stats() })
+        assert st_recovered.pending_segments == 1u64
+
+        assert engine2.process_and_spool(mut b3, shared_spool2, pm2) == 200u16
+
+        run_spool_worker(worker_routes2.view_of(), shared_spool2, stop2, done2, pm2)
+
+        let st_done: bs_spool.SpoolStats = std.sync.Shared.with_mutex(shared_spool2, |ms| { ms.stats() })
+        assert st_done.pending_segments == 0u64
+        assert st_done.total_bytes == 0u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        let sent2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let raw1: Vec<u8> = (try std.compress.zstd.decompress(req_body_bytes(sent2[0u64]).view_of(), 1_048_576u64)).ok() ?? []
+        let raw2: Vec<u8> = (try std.compress.zstd.decompress(req_body_bytes(sent2[1u64]).view_of(), 1_048_576u64)).ok() ?? []
+        assert raw1.len() >= 8u64 && raw2.len() >= 8u64
+        assert read_le_f64(raw1.view_of(), raw1.len() - 8u64) == 40.0
+        assert read_le_f64(raw2.view_of(), raw2.len() - 8u64) == 25.0
+
+        pm2.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool2)
+        std.sync.Shared.release_atomic<bool>(move stop2)
+        std.sync.Shared.release_atomic<bool>(move done2)
+    }
+}
+
+test "transactional delta converter rolls back on 503 Full and delivers exact delta on retry" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        let cfg_probe: MetricsAppConfig = parse_toml_config(
+            custom_pipeline_toml("/var/lib/bs-metrics-delta-probe", "https://clickhouse.example.com:8443"),
+            MetricsAppConfig.default(),
+        )?
+        let engine_probe: MetricsEngine = MetricsEngine.new(cfg_probe)?
+        let routes_probe: Vec<str> = engine_probe.route_names()
+        let spool_probe: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg_probe.state_dir}/spool",
+            routes_probe.view_of(),
+            1_048_576u64,
+            0u64,
+        )?
+        let p0: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total", "prod", "550e8400-e29b-41d4-a716-446655440010", "/tx/1", 1_700_000_010_000_000_000u64, 100i64,
+        )
+        let p1: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total", "prod", "550e8400-e29b-41d4-a716-446655440010", "/tx/1", 1_700_000_020_000_000_000u64, 140i64,
+        )
+        let p2: Vec<u8> = make_cumulative_sum_otlp_payload(
+            "app.transfer.bytes_total", "prod", "550e8400-e29b-41d4-a716-446655440010", "/tx/1", 1_700_000_030_000_000_000u64, 190i64,
+        )
+        let b0_p: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p0.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        let b1_p: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p1.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        let shared_probe = std.sync.Shared.new_mutex(move spool_probe)
+        let pm_probe: MetricsTelemetry = MetricsTelemetry.new(1_048_576u64)
+        assert engine_probe.process_and_spool(mut b0_p, shared_probe, pm_probe) == 200u16
+        assert engine_probe.process_and_spool(mut b1_p, shared_probe, pm_probe) == 200u16
+        let seg1_bytes: u64 = std.sync.Shared.with_mutex(shared_probe, |ms| { ms.stats().total_bytes })
+        assert seg1_bytes > 0u64
+        pm_probe.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_probe)
+
+        // Tight spool fits exactly batch #1, forcing batch #2 to return 503 Full.
+        let cfg_base: MetricsAppConfig = parse_toml_config(
+            custom_pipeline_toml("/var/lib/bs-metrics-delta-503", "https://clickhouse.example.com:8443"),
+            MetricsAppConfig.default(),
+        )?
+        let tight_cap: u64 = seg1_bytes + 5u64
+        let engine: MetricsEngine = MetricsEngine.new(cfg_base)?
+        let routes: Vec<str> = engine.route_names()
+        let worker_routes: Vec<RouteTarget> = engine.route_targets()
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg_base.state_dir}/spool",
+            routes.view_of(),
+            tight_cap,
+            0u64,
+        )?
+        let b0: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p0.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        let b1: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p1.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        let b2_try1: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p2.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+        let b2_retry: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(p2.view_of(), 10_000u64, 1_048_576u64, 0i64)?
+
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ingest_done = std.sync.Shared.new_atomic(true)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(tight_cap)
+
+        assert engine.process_and_spool(mut b0, shared_spool, pm) == 200u16
+        assert engine.process_and_spool(mut b1, shared_spool, pm) == 200u16
+        // Batch #2 MUST fail with 503 Full and NOT advance DeltaConverter state.
+        assert engine.process_and_spool(mut b2_try1, shared_spool, pm) == 503u16
+
+        // Drain batch #1 -> delivers delta 40.0 (140 - 100).
+        run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
+        assert http.ClientStubCtrl.request_count() == 1u64
+
+        // Retry batch #2 -> MUST return 200 and deliver exact delta 50.0 (190 - 140).
+        assert engine.process_and_spool(mut b2_retry, shared_spool, pm) == 200u16
+        run_spool_worker(worker_routes.view_of(), shared_spool, stop_flag, ingest_done, pm)
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        let raw1: Vec<u8> = (try std.compress.zstd.decompress(req_body_bytes(sent[0u64]).view_of(), 1_048_576u64)).ok() ?? []
+        let raw2: Vec<u8> = (try std.compress.zstd.decompress(req_body_bytes(sent[1u64]).view_of(), 1_048_576u64)).ok() ?? []
+        assert raw1.len() >= 8u64 && raw2.len() >= 8u64
+        assert read_le_f64(raw1.view_of(), raw1.len() - 8u64) == 40.0
+        assert read_le_f64(raw2.view_of(), raw2.len() - 8u64) == 50.0
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+    }
+}
+
+test "atomic multi-route rollback leaves otel_gauge empty when otel_sum quota is exhausted" {
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+    } {
+        let cfg: MetricsAppConfig = MetricsAppConfig {
+            state_dir: "/var/lib/bs-metrics-atomic-rollback"
+            ch_url: "https://clickhouse.example.com:8443"
+            spool_max_bytes: 65_536u64
+            per_route_max_bytes: 4_096u64
+            ..MetricsAppConfig.default()
+        }
+        let engine: MetricsEngine = MetricsEngine.new(cfg)?
+        let routes: Vec<str> = engine.route_names()
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "${cfg.state_dir}/spool",
+            routes.view_of(),
+            cfg.spool_max_bytes,
+            cfg.per_route_max_bytes,
+        )?
+        // Exhaust otel_sum per-route quota while leaving otel_gauge completely empty.
+        let filler: Vec<u8> = Vec.with_capacity_u8(4_090u64)
+        let fi: u64 = 0u64
+        while fi < 4_090u64 {
+            filler.push(0x42u8)
+            fi += 1u64
+        }
+        assert spool.enqueue("otel_sum", 1u64, "zstd", move filler)?
+
+        let raw: Vec<u8> = make_all_kinds_otlp_payload()
+        let batch: bs_core.MetricBatch = bs_otel.decode_otlp_metrics_protobuf(
+            raw.view_of(),
+            10_000u64,
+            1_048_576u64,
+            0i64,
+        )?
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(cfg.spool_max_bytes)
+        assert engine.process_and_spool(mut batch, shared_spool, pm) == 503u16
+
+        let g_stats: Option<bs_spool.SpoolStats> = std.sync.Shared.with_mutex(shared_spool, |ms| {
+            ms.route_stats("otel_gauge")
+        })
+        let .Some(gst) = g_stats else {
+            pm.close()
+            std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+            assert false
+            return
+        }
+        assert gst.pending_segments == 0u64
+        assert gst.total_bytes == 0u64
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+    }
+}
+
+test "per-route backoff isolates failing route A so healthy route B still delivers promptly" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        std.sim.SimDisk,
+        std.sys.SimFs,
+        std.sys.Clock.Test,
+        std.sys.Stdio.Null,
+        http.Client.Stub(move stub_cfg),
+    } {
+        http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Prefix { prefix: "/route-a" }, 500u16, "route a down")
+        http.ClientStubCtrl.on(http.Method.Post, http.StubMatch.Prefix { prefix: "/route-b" }, 200u16, "")
+
+        let cfg_a: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+            url: "https://clickhouse.example.com:8443/route-a"
+            database: "default"
+            table: "otel_metrics_gauge"
+            username: "default"
+            password: ""
+            scope_name: "bloodstream-metrics"
+            scope_version: "0.1.0"
+            format: bs_clickhouse.WireFormat.Native
+            compression: bs_clickhouse.Compression.Zstd
+            async_insert: true
+            wait_for_async_insert: true
+            timeout_ms: 5_000u64
+            allow_private_ips: false
+            retry_max_attempts: 1u64
+            retry_initial_ms: 1_000u64
+            retry_max_ms: 30_000u64
+        }
+        let cfg_b: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+            url: "https://clickhouse.example.com:8443/route-b"
+            ..cfg_a.clone()
+        }
+        let target_a: RouteTarget = RouteTarget {
+            route_name: "route_a"
+            prepared: bs_clickhouse.PreparedInsert.for_otel_metrics_gauge(cfg_a)?
+        }
+        let target_b: RouteTarget = RouteTarget {
+            route_name: "route_b"
+            prepared: bs_clickhouse.PreparedInsert.for_otel_metrics_gauge(cfg_b)?
+        }
+        let targets: Vec<RouteTarget> = [target_a, target_b]
+        let routes: Vec<str> = ["route_a", "route_b"]
+
+        let spool: bs_spool.MultiSpool = bs_spool.MultiSpool.open(
+            "/var/lib/bs-metrics-backoff-iso/spool",
+            routes.view_of(),
+            1_048_576u64,
+            0u64,
+        )?
+        assert spool.enqueue("route_a", 1u64, "zstd", [1u8, 2u8, 3u8])?
+        assert spool.enqueue("route_b", 1u64, "zstd", [4u8, 5u8, 6u8])?
+
+        let shared_spool = std.sync.Shared.new_mutex(move spool)
+        let stop_flag = std.sync.Shared.new_atomic(false)
+        let ingest_done = std.sync.Shared.new_atomic(true)
+        let pm: MetricsTelemetry = MetricsTelemetry.new(1_048_576u64)
+
+        run_spool_worker(targets.view_of(), shared_spool, stop_flag, ingest_done, pm)
+
+        let st_a: Option<bs_spool.SpoolStats> = std.sync.Shared.with_mutex(shared_spool, |ms| {
+            ms.route_stats("route_a")
+        })
+        let st_b: Option<bs_spool.SpoolStats> = std.sync.Shared.with_mutex(shared_spool, |ms| {
+            ms.route_stats("route_b")
+        })
+        let .Some(sa) = st_a else { assert false; return }
+        let .Some(sb) = st_b else { assert false; return }
+        assert sa.pending_segments == 1u64
+        assert sb.pending_segments == 0u64
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        pm.close()
+        std.sync.Shared.release_mutex<bs_spool.MultiSpool>(move shared_spool)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ingest_done)
+    }
+}
+
+test "strict URL and max_body_bytes validation rejects bypasses and insecure remote passwords" {
+    assert ((try validate_clickhouse_url("https://127.0.0.1#foo", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("https://127.0.0.1?foo=bar", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("https://127.0.0.1\\evil", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://127.0.0.2:8123", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://localhost.:8123", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://[::1]:8123", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://[::]:8123", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://0.0.0.0:8123", false)) is .Err(_))
+    assert ((try validate_clickhouse_url("http://[::ffff:127.0.0.1]:8123", false)) is .Err(_))
+
+    let insecure_pw: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "http://remote.example:8123"
+        ch_password: "secret"
+        ch_allow_private_ips: false
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(insecure_pw)) is .Err(_))
+
+    let over_cap: MetricsAppConfig = MetricsAppConfig {
+        ch_url: "https://clickhouse.example.com:8443"
+        max_body_bytes: 67_108_865u64
+        ..MetricsAppConfig.default()
+    }
+    assert ((try cfg_validate(over_cap)) is .Err(_))
+
+    assert is_protobuf_content_type(.Some("application/x-protobuf; charset=utf-8"))
+    assert is_protobuf_content_type(.Some("APPLICATION/X-PROTOBUF"))
+    assert !is_protobuf_content_type(.Some("text/plain; x=application/x-protobuf"))
+}

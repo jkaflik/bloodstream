@@ -1,0 +1,821 @@
+/// OTLP/HTTP `/v1/metrics` protobuf generator, fault injector, and live HTTP chaos driver.
+namespace bs_chaos
+
+/// Default protobuf content type for OTLP/HTTP metrics requests.
+pub const OTLP_CONTENT_TYPE: str = "application/x-protobuf"
+/// Default HTTP endpoint for a local OTLP/HTTP metrics collector.
+pub const DEFAULT_OTLP_URL: str = "http://127.0.0.1:4318/v1/metrics"
+
+/// Space of valid and hostile OTLP metrics requests emitted by the chaos generator.
+@derive(Copy, Eq, Show)
+pub enum OtlpFaultKind {
+    ValidIdentity,
+    ValidGzip,
+    ValidZstd,
+    CorruptGzip,
+    CorruptZstd,
+    BadProtobuf,
+    MutatedProtobuf,
+    OversizedTimestamp,
+    EmptyRequest,
+    WrongContentType,
+    UnsupportedEncoding,
+    AmplifiedAttrBomb,
+}
+
+pub fn OtlpFaultKind.is_fault(k: OtlpFaultKind) -> bool {
+    match k {
+        .ValidIdentity => false,
+        .ValidGzip => false,
+        .ValidZstd => false,
+        _ => true,
+    }
+}
+
+/// One generated OTLP/HTTP metrics request plus metadata for the chaos driver.
+@derive(Eq, Show)
+pub struct GeneratedOtlpRequest {
+    pub kind: OtlpFaultKind,
+    pub content_type: str,
+    pub content_encoding: str,
+    pub body: Vec<u8>,
+    pub expected_datapoints: u64,
+}
+
+priv fn push_kv_string(mut out: proto.Writer, field_num: proto.FieldNumber, key: str, value: str) {
+    let av = proto.Writer.new()
+    av.present_string(1u32, value)
+    let kv = proto.Writer.new()
+    kv.present_string(1u32, key)
+    kv.message(2u32, av.finish())
+    out.message(field_num, kv.finish())
+}
+
+priv fn push_kv_int(mut out: proto.Writer, field_num: proto.FieldNumber, key: str, value: i64) {
+    let av = proto.Writer.new()
+    av.int64(3u32, value)
+    let kv = proto.Writer.new()
+    kv.present_string(1u32, key)
+    kv.message(2u32, av.finish())
+    out.message(field_num, kv.finish())
+}
+
+priv fn push_kv_bool(mut out: proto.Writer, field_num: proto.FieldNumber, key: str, value: bool) {
+    let av = proto.Writer.new()
+    av.bool(2u32, value)
+    let kv = proto.Writer.new()
+    kv.present_string(1u32, key)
+    kv.message(2u32, av.finish())
+    out.message(field_num, kv.finish())
+}
+
+priv fn push_hex_group(mut out: str, mut rng: Rng, digits: u64) {
+    let hex: [u8] = "0123456789abcdef"
+    let i: u64 = 0u64
+    while i < digits {
+        let nibble: u8 = hex[rng.next_bound(16u64)]
+        let ch: str = std.text.from_utf8_lossy([nibble])
+        out.push(ch)
+        i += 1u64
+    }
+}
+
+priv fn random_uuid(mut rng: Rng) -> str {
+    let s: str = ""
+    push_hex_group(mut s, mut rng, 8u64)
+    s.push("-")
+    push_hex_group(mut s, mut rng, 4u64)
+    s.push("-4")
+    push_hex_group(mut s, mut rng, 3u64)
+    s.push("-a")
+    push_hex_group(mut s, mut rng, 3u64)
+    s.push("-")
+    push_hex_group(mut s, mut rng, 12u64)
+    s
+}
+
+priv fn random_bytes(mut rng: Rng, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push_byte((rng.next_u64() & 255u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+priv fn apply_mutation_rounds(mut rng: Rng, src: [u8], rounds: u64) -> Vec<u8> {
+    let cur: Vec<u8> = Vec.with_capacity_u8(src.len())
+    cur.push_bytes(src)
+    let r: u64 = 0u64
+    while r < rounds {
+        let next: Vec<u8> = mutate_bytes(mut rng, cur.view_of())
+        cur = next
+        r += 1u64
+    }
+    cur
+}
+
+priv fn encode_gauge_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    envs: [str],
+    regions: [str],
+) -> Vec<u8> {
+    let gauge_names: [str] = [
+        "system.cpu.utilization",
+        "system.memory.usage",
+        "app.queue.depth",
+        "runtime.goroutines",
+    ]
+    let name: str = gauge_names[series_idx % gauge_names.len()].clone()
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, name)
+    mw.present_string(2u32, "Generated chaos gauge metric")
+    mw.present_string(3u32, if series_idx % 2u64 == 0u64 { "1" } else { "bytes" })
+
+    let gw = proto.Writer.new()
+    let use_int: bool = rng.next_bool(45u64)
+    let start_ns: u64 = base_ts_ns - 60_000_000_000u64
+    let env_val: str = envs[rng.next_bound(envs.len())].clone()
+    let reg_val: str = regions[rng.next_bound(regions.len())].clone()
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64 + rng.next_bound(1_000u64)
+        dp.fixed64(2u32, start_ns)
+        dp.fixed64(3u32, ts_ns)
+        if use_int {
+            let v: i64 = rng.next_bound(100_000u64).to_i64() - 10_000i64
+            dp.sfixed64(6u32, v)
+        } else {
+            let v: f64 = rng.next_bound(1_000_000u64).to_f64() / 1000.0
+            dp.double(4u32, v)
+        }
+        push_kv_string(mut dp, 7u32, "env", env_val)
+        push_kv_string(mut dp, 7u32, "region", reg_val)
+        if rng.next_bool(12u64) {
+            dp.uint32(8u32, bs_core.FLAG_NO_RECORDED_VALUE)
+        }
+        gw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    mw.message(5u32, gw.finish())
+    mw.finish()
+}
+
+priv fn encode_monotonic_sum_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    envs: [str],
+) -> Vec<u8> {
+    let sum_names: [str] = [
+        "app.requests.total",
+        "app.bytes.sent",
+        "http.server.request.count",
+    ]
+    let name: str = sum_names[series_idx % sum_names.len()].clone()
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, name)
+    mw.present_string(2u32, "Generated cumulative monotonic counter")
+    mw.present_string(3u32, "1")
+
+    let sw = proto.Writer.new()
+    let start_ns: u64 = base_ts_ns - 120_000_000_000u64
+    let running: i64 = rng.next_bound(1_000u64).to_i64()
+    let env_val: str = envs[rng.next_bound(envs.len())].clone()
+    let base_uuid: str = random_uuid(mut rng)
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64
+        let dp_start: u64 = start_ns
+        if j > 0u64 && rng.next_bool(18u64) {
+            // Simulate a counter reset with a newer start timestamp.
+            running = rng.next_bound(25u64).to_i64()
+            dp_start = ts_ns - 1_000_000u64
+        } else {
+            running += 1i64 + rng.next_bound(500u64).to_i64()
+        }
+        dp.fixed64(2u32, dp_start)
+        dp.fixed64(3u32, ts_ns)
+        dp.sfixed64(6u32, running)
+        let entity_id: str = if rng.next_bool(15u64) {
+            "not-a-valid-uuid"
+        } else {
+            base_uuid
+        }
+        push_kv_string(mut dp, 7u32, "entity_id", entity_id)
+        push_kv_string(mut dp, 7u32, "env", env_val)
+        push_kv_bool(mut dp, 7u32, "synthetic", true)
+        sw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    sw.enum_i32(2u32, 2i32) // AGGREGATION_TEMPORALITY_CUMULATIVE
+    sw.bool(3u32, true) // is_monotonic
+    mw.message(7u32, sw.finish())
+    mw.finish()
+}
+
+priv fn encode_non_monotonic_sum_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    regions: [str],
+) -> Vec<u8> {
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "app.active.connections_${series_idx}")
+    mw.present_string(2u32, "Generated non-monotonic cumulative sum")
+    mw.present_string(3u32, "{connection}")
+
+    let sw = proto.Writer.new()
+    let start_ns: u64 = base_ts_ns - 90_000_000_000u64
+    let current: i64 = 100i64 + rng.next_bound(200u64).to_i64()
+    let reg_val: str = regions[rng.next_bound(regions.len())].clone()
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64
+        let delta: i64 = rng.next_bound(120u64).to_i64() - 60i64
+        current += delta
+        dp.fixed64(2u32, start_ns)
+        dp.fixed64(3u32, ts_ns)
+        dp.sfixed64(6u32, current)
+        push_kv_string(mut dp, 7u32, "region", reg_val)
+        push_kv_int(mut dp, 7u32, "shard", (series_idx % 4u64).to_i64())
+        sw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    sw.enum_i32(2u32, 2i32) // AGGREGATION_TEMPORALITY_CUMULATIVE
+    sw.bool(3u32, false) // non-monotonic
+    mw.message(7u32, sw.finish())
+    mw.finish()
+}
+
+priv fn encode_histogram_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    envs: [str],
+) -> Vec<u8> {
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "http.server.duration_${series_idx}")
+    mw.present_string(2u32, "Generated chaos histogram")
+    mw.present_string(3u32, "ms")
+
+    let hw = proto.Writer.new()
+    let start_ns: u64 = base_ts_ns - 30_000_000_000u64
+    let env_val: str = envs[rng.next_bound(envs.len())].clone()
+    let bounds: [f64] = [5.0, 25.0, 100.0, 500.0]
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64
+        let buckets: Vec<u64> = Vec.with_capacity(5u64)
+        let total: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < 5u64 {
+            let c: u64 = rng.next_bound(50u64)
+            buckets.push(c)
+            total += c
+            bi += 1u64
+        }
+        dp.fixed64(2u32, start_ns)
+        dp.fixed64(3u32, ts_ns)
+        dp.fixed64(4u32, total)
+        if rng.next_bool(85u64) {
+            dp.double(5u32, (total.to_f64()) * 12.5)
+        }
+        dp.packed_fixed64(6u32, buckets.view_of())
+        dp.packed_double(7u32, bounds)
+        push_kv_string(mut dp, 9u32, "env", env_val)
+        if rng.next_bool(70u64) {
+            dp.double(11u32, 1.0 + rng.next_bound(4u64).to_f64())
+        }
+        if rng.next_bool(70u64) {
+            dp.double(12u32, 200.0 + rng.next_bound(800u64).to_f64())
+        }
+        hw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    hw.enum_i32(2u32, 2i32) // AGGREGATION_TEMPORALITY_CUMULATIVE
+    mw.message(9u32, hw.finish())
+    mw.finish()
+}
+
+priv fn encode_summary_metric(
+    mut rng: Rng,
+    series_idx: u64,
+    points_per_series: u64,
+    base_ts_ns: u64,
+    regions: [str],
+) -> Vec<u8> {
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "rpc.client.latency_${series_idx}")
+    mw.present_string(2u32, "Generated chaos summary")
+    mw.present_string(3u32, "ms")
+
+    let suw = proto.Writer.new()
+    let start_ns: u64 = base_ts_ns - 45_000_000_000u64
+    let reg_val: str = regions[rng.next_bound(regions.len())].clone()
+    let qs: [f64] = [0.5, 0.9, 0.99]
+
+    let j: u64 = 0u64
+    while j < points_per_series {
+        let dp = proto.Writer.new()
+        let ts_ns: u64 = base_ts_ns + j * 1_000_000_000u64
+        let count: u64 = 10u64 + rng.next_bound(500u64)
+        let sum: f64 = count.to_f64() * (5.0 + rng.next_bound(20u64).to_f64())
+        dp.fixed64(2u32, start_ns)
+        dp.fixed64(3u32, ts_ns)
+        dp.fixed64(4u32, count)
+        dp.double(5u32, sum)
+        let prev_v: f64 = 0.0
+        let qi: u64 = 0u64
+        while qi < qs.len() {
+            let v: f64 = prev_v + 1.0 + rng.next_bound(50u64).to_f64()
+            prev_v = v
+            let qw = proto.Writer.new()
+            qw.double(1u32, qs[qi])
+            qw.double(2u32, v)
+            dp.message(6u32, qw.finish())
+            qi += 1u64
+        }
+        push_kv_string(mut dp, 7u32, "region", reg_val)
+        suw.message(1u32, dp.finish())
+        j += 1u64
+    }
+    mw.message(11u32, suw.finish())
+    mw.finish()
+}
+
+/// Builds an uncompressed OTLP `ExportMetricsServiceRequest` protobuf payload
+/// covering Gauges (Float64/Int64 + FLAG_NO_RECORDED_VALUE), monotonic and
+/// non-monotonic cumulative Int64 Sums, Histograms, and Summaries.
+pub fn build_otlp_metrics_wire(
+    mut rng: Rng,
+    series_count: u64,
+    points_per_series: u64,
+) -> (Vec<u8>, u64) {
+    if series_count == 0u64 || points_per_series == 0u64 {
+        let empty: Vec<u8> = []
+        return (empty, 0u64)
+    }
+
+    let services: [str] = ["svc-alpha", "svc-beta", "svc-gamma", "svc-edge"]
+    let hosts: [str] = ["host-01", "host-02", "host-03", "host-04"]
+    let envs: [str] = ["prod", "staging", "dev"]
+    let regions: [str] = ["us-east-1", "eu-west-1", "ap-south-1"]
+
+    let res = proto.Writer.new()
+    push_kv_string(mut res, 1u32, "service.name", services[rng.next_bound(services.len())].clone())
+    push_kv_string(mut res, 1u32, "host.name", hosts[rng.next_bound(hosts.len())].clone())
+    push_kv_string(mut res, 1u32, "env", envs[rng.next_bound(envs.len())].clone())
+
+    let scope = proto.Writer.new()
+    scope.present_string(1u32, "bs.chaos.meter")
+    scope.present_string(2u32, "1.0.0")
+    push_kv_string(mut scope, 3u32, "component", "chaos-generator")
+    push_kv_string(mut scope, 3u32, "scope.tier", "synthetic")
+
+    let sm = proto.Writer.new()
+    sm.message(1u32, scope.finish())
+
+    let base_ts_ns: u64 = 1_700_000_000_000_000_000u64
+    let total_points: u64 = 0u64
+    let s: u64 = 0u64
+    while s < series_count {
+        let series_ts: u64 = base_ts_ns + s * 10_000_000_000u64
+        let kind_idx: u64 = s % 5u64
+        let metric_bytes: Vec<u8> = if kind_idx == 0u64 {
+            encode_gauge_metric(mut rng, s, points_per_series, series_ts, envs, regions)
+        } else if kind_idx == 1u64 {
+            encode_monotonic_sum_metric(mut rng, s, points_per_series, series_ts, envs)
+        } else if kind_idx == 2u64 {
+            encode_non_monotonic_sum_metric(mut rng, s, points_per_series, series_ts, regions)
+        } else if kind_idx == 3u64 {
+            encode_histogram_metric(mut rng, s, points_per_series, series_ts, envs)
+        } else {
+            encode_summary_metric(mut rng, s, points_per_series, series_ts, regions)
+        }
+        sm.message(2u32, metric_bytes)
+        total_points += points_per_series
+        s += 1u64
+    }
+    sm.present_string(3u32, "https://opentelemetry.io/schemas/1.24.0")
+
+    let rm = proto.Writer.new()
+    rm.message(1u32, res.finish())
+    rm.message(2u32, sm.finish())
+    rm.present_string(3u32, "https://opentelemetry.io/schemas/1.24.0")
+
+    let req = proto.Writer.new()
+    req.message(1u32, rm.finish())
+    (req.finish(), total_points)
+}
+
+priv fn build_oversized_timestamp_wire(mut rng: Rng) -> Vec<u8> {
+    let dp = proto.Writer.new()
+    // Exceeds signed int64 MAX_TIMESTAMP_NS (9_223_372_036_854_775_807).
+    let bad_ts: u64 = 0x8000_0000_0000_0001u64 + rng.next_bound(1000u64)
+    dp.fixed64(3u32, bad_ts)
+    dp.double(4u32, 42.0)
+
+    let gw = proto.Writer.new()
+    gw.message(1u32, dp.finish())
+
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "chaos.oversized_ts")
+    mw.message(5u32, gw.finish())
+
+    let sm = proto.Writer.new()
+    sm.message(2u32, mw.finish())
+
+    let rm = proto.Writer.new()
+    rm.message(2u32, sm.finish())
+
+    let req = proto.Writer.new()
+    req.message(1u32, rm.finish())
+    req.finish()
+}
+
+priv fn build_attr_bomb_wire() -> Vec<u8> {
+    let big_val: str = ""
+    let k: u64 = 0u64
+    while k < 32u64 {
+        big_val.push("aaaaaaaaaaaaaaaa")
+        k += 1u64
+    }
+
+    let dp = proto.Writer.new()
+    dp.fixed64(3u32, 1_700_000_000_000_000_000u64)
+    dp.double(4u32, 1.0)
+    let i: u64 = 0u64
+    while i < 80u64 {
+        push_kv_string(mut dp, 7u32, "bomb_key_${i}", big_val)
+        i += 1u64
+    }
+
+    // Also attach a deeply nested kvlist attribute value.
+    let inner = proto.Writer.new()
+    inner.present_string(1u32, big_val)
+    let depth: u64 = 0u64
+    while depth < 12u64 {
+        let kv = proto.Writer.new()
+        kv.present_string(1u32, "nest_${depth}")
+        kv.message(2u32, inner.finish())
+        let kvlist = proto.Writer.new()
+        kvlist.message(1u32, kv.finish())
+        let next = proto.Writer.new()
+        next.message(6u32, kvlist.finish())
+        inner = next
+        depth += 1u64
+    }
+    let bomb_kv = proto.Writer.new()
+    bomb_kv.present_string(1u32, "nested_bomb")
+    bomb_kv.message(2u32, inner.finish())
+    dp.message(7u32, bomb_kv.finish())
+
+    let gw = proto.Writer.new()
+    gw.message(1u32, dp.finish())
+    let mw = proto.Writer.new()
+    mw.present_string(1u32, "chaos.attr_bomb")
+    mw.message(5u32, gw.finish())
+    let sm = proto.Writer.new()
+    sm.message(2u32, mw.finish())
+    let rm = proto.Writer.new()
+    rm.message(2u32, sm.finish())
+    let req = proto.Writer.new()
+    req.message(1u32, rm.finish())
+    req.finish()
+}
+
+priv fn otlp_content_type() -> str {
+    OTLP_CONTENT_TYPE.clone()
+}
+
+/// Generates either a valid OTLP/HTTP metrics request (identity/gzip/zstd)
+/// or one of the hostile fault variants.
+pub fn generate_otlp_chaos_request(
+    mut rng: Rng,
+    fault_rate_pct: u64,
+    max_series: u64,
+    max_points: u64,
+) -> GeneratedOtlpRequest {
+    let max_s: u64 = if max_series == 0u64 { 1u64 } else { max_series }
+    let max_p: u64 = if max_points == 0u64 { 1u64 } else { max_points }
+
+    if !rng.next_bool(fault_rate_pct) {
+        let series_count: u64 = 1u64 + rng.next_bound(max_s)
+        let points: u64 = 1u64 + rng.next_bound(max_p)
+        let (wire, count): (Vec<u8>, u64) =
+            build_otlp_metrics_wire(mut rng, series_count, points)
+        let enc_choice: u64 = rng.next_bound(3u64)
+        if enc_choice == 0u64 {
+            return GeneratedOtlpRequest {
+                kind: OtlpFaultKind.ValidIdentity,
+                content_type: otlp_content_type(),
+                content_encoding: "",
+                body: wire,
+                expected_datapoints: count,
+            }
+        }
+        if enc_choice == 1u64 {
+            let gz: Vec<u8> = std.compress.gzip.compress(wire.view_of())
+            return GeneratedOtlpRequest {
+                kind: OtlpFaultKind.ValidGzip,
+                content_type: otlp_content_type(),
+                content_encoding: "gzip",
+                body: gz,
+                expected_datapoints: count,
+            }
+        }
+        let zs: Vec<u8> = std.compress.zstd.compress(wire.view_of())
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.ValidZstd,
+            content_type: otlp_content_type(),
+            content_encoding: "zstd",
+            body: zs,
+            expected_datapoints: count,
+        }
+    }
+
+    let fault: u64 = rng.next_bound(9u64)
+    if fault == 0u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 2u64, 2u64)
+        let gz: Vec<u8> = std.compress.gzip.compress(wire.view_of())
+        let corrupt: Vec<u8> = if rng.next_bool(35u64) {
+            random_bytes(mut rng, 1u64 + rng.next_bound(48u64))
+        } else {
+            apply_mutation_rounds(mut rng, gz.view_of(), 1u64 + rng.next_bound(3u64))
+        }
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.CorruptGzip,
+            content_type: otlp_content_type(),
+            content_encoding: "gzip",
+            body: corrupt,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 1u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 2u64, 2u64)
+        let zs: Vec<u8> = std.compress.zstd.compress(wire.view_of())
+        let corrupt: Vec<u8> = if rng.next_bool(35u64) {
+            random_bytes(mut rng, 1u64 + rng.next_bound(48u64))
+        } else {
+            apply_mutation_rounds(mut rng, zs.view_of(), 1u64 + rng.next_bound(3u64))
+        }
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.CorruptZstd,
+            content_type: otlp_content_type(),
+            content_encoding: "zstd",
+            body: corrupt,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 2u64 {
+        let garbage: Vec<u8> = random_bytes(mut rng, 1u64 + rng.next_bound(128u64))
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.BadProtobuf,
+            content_type: otlp_content_type(),
+            content_encoding: "",
+            body: garbage,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 3u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 3u64, 2u64)
+        let mutated: Vec<u8> = apply_mutation_rounds(mut rng, wire.view_of(), 1u64 + rng.next_bound(4u64))
+        let enc_pick: u64 = rng.next_bound(3u64)
+        if enc_pick == 1u64 {
+            return GeneratedOtlpRequest {
+                kind: OtlpFaultKind.MutatedProtobuf,
+                content_type: otlp_content_type(),
+                content_encoding: "gzip",
+                body: std.compress.gzip.compress(mutated.view_of()),
+                expected_datapoints: 0u64,
+            }
+        }
+        if enc_pick == 2u64 {
+            return GeneratedOtlpRequest {
+                kind: OtlpFaultKind.MutatedProtobuf,
+                content_type: otlp_content_type(),
+                content_encoding: "zstd",
+                body: std.compress.zstd.compress(mutated.view_of()),
+                expected_datapoints: 0u64,
+            }
+        }
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.MutatedProtobuf,
+            content_type: otlp_content_type(),
+            content_encoding: "",
+            body: mutated,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 4u64 {
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.OversizedTimestamp,
+            content_type: otlp_content_type(),
+            content_encoding: "",
+            body: build_oversized_timestamp_wire(mut rng),
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 5u64 {
+        let empty: Vec<u8> = []
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.EmptyRequest,
+            content_type: otlp_content_type(),
+            content_encoding: "",
+            body: empty,
+            expected_datapoints: 0u64,
+        }
+    }
+    if fault == 6u64 {
+        let (wire, count): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 1u64, 2u64)
+        let ct: str = if rng.next_bool(50u64) {
+            "application/json"
+        } else {
+            "text/plain"
+        }
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.WrongContentType,
+            content_type: ct,
+            content_encoding: "",
+            body: wire,
+            expected_datapoints: count,
+        }
+    }
+    if fault == 7u64 {
+        let (wire, _c): (Vec<u8>, u64) = build_otlp_metrics_wire(mut rng, 1u64, 2u64)
+        let enc: str = if rng.next_bool(50u64) { "br" } else { "lz4" }
+        return GeneratedOtlpRequest {
+            kind: OtlpFaultKind.UnsupportedEncoding,
+            content_type: otlp_content_type(),
+            content_encoding: enc,
+            body: wire,
+            expected_datapoints: 0u64,
+        }
+    }
+    let bomb: Vec<u8> = build_attr_bomb_wire()
+    GeneratedOtlpRequest {
+        kind: OtlpFaultKind.AmplifiedAttrBomb,
+        content_type: otlp_content_type(),
+        content_encoding: "gzip",
+        body: std.compress.gzip.compress(bomb.view_of()),
+        expected_datapoints: 0u64,
+    }
+}
+
+priv fn generate_indexed_otlp_request(cfg: ChaosConfig, index: u64) -> GeneratedOtlpRequest {
+    let rng: Rng = request_rng(cfg.seed, index)
+    generate_otlp_chaos_request(mut rng, cfg.fault_pct, cfg.series, cfg.samples)
+}
+
+priv fn make_otlp_client_request(
+    url: str,
+    move generated: GeneratedOtlpRequest,
+    timeout_ms: u64,
+) -> Option<http.ClientRequest> {
+    let GeneratedOtlpRequest {
+        kind: _,
+        content_type,
+        content_encoding,
+        body,
+        expected_datapoints: _,
+    } = move generated
+
+    let outcome: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let req0: http.ClientRequest = http.ClientRequest.new(http.Method.Post, url)
+        let req1: http.ClientRequest = req0.with_header("Content-Type", content_type)?
+        let req2: http.ClientRequest = if content_encoding.is_empty() || content_encoding == "identity" {
+            req1
+        } else {
+            req1.with_header("Content-Encoding", content_encoding)?
+        }
+        let timeout: http.ClientTimeout = http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        }
+        let req3: http.ClientRequest = req2.with_timeout(timeout)
+        let req4: http.ClientRequest = req3.with_bytes_body(move body)
+        Result<http.ClientRequest, http.InvalidHeader>.Ok(req4)
+    } catch {
+        err => Result<http.ClientRequest, http.InvalidHeader>.Err(err),
+    }
+    match outcome {
+        .Ok(req) => Option.Some(req),
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn otlp_chaos_worker(
+    cfg: ChaosConfig,
+    next_index: std.sync.Atomic<u64>,
+    aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>>,
+) needs { http.Client } {
+    let local: ChaosReport = ChaosReport.empty()
+    loop {
+        let idx: u64 = next_index.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        if idx >= cfg.requests {
+            break
+        }
+        local.requests_sent += 1u64
+        let generated: GeneratedOtlpRequest = generate_indexed_otlp_request(cfg, idx)
+        let kind: OtlpFaultKind = generated.kind
+        let expected_points: u64 = generated.expected_datapoints
+        let body_len: u64 = generated.body.len()
+        if kind.is_fault() {
+            local.faults_sent += 1u64
+        } else {
+            local.valid_sent += 1u64
+        }
+        local.samples_sent += expected_points
+        local.bytes_sent += body_len
+
+        let request_opt: Option<http.ClientRequest> =
+            make_otlp_client_request(cfg.url, move generated, cfg.timeout_ms)
+        match request_opt {
+            .None => {
+                local.transport_errors += 1u64
+            },
+            .Some(req) => {
+                let resp_res: Result<http.ClientResponse, http.ClientError> =
+                    try http.Client.execute(req)
+                match resp_res {
+                    .Ok(resp) => {
+                        local.record_status(resp.status)
+                    },
+                    .Err(_) => {
+                        local.transport_errors += 1u64
+                    },
+                }
+            },
+        }
+    }
+    std.sync.Shared.with_mutex<ChaosReport, ()>(
+        aggregate,
+        |mut total: ChaosReport| {
+            total.merge(local)
+        },
+    )
+}
+
+/// Runs `cfg.requests` generated OTLP/HTTP metrics chaos requests across `cfg.workers` concurrent tasks.
+pub fn run_otlp_chaos_against_client(cfg: ChaosConfig) -> ChaosReport
+needs { http.Client, std.tasks.Tasks, std.sys.Clock } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let worker_count: u64 = if cfg.workers == 0u64 { 1u64 } else { cfg.workers }
+    let next_index: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>> =
+        std.sync.Shared.new_mutex<ChaosReport>(ChaosReport.empty())
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.with_capacity(worker_count)
+        let w: u64 = 0u64
+        while w < worker_count {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                otlp_chaos_worker(cfg, next_index, aggregate)
+            }
+            tasks.push(move task)
+            w += 1u64
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move tasks,
+            |move task: std.tasks.Task<(), std.tasks.NoError>| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move task)
+            },
+        )
+    }
+
+    let report: ChaosReport = match std.sync.Shared.try_unwrap_mutex<ChaosReport>(
+        move aggregate,
+    ) {
+        .Ok(value) => value,
+        .Err(shared) => {
+            let value: ChaosReport = std.sync.Shared.with_mutex<ChaosReport, ChaosReport>(
+                shared,
+                |mut r: ChaosReport| -> ChaosReport { r },
+            )
+            std.sync.Shared.release_mutex<ChaosReport>(move shared)
+            value
+        },
+    }
+    let end_ns: u64 = std.sys.Clock.now()
+    report.elapsed_ms = std.u64.saturating_sub(end_ns, start_ns) / 1_000_000u64
+    report
+}

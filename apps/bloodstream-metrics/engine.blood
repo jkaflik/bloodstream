@@ -1,0 +1,656 @@
+/// Single-threaded metrics routing, transform, delta conversion, projection,
+/// Native encoding, and durable multi-route spool commit engine.
+namespace bloodstream_metrics
+
+/// Paired spool route name and pre-built ClickHouse HTTP insert target.
+pub struct RouteTarget {
+    pub route_name: str
+    pub prepared: bs_clickhouse.PreparedInsert
+}
+
+/// Pre-compiled pipeline stage combining declarative transforms, optional
+/// stateful cumulative-to-delta conversion, and optional table projection.
+pub struct CompiledPipeline {
+    pub name: str
+    pub transform: bs_transform.CompiledTransform
+    pub delta: Option<bs_transform.DeltaConverter>
+    pub projection: Option<bs_projection.CompiledProjection>
+    pub delta_state_path: str
+}
+
+/// Encoded route segment staged prior to durable spool reservation and write.
+priv struct StagedSegment {
+    route: str
+    records: u64
+    payload: Vec<u8>
+}
+
+/// Deferred telemetry drop count recorded only after a batch commits.
+priv struct PendingDrop {
+    pipeline: str
+    count: u64
+}
+
+/// Result of the single-lock Phase 2 reservation pass across all staged segments.
+priv struct ReserveBatchResult {
+    status: u16
+    err_route: str
+    err_msg: str
+    reserved: Vec<bs_spool.SpoolSegment>
+}
+
+/// Stateful metrics engine that compiles configured pipelines, restores
+/// persisted delta state on startup, and persists encoded Native blocks
+/// into a `bs_spool.MultiSpool`.
+pub struct MetricsEngine {
+    priv targets: Vec<RouteTarget>
+    priv pipelines: Vec<CompiledPipeline>
+    priv ch_cfg: bs_clickhouse.ClickHouseConfig
+    priv comp_tag: str
+    priv scratch: bs_clickhouse.EncodeScratch
+}
+
+priv fn compression_tag(c: bs_clickhouse.Compression) -> str {
+    match c {
+        .Zstd => "zstd",
+        .Lz4 => "lz4",
+        .None => "none",
+    }
+}
+
+priv fn compression_from_tag(tag: str) -> bs_clickhouse.Compression {
+    if tag == "lz4" {
+        bs_clickhouse.Compression.Lz4
+    } else if tag == "none" {
+        bs_clickhouse.Compression.None
+    } else {
+        bs_clickhouse.Compression.Zstd
+    }
+}
+
+priv fn make_otel_targets(
+    cfg: MetricsAppConfig,
+    prefix: str,
+) -> Vec<RouteTarget> fails { ConfigError } {
+    let out: Vec<RouteTarget> = Vec.with_capacity(4u64)
+    let g_name: str = "${prefix}_gauge"
+    let s_name: str = "${prefix}_sum"
+    let h_name: str = "${prefix}_histogram"
+    let q_name: str = "${prefix}_summary"
+
+    let g_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_gauge_table)
+    let s_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_sum_table)
+    let h_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_histogram_table)
+    let q_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(cfg, cfg.ch_database, cfg.otel_summary_table)
+
+    let pg: bs_clickhouse.PreparedInsert = try {
+        bs_clickhouse.PreparedInsert.for_otel_metrics_gauge(g_cfg)?
+    } catch {
+        bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${g_name}`: ${msg}" },
+    }
+    let ps: bs_clickhouse.PreparedInsert = try {
+        bs_clickhouse.PreparedInsert.for_otel_metrics_sum(s_cfg)?
+    } catch {
+        bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${s_name}`: ${msg}" },
+    }
+    let ph: bs_clickhouse.PreparedInsert = try {
+        bs_clickhouse.PreparedInsert.for_otel_metrics_histogram(h_cfg)?
+    } catch {
+        bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${h_name}`: ${msg}" },
+    }
+    let pq: bs_clickhouse.PreparedInsert = try {
+        bs_clickhouse.PreparedInsert.for_otel_metrics_summary(q_cfg)?
+    } catch {
+        bs_core.SinkError { msg, .. } => fail ConfigError { msg: "route `${q_name}`: ${msg}" },
+    }
+
+    out.push(RouteTarget { route_name: g_name, prepared: pg })
+    out.push(RouteTarget { route_name: s_name, prepared: ps })
+    out.push(RouteTarget { route_name: h_name, prepared: ph })
+    out.push(RouteTarget { route_name: q_name, prepared: pq })
+    out
+}
+
+priv fn load_delta_state_if_present(
+    mut dc: bs_transform.DeltaConverter,
+    path: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return
+    }
+    let exists: bool = match (try std.sys.Fs.exists(path)) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        return
+    }
+    let data: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: warning: failed to read delta state `${path}`: ${kind}")
+            return
+        },
+        std.Malformed { at: _ } => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: warning: delta state `${path}` is not valid UTF-8")
+            return
+        },
+    }
+    let restored: u64 = dc.restore_state(data)
+    let trimmed: str = data.trim()
+    if restored == 0u64 && !trimmed.is_empty() && trimmed != "BSD1" {
+        std.sys.Stdio.eprintln("bloodstream-metrics: warning: delta state `${path}` restored 0 series (invalid header or corrupt checkpoint)")
+    }
+}
+
+priv fn persist_delta_state(
+    path: str,
+    dc: bs_transform.DeltaConverter,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return true
+    }
+    let snap: str = dc.snapshot_state()
+    let bytes: Vec<u8> = Vec.with_capacity_u8(snap.len())
+    bytes.push_str(snap)
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(()) => true,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bloodstream-metrics: warning: failed to write delta state `${path}`: ${err.kind}")
+            false
+        },
+    }
+}
+
+/// Compiles routes and pipelines from `cfg`, restoring any persisted delta
+/// converter state from `${cfg.state_dir}/delta_<pipeline.name>.state`.
+pub fn MetricsEngine.new(cfg: MetricsAppConfig) -> MetricsEngine needs { std.sys.Fs, std.sys.Stdio } fails { ConfigError } {
+    cfg_validate(cfg)?
+    let targets: Vec<RouteTarget> = []
+    let pipelines: Vec<CompiledPipeline> = []
+    let has_delta: bool = false
+
+    if cfg.pipelines.is_empty() {
+        let defaults: Vec<RouteTarget> = make_otel_targets(cfg, "otel")?
+        let i: u64 = 0u64
+        while i < defaults.len() {
+            targets.push(defaults[i].clone())
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < cfg.pipelines.len() {
+            let spec = cfg.pipelines[i]
+            let transform: bs_transform.CompiledTransform = try {
+                bs_transform.CompiledTransform.compile(spec.transform)?
+            } catch {
+                bs_transform.TransformError { msg } => {
+                    fail ConfigError { msg: "pipeline `${spec.name}` transform error: ${msg}" }
+                },
+            }
+            let delta_state_path: str = "${cfg.state_dir}/delta_${spec.name}.state"
+            let delta: Option<bs_transform.DeltaConverter> = match transform.delta {
+                .Some(dcfg) => {
+                    if dcfg.enabled {
+                        has_delta = true
+                        let dc: bs_transform.DeltaConverter = bs_transform.DeltaConverter.new(dcfg)
+                        load_delta_state_if_present(mut dc, delta_state_path)
+                        .Some(dc)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let projection: Option<bs_projection.CompiledProjection> = match spec.projection {
+                .Some(pspec) => {
+                    let compiled: bs_projection.CompiledProjection = try {
+                        bs_projection.CompiledProjection.compile(pspec)?
+                    } catch {
+                        bs_projection.ProjectionError { msg } => {
+                            fail ConfigError { msg: "pipeline `${spec.name}` projection error: ${msg}" }
+                        },
+                    }
+                    let col_names: Vec<str> = compiled.column_names()
+                    let proj_ch_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(
+                        cfg,
+                        compiled.database(),
+                        compiled.table(),
+                    )
+                    let prepared: bs_clickhouse.PreparedInsert = try {
+                        bs_clickhouse.PreparedInsert.for_columns(proj_ch_cfg, col_names.view_of())?
+                    } catch {
+                        bs_core.SinkError { msg, .. } => {
+                            fail ConfigError { msg: "pipeline `${spec.name}` insert target error: ${msg}" }
+                        },
+                    }
+                    targets.push(RouteTarget {
+                        route_name: spec.name.clone()
+                        prepared: prepared
+                    })
+                    .Some(compiled)
+                },
+                .None => {
+                    let typed: Vec<RouteTarget> = make_otel_targets(cfg, spec.name)?
+                    let k: u64 = 0u64
+                    while k < typed.len() {
+                        targets.push(typed[k].clone())
+                        k += 1u64
+                    }
+                    .None
+                },
+            }
+            pipelines.push(CompiledPipeline {
+                name: spec.name.clone()
+                transform: transform
+                delta: delta
+                projection: projection
+                delta_state_path: delta_state_path
+            })
+            i += 1u64
+        }
+    }
+
+    if has_delta {
+        try {
+            std.sys.Fs.make_dir_all(cfg.state_dir)?
+        } catch {
+            err => fail ConfigError { msg: "failed to create state_dir `${cfg.state_dir}`: ${err.kind}" },
+        }
+    }
+
+    let base_ch_cfg: bs_clickhouse.ClickHouseConfig = clone_ch_config_for_table(
+        cfg,
+        cfg.ch_database,
+        cfg.otel_gauge_table,
+    )
+    MetricsEngine {
+        targets: targets
+        pipelines: pipelines
+        ch_cfg: base_ch_cfg
+        comp_tag: compression_tag(cfg.ch_compression)
+        scratch: bs_clickhouse.EncodeScratch.new()
+    }
+}
+
+/// Returns all registered spool route names in registration order.
+pub fn MetricsEngine.route_names(e: MetricsEngine) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(e.targets.len())
+    let i: u64 = 0u64
+    while i < e.targets.len() {
+        out.push(e.targets[i].route_name.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a cloned copy of all `(route_name, PreparedInsert)` targets.
+pub fn MetricsEngine.route_targets(e: MetricsEngine) -> Vec<RouteTarget> {
+    let out: Vec<RouteTarget> = Vec.with_capacity(e.targets.len())
+    let i: u64 = 0u64
+    while i < e.targets.len() {
+        out.push(e.targets[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Looks up the pre-built `PreparedInsert` for `route`.
+pub fn MetricsEngine.route_target(e: MetricsEngine, route: str) -> Option<bs_clickhouse.PreparedInsert> {
+    let i: u64 = 0u64
+    while i < e.targets.len() {
+        if e.targets[i].route_name == route {
+            return .Some(e.targets[i].prepared.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn patch_missing_metric_timestamps(mut batch: bs_core.MetricBatch, wall_ns: i64) {
+    let i: u64 = 0u64
+    while i < batch.time_ns.len() {
+        if batch.time_ns[i] == 0i64 {
+            batch.time_ns[i] = wall_ns
+        }
+        i += 1u64
+    }
+}
+
+priv fn total_staged_records(segments: [StagedSegment]) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < segments.len() {
+        total = std.u64.saturating_add(total, segments[i].records)
+        i += 1u64
+    }
+    total
+}
+
+priv fn abort_reserved_segments(
+    mut ms: bs_spool.MultiSpool,
+    segments: [StagedSegment],
+    reserved: [bs_spool.SpoolSegment],
+) {
+    let k: u64 = 0u64
+    while k < reserved.len() {
+        ms.abort(segments[k].route, reserved[k])
+        k += 1u64
+    }
+}
+
+priv fn reserve_all_segments_locked(
+    mut ms: bs_spool.MultiSpool,
+    segments: [StagedSegment],
+    comp_tag: str,
+    pm: MetricsTelemetry,
+) -> ReserveBatchResult {
+    let reserved: Vec<bs_spool.SpoolSegment> = Vec.with_capacity(segments.len())
+    let fail_status: u16 = 200u16
+    let err_route: str = ""
+    let err_msg: str = ""
+    let i: u64 = 0u64
+    while i < segments.len() {
+        let seg = segments[i]
+        let res_outcome: Result<bs_spool.ReserveOutcome, bs_spool.SpoolError> = try {
+            ms.reserve(seg.route, seg.records, seg.payload.len(), comp_tag)?
+        }
+        match move res_outcome {
+            .Ok(bs_spool.ReserveOutcome.Reserved { seg: sp_seg }) => {
+                reserved.push(sp_seg)
+            },
+            .Ok(bs_spool.ReserveOutcome.Oversized) => {
+                fail_status = 413u16
+                break
+            },
+            .Ok(bs_spool.ReserveOutcome.Full) => {
+                if fail_status == 200u16 {
+                    fail_status = 503u16
+                }
+            },
+            .Err(bs_spool.SpoolError { msg, .. }) => {
+                fail_status = 500u16
+                err_route = seg.route.clone()
+                err_msg = msg
+                break
+            },
+        }
+        i += 1u64
+    }
+    if fail_status != 200u16 {
+        abort_reserved_segments(mut ms, segments, reserved.view_of())
+        pm.update_spool(ms.stats())
+        return ReserveBatchResult {
+            status: fail_status
+            err_route: err_route
+            err_msg: err_msg
+            reserved: []
+        }
+    }
+    pm.update_spool(ms.stats())
+    ReserveBatchResult {
+        status: 200u16
+        err_route: ""
+        err_msg: ""
+        reserved: reserved
+    }
+}
+
+priv fn encode_typed_otel_segments(
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    prefix: str,
+    batch: bs_core.MetricBatch,
+    mut sc: bs_clickhouse.EncodeScratch,
+    mut out: Vec<StagedSegment>,
+) -> () fails { bs_core.SinkError } {
+    let (gn, g_payload) = bs_clickhouse.encode_and_compress_metric_gauges(ch_cfg, batch, mut sc)?
+    if gn > 0u64 && !g_payload.is_empty() {
+        out.push(StagedSegment { route: "${prefix}_gauge", records: gn, payload: g_payload })
+    }
+    let (sn, s_payload) = bs_clickhouse.encode_and_compress_metric_sums(ch_cfg, batch, mut sc)?
+    if sn > 0u64 && !s_payload.is_empty() {
+        out.push(StagedSegment { route: "${prefix}_sum", records: sn, payload: s_payload })
+    }
+    let (hn, h_payload) = bs_clickhouse.encode_and_compress_metric_histograms(ch_cfg, batch, mut sc)?
+    if hn > 0u64 && !h_payload.is_empty() {
+        out.push(StagedSegment { route: "${prefix}_histogram", records: hn, payload: h_payload })
+    }
+    let (qn, q_payload) = bs_clickhouse.encode_and_compress_metric_summaries(ch_cfg, batch, mut sc)?
+    if qn > 0u64 && !q_payload.is_empty() {
+        out.push(StagedSegment { route: "${prefix}_summary", records: qn, payload: q_payload })
+    }
+}
+
+priv fn apply_and_persist_delta_patches(
+    mut e: MetricsEngine,
+    move patches: Vec<Option<bs_transform.DeltaPatch>>,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0u64
+    let n: u64 = std.num.min<u64>(e.pipelines.len(), patches.len())
+    while i < n {
+        match std.mem.replace(mut patches[i], Option.None) {
+            .Some(patch) => {
+                if !patch.is_empty() {
+                    let delta_path: str = e.pipelines[i].delta_state_path.clone()
+                    match std.mem.replace(mut e.pipelines[i].delta, Option.None) {
+                        .Some(dc) => {
+                            dc.apply_patch(patch)
+                            let _ = persist_delta_state(delta_path, dc)
+                            e.pipelines[i].delta = Option.Some(dc)
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn record_pending_drops(
+    pm: MetricsTelemetry,
+    transform_drops: [PendingDrop],
+    projection_drops: [PendingDrop],
+) {
+    let i: u64 = 0u64
+    while i < transform_drops.len() {
+        pm.record_transform_dropped(transform_drops[i].pipeline, transform_drops[i].count)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < projection_drops.len() {
+        pm.record_projection_dropped(projection_drops[j].pipeline, projection_drops[j].count)
+        j += 1u64
+    }
+}
+
+/// Processes `batch` through either default typed OTel routing or all compiled
+/// pipelines using a 4-phase all-or-nothing transaction across all routes and
+/// delta converters:
+/// 1. Compute transforms, staged delta patches, and encoded payloads (zero mutation).
+/// 2. Reserve every segment inside one spool mutex acquisition (abort all on failure).
+/// 3. Write segment files lock-free outside the spool mutex (abort + unlink all on failure).
+/// 4. Commit all reservations in one lock, apply delta patches, and persist checkpoints.
+/// Returns `200`, `503` (spool full), `413` (oversized), or `500`.
+pub fn MetricsEngine.process_and_spool(
+    mut e: MetricsEngine,
+    mut batch: bs_core.MetricBatch,
+    spool: std.sync.Shared<std.sync.Mutex<bs_spool.MultiSpool>>,
+    pm: MetricsTelemetry,
+) -> u16 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if batch.is_empty() {
+        return 200u16
+    }
+    patch_missing_metric_timestamps(mut batch, std.sys.Clock.wall().ns)
+    batch.freeze()
+
+    // Phase 1: Compute & Encode (zero mutation of DeltaConverter or MultiSpool).
+    let staged_segments: Vec<StagedSegment> = []
+    let staged_patches: Vec<Option<bs_transform.DeltaPatch>> = Vec.with_capacity(e.pipelines.len())
+    let pending_transform_drops: Vec<PendingDrop> = []
+    let pending_projection_drops: Vec<PendingDrop> = []
+
+    if e.pipelines.is_empty() {
+        let enc_res: Result<(), bs_core.SinkError> = try {
+            encode_typed_otel_segments(e.ch_cfg, "otel", batch, mut e.scratch, mut staged_segments)?
+        }
+        e.scratch.trim_if_oversized(8_388_608u64)
+        if enc_res is .Err(bs_core.SinkError { msg, .. }) {
+            pm.enqueue_failed_total.add(batch.len())
+            std.sys.Stdio.eprintln("bloodstream-metrics: encode failed: ${msg}")
+            return 500u16
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < e.pipelines.len() {
+            let p_name: str = e.pipelines[i].name.clone()
+            let (transformed, tstats) = e.pipelines[i].transform.apply_with_stats(batch)
+            if tstats.dropped_rows > 0u64 {
+                pending_transform_drops.push(PendingDrop { pipeline: p_name.clone(), count: tstats.dropped_rows })
+            }
+            if transformed.is_empty() {
+                staged_patches.push(Option.None)
+                i += 1u64
+                continue
+            }
+
+            let (working, opt_patch) = match std.mem.replace(mut e.pipelines[i].delta, Option.None) {
+                .Some(dc) => {
+                    let (converted, patch) = dc.convert_batch_staged(transformed)
+                    e.pipelines[i].delta = Option.Some(dc)
+                    (converted, Option<bs_transform.DeltaPatch>.Some(patch))
+                },
+                .None => (transformed, Option<bs_transform.DeltaPatch>.None),
+            }
+            staged_patches.push(move opt_patch)
+
+            if !working.is_empty() {
+                match e.pipelines[i].projection {
+                    .Some(proj) => {
+                        let (block, pstats) = proj.project(working)
+                        if pstats.dropped_error_rows > 0u64 {
+                            pending_projection_drops.push(PendingDrop {
+                                pipeline: p_name.clone()
+                                count: pstats.dropped_error_rows
+                            })
+                        }
+                        if block.rows > 0u64 {
+                            let enc: Result<Vec<u8>, bs_core.SinkError> = try {
+                                bs_clickhouse.encode_and_compress_block_with_scratch(
+                                    e.ch_cfg,
+                                    block,
+                                    mut e.scratch,
+                                )?
+                            }
+                            match move enc {
+                                .Ok(payload) => {
+                                    staged_segments.push(StagedSegment {
+                                        route: p_name.clone()
+                                        records: block.rows
+                                        payload: payload
+                                    })
+                                },
+                                .Err(bs_core.SinkError { msg, .. }) => {
+                                    e.scratch.trim_if_oversized(8_388_608u64)
+                                    std.sys.Stdio.eprintln("bloodstream-metrics: encode failed (pipeline=${p_name}): ${msg}")
+                                    pm.enqueue_failed_total.add(block.rows)
+                                    return 500u16
+                                },
+                            }
+                        }
+                    },
+                    .None => {
+                        let enc_res: Result<(), bs_core.SinkError> = try {
+                            encode_typed_otel_segments(e.ch_cfg, p_name, working, mut e.scratch, mut staged_segments)?
+                        }
+                        if enc_res is .Err(bs_core.SinkError { msg, .. }) {
+                            e.scratch.trim_if_oversized(8_388_608u64)
+                            std.sys.Stdio.eprintln("bloodstream-metrics: encode failed (pipeline=${p_name}): ${msg}")
+                            pm.enqueue_failed_total.add(working.len())
+                            return 500u16
+                        }
+                    },
+                }
+            }
+            i += 1u64
+        }
+        e.scratch.trim_if_oversized(8_388_608u64)
+    }
+
+    if staged_segments.is_empty() {
+        apply_and_persist_delta_patches(mut e, move staged_patches)
+        record_pending_drops(pm, pending_transform_drops.view_of(), pending_projection_drops.view_of())
+        return 200u16
+    }
+
+    let total_records: u64 = total_staged_records(staged_segments.view_of())
+
+    // Phase 2: Single-Lock All-or-Nothing Reserve.
+    let res_batch: ReserveBatchResult = std.sync.Shared.with_mutex(spool, |mut ms| {
+        reserve_all_segments_locked(mut ms, staged_segments.view_of(), e.comp_tag, pm)
+    })
+    if res_batch.status != 200u16 {
+        if res_batch.status == 500u16 {
+            std.sys.Stdio.eprintln("bloodstream-metrics: spool reserve error (route=${res_batch.err_route}): ${res_batch.err_msg}")
+        }
+        pm.enqueue_failed_total.add(total_records)
+        return res_batch.status
+    }
+    let reserved: Vec<bs_spool.SpoolSegment> = res_batch.reserved
+
+    // Phase 3: Lock-Free Disk Writes.
+    let written_count: u64 = 0u64
+    let write_failed: bool = false
+    let w: u64 = 0u64
+    while w < staged_segments.len() {
+        let seg = staged_segments[w]
+        let wr: Result<(), bs_spool.SpoolError> = try {
+            bs_spool.write_segment_file(reserved[w], seg.payload)?
+        }
+        match wr {
+            .Ok(()) => {
+                written_count += 1u64
+            },
+            .Err(bs_spool.SpoolError { msg, .. }) => {
+                std.sys.Stdio.eprintln("bloodstream-metrics: spool write error (route=${seg.route}): ${msg}")
+                write_failed = true
+                break
+            },
+        }
+        w += 1u64
+    }
+    if write_failed {
+        std.sync.Shared.with_mutex(spool, |mut ms| {
+            abort_reserved_segments(mut ms, staged_segments.view_of(), reserved.view_of())
+            pm.update_spool(ms.stats())
+        })
+        let cleanup_limit: u64 = std.num.min<u64>(std.u64.saturating_add(written_count, 1u64), reserved.len())
+        let c: u64 = 0u64
+        while c < cleanup_limit {
+            match (try bs_spool.unlink_segment_file(reserved[c])) {
+                .Ok(()) => (),
+                .Err(bs_spool.SpoolError { msg: umsg, .. }) => {
+                    std.sys.Stdio.eprintln("bloodstream-metrics: warning: rollback unlink failed (route=${staged_segments[c].route}): ${umsg}")
+                },
+            }
+            c += 1u64
+        }
+        pm.enqueue_failed_total.add(total_records)
+        return 500u16
+    }
+
+    // Phase 4: Single-Lock Commit + Apply Delta Patches + Checkpoint.
+    std.sync.Shared.with_mutex(spool, |mut ms| {
+        let k: u64 = 0u64
+        while k < reserved.len() {
+            ms.commit(staged_segments[k].route, reserved[k])
+            k += 1u64
+        }
+        pm.update_spool(ms.stats())
+    })
+    apply_and_persist_delta_patches(mut e, move staged_patches)
+    record_pending_drops(pm, pending_transform_drops.view_of(), pending_projection_drops.view_of())
+    200u16
+}

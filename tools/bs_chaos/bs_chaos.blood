@@ -76,9 +76,17 @@ pub struct GeneratedRequest {
     pub expected_samples: u64,
 }
 
-/// Runtime configuration for `run_chaos_against_client`.
+/// Target protocol mode for the live chaos driver.
+@derive(Copy, Eq, Show)
+pub enum ChaosMode {
+    Prw,
+    OtlpMetrics,
+}
+
+/// Runtime configuration for `run_chaos_against_client` and `run_otlp_chaos_against_client`.
 @derive(Eq, Show)
 pub struct ChaosConfig {
+    pub mode: ChaosMode = ChaosMode.Prw,
     pub url: str,
     pub workers: u64,
     pub requests: u64,
@@ -91,6 +99,7 @@ pub struct ChaosConfig {
 
 pub fn ChaosConfig.default() -> ChaosConfig {
     ChaosConfig {
+        mode: ChaosMode.Prw,
         url: "http://127.0.0.1:9090/api/v1/write",
         workers: 4u64,
         requests: 200u64,
@@ -106,6 +115,7 @@ pub fn ChaosConfig.default() -> ChaosConfig {
 @derive(Eq, Show)
 pub struct ChaosReport {
     pub requests_sent: u64,
+    pub status_200: u64,
     pub status_204: u64,
     pub status_400: u64,
     pub status_413: u64,
@@ -127,6 +137,7 @@ pub struct ChaosReport {
 pub fn ChaosReport.empty() -> ChaosReport {
     ChaosReport {
         requests_sent: 0u64,
+        status_200: 0u64,
         status_204: 0u64,
         status_400: 0u64,
         status_413: 0u64,
@@ -146,7 +157,9 @@ pub fn ChaosReport.empty() -> ChaosReport {
 }
 
 pub fn ChaosReport.record_status(mut r: ChaosReport, status: u16) {
-    if status == 204u16 {
+    if status == 200u16 {
+        r.status_200 += 1u64
+    } else if status == 204u16 {
         r.status_204 += 1u64
     } else if status == 400u16 {
         r.status_400 += 1u64
@@ -167,6 +180,7 @@ pub fn ChaosReport.record_status(mut r: ChaosReport, status: u16) {
 
 pub fn ChaosReport.merge(mut r: ChaosReport, other: ChaosReport) {
     r.requests_sent += other.requests_sent
+    r.status_200 += other.status_200
     r.status_204 += other.status_204
     r.status_400 += other.status_400
     r.status_413 += other.status_413
@@ -831,11 +845,36 @@ priv fn env_parse_u64(name: str) -> Option<u64> needs { std.sys.Env } {
     }
 }
 
-priv fn config_from_env() -> ChaosConfig needs { std.sys.Env } {
+priv fn parse_chaos_mode(raw: str) -> Option<ChaosMode> {
+    if raw == "prw" {
+        Option.Some(ChaosMode.Prw)
+    } else if raw == "otlp-metrics" {
+        Option.Some(ChaosMode.OtlpMetrics)
+    } else {
+        Option.None
+    }
+}
+
+priv fn config_from_env() -> (ChaosConfig, bool) needs { std.sys.Env } {
     let cfg: ChaosConfig = ChaosConfig.default()
-    match std.sys.Env.var("CHAOS_URL") {
-        .Some(v) => { cfg.url = v },
+    let url_set: bool = false
+    match std.sys.Env.var("CHAOS_MODE") {
+        .Some(v) => {
+            if parse_chaos_mode(v) is .Some(m) {
+                cfg.mode = m
+            }
+        },
         .None => (),
+    }
+    match std.sys.Env.var("CHAOS_URL") {
+        .Some(v) => {
+            cfg.url = v
+            url_set = true
+        },
+        .None => (),
+    }
+    if !url_set && cfg.mode == ChaosMode.OtlpMetrics {
+        cfg.url = DEFAULT_OTLP_URL.clone()
     }
     if env_parse_u64("CHAOS_WORKERS") is .Some(v) {
         cfg.workers = v
@@ -858,7 +897,7 @@ priv fn config_from_env() -> ChaosConfig needs { std.sys.Env } {
     if env_parse_u64("CHAOS_SAMPLES") is .Some(v) {
         cfg.samples = v
     }
-    cfg
+    (cfg, url_set)
 }
 
 priv fn cli_error(msg: str) -> ParsedCli {
@@ -869,8 +908,9 @@ priv fn cli_error(msg: str) -> ParsedCli {
     }
 }
 
-priv fn parse_chaos_args(args: [str], base: ChaosConfig) -> ParsedCli {
+priv fn parse_chaos_args(args: [str], base: ChaosConfig, base_url_set: bool) -> ParsedCli {
     let cfg: ChaosConfig = base.clone()
+    let url_set: bool = base_url_set
     let i: u64 = 0u64
     while i < args.len() {
         let arg: str = args[i].clone()
@@ -881,12 +921,25 @@ priv fn parse_chaos_args(args: [str], base: ChaosConfig) -> ParsedCli {
                 error: Option.None,
             }
         }
+        if arg == "--mode" {
+            i += 1u64
+            if i >= args.len() {
+                return cli_error("--mode requires a value (prw or otlp-metrics)")
+            }
+            match parse_chaos_mode(args[i]) {
+                .Some(m) => { cfg.mode = m },
+                .None => { return cli_error("--mode must be 'prw' or 'otlp-metrics'") },
+            }
+            i += 1u64
+            continue
+        }
         if arg == "--url" {
             i += 1u64
             if i >= args.len() {
                 return cli_error("--url requires a value")
             }
             cfg.url = args[i].clone()
+            url_set = true
             i += 1u64
             continue
         }
@@ -981,6 +1034,9 @@ priv fn parse_chaos_args(args: [str], base: ChaosConfig) -> ParsedCli {
         }
         return cli_error("unknown option: ${arg}")
     }
+    if !url_set && cfg.mode == ChaosMode.OtlpMetrics {
+        cfg.url = DEFAULT_OTLP_URL.clone()
+    }
     ParsedCli {
         config: cfg,
         help: false,
@@ -989,7 +1045,7 @@ priv fn parse_chaos_args(args: [str], base: ChaosConfig) -> ParsedCli {
 }
 
 priv fn read_cli() -> ParsedCli needs { std.sys.Env } {
-    let base: ChaosConfig = config_from_env()
+    let (base, url_set): (ChaosConfig, bool) = config_from_env()
     let args: Vec<str> = []
     let i: u64 = 0u64
     loop {
@@ -1001,28 +1057,30 @@ priv fn read_cli() -> ParsedCli needs { std.sys.Env } {
             .None => break,
         }
     }
-    parse_chaos_args(args, base)
+    parse_chaos_args(args, base, url_set)
 }
 
 pub fn usage_text() -> str {
     let lines: Vec<str> = []
     lines.push("Usage: bs_chaos [options]")
     lines.push("")
-    lines.push("Live Prometheus Remote Write 2.0 chaos and load driver for Bloodstream.")
+    lines.push("Live Prometheus Remote Write 2.0 and OTLP metrics chaos/load driver for Bloodstream.")
     lines.push("")
     lines.push("Options:")
-    lines.push("  --url <url>            Target endpoint (default: http://127.0.0.1:9090/api/v1/write)")
+    lines.push("  --mode <mode>          Protocol mode: prw or otlp-metrics (default: prw)")
+    lines.push("  --url <url>            Target endpoint (default: http://127.0.0.1:9090/api/v1/write,")
+    lines.push("                         or http://127.0.0.1:4318/v1/metrics for --mode otlp-metrics)")
     lines.push("  --workers <n>          Concurrent worker tasks (default: 4)")
     lines.push("  --requests <n>         Total requests sent (default: 200)")
     lines.push("  --fault-pct <0..100>   Percentage of hostile/malformed requests (default: 25)")
     lines.push("  --seed <u64>           Deterministic PRNG seed (default: 0x5eedcafe1337)")
     lines.push("  --series <n>           Max series per valid request (default: 10)")
-    lines.push("  --samples <n>          Max samples per series (default: 5)")
+    lines.push("  --samples <n>          Max samples/datapoints per series (default: 5)")
     lines.push("  --timeout-ms <n>       Per-request timeout in milliseconds (default: 5000)")
     lines.push("  --help                 Print this help to stdout and exit 0")
     lines.push("")
-    lines.push("Environment defaults: CHAOS_URL, CHAOS_WORKERS, CHAOS_REQUESTS, CHAOS_FAULT_PCT,")
-    lines.push("CHAOS_SEED, CHAOS_TIMEOUT_MS, CHAOS_SERIES, CHAOS_SAMPLES.")
+    lines.push("Environment defaults: CHAOS_MODE, CHAOS_URL, CHAOS_WORKERS, CHAOS_REQUESTS,")
+    lines.push("CHAOS_FAULT_PCT, CHAOS_SEED, CHAOS_TIMEOUT_MS, CHAOS_SERIES, CHAOS_SAMPLES.")
     std.text.join(lines, "\n")
 }
 
@@ -1040,7 +1098,7 @@ priv fn stdout_line(s: str) needs { std.sys.Stdio } {
 priv fn print_report(report: ChaosReport) needs { std.sys.Stdio } {
     stdout_line("bs_chaos report")
     stdout_line("  requests_sent: ${report.requests_sent}")
-    stdout_line("  status: 204=${report.status_204} 400=${report.status_400} 413=${report.status_413} 415=${report.status_415} 429=${report.status_429} 503=${report.status_503} other_5xx=${report.status_5xx} other=${report.status_other}")
+    stdout_line("  status: 200=${report.status_200} 204=${report.status_204} 400=${report.status_400} 413=${report.status_413} 415=${report.status_415} 429=${report.status_429} 503=${report.status_503} other_5xx=${report.status_5xx} other=${report.status_other}")
     stdout_line("  transport_errors: ${report.transport_errors}")
     stdout_line("  valid_sent: ${report.valid_sent}")
     stdout_line("  faults_sent: ${report.faults_sent}")
@@ -1076,7 +1134,10 @@ pub fn main() -> u8 {
             .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
 
         let report: ChaosReport = provide { http.Client.Reactor(reactor_cfg) } {
-            run_chaos_against_client(cfg)
+            match cfg.mode {
+                .Prw => run_chaos_against_client(cfg),
+                .OtlpMetrics => run_otlp_chaos_against_client(cfg),
+            }
         }
         print_report(report)
         if report.ok() {

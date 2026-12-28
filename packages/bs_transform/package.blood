@@ -1,0 +1,11 @@
+/// `bs_transform`: Declarative metric filtering, attribute transformations, and stateful cumulative-to-delta conversion.
+Package {
+    name: "bs_transform"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

@@ -47,10 +47,47 @@ jobs:
           blood lint
           blood build bloodstream.main --release -o bloodstream-prw
           blood build bloodstream_otel.main --release -o bloodstream-otel
+          blood build bloodstream_metrics.main --release -o bloodstream-metrics
+          blood build bs_chaos.main --release -o bs_chaos
+
+      - name: Upload test binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: bloodstream-ci-binaries
+          path: |
+            bloodstream-prw
+            bloodstream-metrics
+            bs_chaos
+          retention-days: 1
+          if-no-files-found: error
+
+  integration:
+    name: ClickHouse E2E Integration
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download test binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: bloodstream-ci-binaries
+
+      - name: Make binaries executable
+        run: chmod +x ./bloodstream-prw ./bloodstream-metrics ./bs_chaos
+
+      - name: Run ClickHouse E2E integration tests
+        run: |
+          BLOODSTREAM_METRICS_BIN=./bloodstream-metrics \
+          BLOODSTREAM_PRW_BIN=./bloodstream-prw \
+          BS_CHAOS_BIN=./bs_chaos \
+          ./tests/integration/run_clickhouse_e2e.sh
 
   docker:
     name: Build & Publish (${{ matrix.target }})
-    needs: test
+    needs: [test, integration]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -63,6 +100,8 @@ jobs:
           - target: prw
             legacy_alias: "true"
           - target: otel
+            legacy_alias: "false"
+          - target: metrics
             legacy_alias: "false"
     steps:
       - name: Checkout

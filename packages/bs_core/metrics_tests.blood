@@ -1,0 +1,445 @@
+/// Tests for generic OTLP `MetricBatch` in `bs_core`.
+namespace bs_core
+
+priv fn build_mixed_metric_batch() -> MetricBatch {
+    let b: MetricBatch = MetricBatch.new()
+
+    // Row 0: Gauge Float64
+    b.push_number_f64(
+        MetricRowMeta {
+            metric_name: "cpu.utilization"
+            description: "CPU usage ratio"
+            unit: "1"
+            service_name: "api"
+            resource_schema_url: "https://example.invalid/res/1.0"
+            scope_schema_url: "https://example.invalid/scope/1.0"
+            scope_name: "collector"
+            scope_version: "1.2.3"
+            kind: .Gauge
+            temporality: .Unspecified
+            is_monotonic: false
+            start_time_ns: 1_000i64
+            time_ns: 2_000i64
+            flags: 0u32
+        },
+        0.75,
+        ["service.name", "env"],
+        ["api", "prod"],
+        ["scope.id"],
+        ["s-1"],
+        ["core"],
+        ["0"],
+    )
+
+    // Row 1: Gauge Int64 with value exceeding f64 exact integer precision (2^53 + 1)
+    let big_exact: i64 = 9_007_199_254_740_993i64
+    b.push_number_i64(
+        MetricRowMeta {
+            metric_name: "queue.items"
+            description: "Exact item count"
+            unit: "{item}"
+            service_name: "worker"
+            scope_name: "collector"
+            scope_version: "1.2.3"
+            kind: .Gauge
+            temporality: .Unspecified
+            is_monotonic: false
+            start_time_ns: 1_500i64
+            time_ns: 2_500i64
+            flags: FLAG_NO_RECORDED_VALUE
+        },
+        big_exact,
+        ["service.name"],
+        ["worker"],
+        [],
+        [],
+        ["queue"],
+        ["high"],
+    )
+
+    // Row 2: Sum Cumulative monotonic Float64 (via *_ids)
+    let m_sum = MetricRowMetaIds {
+        metric_name: b.strings.intern("http.server.requests")
+        description: b.strings.intern("Total requests")
+        unit: b.strings.intern("{request}")
+        service_name: b.strings.intern("api")
+        scope_name: b.strings.intern("http")
+        scope_version: b.strings.intern("2.0.0")
+        kind: .Sum
+        temporality: .Cumulative
+        is_monotonic: true
+        start_time_ns: 100i64
+        time_ns: 3_000i64
+        flags: 0u32
+        meta_expanded_bytes: 54u64
+    }
+    let rk_sum: [u32] = [b.strings.intern("service.name")]
+    let rv_sum: [u32] = [b.strings.intern("api")]
+    let ak_sum: [u32] = [b.strings.intern("method"), b.strings.intern("status")]
+    let av_sum: [u32] = [b.strings.intern("GET"), b.strings.intern("200")]
+    b.push_number_f64_ids(m_sum, 42.0, rk_sum, rv_sum, 3u64, [], [], 0u64, ak_sum, av_sum, 6u64)
+
+    // Row 3: Histogram with sum, min, max, buckets, bounds
+    let m_hist = MetricRowMetaIds {
+        metric_name: b.strings.intern("http.server.duration")
+        description: b.strings.intern("Request latency")
+        unit: b.strings.intern("ms")
+        service_name: b.strings.intern("api")
+        scope_name: b.strings.intern("http")
+        scope_version: b.strings.intern("2.0.0")
+        kind: .Histogram
+        temporality: .Delta
+        is_monotonic: false
+        start_time_ns: 2_000i64
+        time_ns: 3_000i64
+        flags: 0u32
+        meta_expanded_bytes: 50u64
+    }
+    let sk_hist: [u32] = [b.strings.intern("library")]
+    let sv_hist: [u32] = [b.strings.intern("otel-http")]
+    let ak_hist: [u32] = [b.strings.intern("route")]
+    let av_hist: [u32] = [b.strings.intern("/health")]
+    b.push_histogram_ids(
+        m_hist,
+        10u64,
+        .Some(123.5),
+        .Some(1.25),
+        .Some(45.0),
+        [2u64, 5u64, 3u64],
+        [5.0, 25.0],
+        rk_sum, rv_sum, 3u64,
+        sk_hist, sv_hist, 9u64,
+        ak_hist, av_hist, 7u64,
+    )
+
+    // Row 4: Summary with quantiles
+    let m_summary = MetricRowMetaIds {
+        metric_name: b.strings.intern("rpc.latency")
+        description: b.strings.intern("RPC summary")
+        unit: b.strings.intern("ms")
+        service_name: b.strings.intern("gateway")
+        scope_name: b.strings.intern("rpc")
+        scope_version: b.strings.intern("0.5.0")
+        kind: .Summary
+        temporality: .Unspecified
+        is_monotonic: false
+        start_time_ns: 2_500i64
+        time_ns: 3_500i64
+        flags: 0u32
+        meta_expanded_bytes: 40u64
+    }
+    let rk_gw: [u32] = [b.strings.intern("service.name")]
+    let rv_gw: [u32] = [b.strings.intern("gateway")]
+    b.push_summary_ids(
+        m_summary,
+        20u64,
+        400.0,
+        [0.5, 0.95, 0.99],
+        [12.0, 48.0, 99.5],
+        rk_gw, rv_gw, 7u64,
+        [], [], 0u64,
+        [], [], 0u64,
+    )
+
+    b
+}
+
+test "MetricBatch pushes Gauge Float64/Int64, Sum, Histogram, and Summary with exact semantics" {
+    let b: MetricBatch = build_mixed_metric_batch()
+    assert !b.is_empty()
+    assert b.len() == 5u64
+    assert b.count_kind(.Gauge) == 2u64
+    assert b.count_kind(.Sum) == 1u64
+    assert b.count_kind(.Histogram) == 1u64
+    assert b.count_kind(.Summary) == 1u64
+
+    // Row 0: Gauge Float64
+    assert b.metric_name(0u64) == "cpu.utilization"
+    assert b.description(0u64) == "CPU usage ratio"
+    assert b.unit(0u64) == "1"
+    assert b.service_name(0u64) == "api"
+    assert b.scope_name(0u64) == "collector"
+    assert b.scope_version(0u64) == "1.2.3"
+    assert b.kinds[0u64] == MetricKind.Gauge
+    assert b.temporalities[0u64] == Temporality.Unspecified
+    assert b.is_monotonic[0u64] == 0u8
+    assert b.value_kinds[0u64] == NumberValueKind.Float64
+    assert b.value_as_f64(0u64) == 0.75
+    assert b.values_i64[0u64] == 0i64
+
+    // Row 1: Gauge exact Int64 beyond f64 precision
+    let big_exact: i64 = 9_007_199_254_740_993i64
+    assert b.metric_name(1u64) == "queue.items"
+    assert b.value_kinds[1u64] == NumberValueKind.Int64
+    assert b.value_as_i64(1u64) == big_exact
+    assert b.values_i64[1u64] == big_exact
+    assert b.value_as_f64(1u64) == big_exact.to_f64()
+    assert b.flags[1u64] == FLAG_NO_RECORDED_VALUE
+
+    // Row 2: Sum Cumulative monotonic
+    assert b.metric_name(2u64) == "http.server.requests"
+    assert b.kinds[2u64] == MetricKind.Sum
+    assert b.temporalities[2u64] == Temporality.Cumulative
+    assert b.is_monotonic[2u64] == 1u8
+    assert b.value_as_f64(2u64) == 42.0
+
+    // Non-histogram/summary rows add zero elements to CSR value arrays.
+    assert b.hist_bucket_range(0u64) == (0u64, 0u64)
+    assert b.hist_bucket_range(1u64) == (0u64, 0u64)
+    assert b.hist_bucket_range(2u64) == (0u64, 0u64)
+    assert b.hist_bound_range(2u64) == (0u64, 0u64)
+    assert b.summary_quantile_range(2u64) == (0u64, 0u64)
+    assert b.summary_quantile_range(3u64) == (0u64, 0u64)
+
+    // Row 3: Histogram
+    assert b.metric_name(3u64) == "http.server.duration"
+    assert b.kinds[3u64] == MetricKind.Histogram
+    assert b.temporalities[3u64] == Temporality.Delta
+    assert b.hist_counts[3u64] == 10u64
+    assert b.hist_has_sum[3u64] == 1u8
+    assert b.hist_sums[3u64] == 123.5
+    assert b.hist_has_min[3u64] == 1u8
+    assert b.hist_mins[3u64] == 1.25
+    assert b.hist_has_max[3u64] == 1u8
+    assert b.hist_maxs[3u64] == 45.0
+    let (bs, be) = b.hist_bucket_range(3u64)
+    assert be - bs == 3u64
+    assert b.hist_bucket_counts[bs] == 2u64
+    assert b.hist_bucket_counts[bs + 1u64] == 5u64
+    assert b.hist_bucket_counts[bs + 2u64] == 3u64
+    let (es, ee) = b.hist_bound_range(3u64)
+    assert ee - es == 2u64
+    assert b.hist_explicit_bounds[es] == 5.0
+    assert b.hist_explicit_bounds[es + 1u64] == 25.0
+
+    // Row 4: Summary
+    assert b.metric_name(4u64) == "rpc.latency"
+    assert b.kinds[4u64] == MetricKind.Summary
+    assert b.summary_counts[4u64] == 20u64
+    assert b.summary_sums[4u64] == 400.0
+    let (qs, qe) = b.summary_quantile_range(4u64)
+    assert qe - qs == 3u64
+    assert b.summary_quantiles[qs] == 0.5
+    assert b.summary_quantile_values[qs] == 12.0
+    assert b.summary_quantiles[qs + 1u64] == 0.95
+    assert b.summary_quantile_values[qs + 1u64] == 48.0
+    assert b.summary_quantiles[qs + 2u64] == 0.99
+    assert b.summary_quantile_values[qs + 2u64] == 99.5
+
+    // Total CSR value counts equal only histogram/summary entries.
+    assert b.hist_bucket_counts.len() == 3u64
+    assert b.hist_explicit_bounds.len() == 2u64
+    assert b.summary_quantiles.len() == 3u64
+    assert b.summary_quantile_values.len() == 3u64
+}
+
+test "MetricBatch find_*_attr resolves resource, scope, and datapoint attributes" {
+    let b: MetricBatch = build_mixed_metric_batch()
+
+    assert b.find_res_attr(0u64, "env") == Option.Some("prod")
+    assert b.find_res_attr(0u64, "missing") == Option.None
+    assert b.find_scope_attr(0u64, "scope.id") == Option.Some("s-1")
+    assert b.find_scope_attr(1u64, "scope.id") == Option.None
+    assert b.find_attr(0u64, "core") == Option.Some("0")
+    assert b.find_attr(2u64, "method") == Option.Some("GET")
+    assert b.find_attr(2u64, "status") == Option.Some("200")
+    assert b.find_scope_attr(3u64, "library") == Option.Some("otel-http")
+    assert b.find_attr(3u64, "route") == Option.Some("/health")
+    assert b.find_res_attr(4u64, "service.name") == Option.Some("gateway")
+    assert b.find_attr(4u64, "route") == Option.None
+    assert b.find_attr(99u64, "core") == Option.None
+}
+
+test "MetricBatch append_from covers empty fast path and non-empty remap with CSR rebasing" {
+    let src: MetricBatch = build_mixed_metric_batch()
+    src.freeze()
+
+    // Empty-dst fast path.
+    let fast_dst: MetricBatch = MetricBatch.new()
+    fast_dst.append_from(src)
+    assert fast_dst.len() == 5u64
+    assert fast_dst.strings == src.strings
+    assert fast_dst.value_as_i64(1u64) == 9_007_199_254_740_993i64
+    assert fast_dst.hist_bucket_range(3u64) == (0u64, 3u64)
+    assert fast_dst.summary_quantile_range(4u64) == (0u64, 3u64)
+    assert fast_dst.find_attr(2u64, "status") == Option.Some("200")
+
+    // Non-empty remap + CSR rebasing.
+    let dst: MetricBatch = MetricBatch.new()
+    dst.push_number_i64(
+        MetricRowMeta {
+            metric_name: "seed.counter"
+            service_name: "api"
+            kind: .Sum
+            temporality: .Delta
+            is_monotonic: true
+            start_time_ns: 10i64
+            time_ns: 20i64
+        },
+        7i64,
+        ["service.name", "region"],
+        ["api", "us-east-1"],
+        ["scope.seed"],
+        ["v0"],
+        ["k0"],
+        ["v0"],
+    )
+    let m_h0 = MetricRowMetaIds {
+        metric_name: dst.strings.intern("seed.hist")
+        service_name: dst.strings.intern("api")
+        kind: .Histogram
+        temporality: .Delta
+        meta_expanded_bytes: 12u64
+    }
+    dst.push_histogram_ids(
+        m_h0, 1u64, .None, .None, .None,
+        [1u64], [],
+        [], [], 0u64, [], [], 0u64, [], [], 0u64,
+    )
+    let m_s0 = MetricRowMetaIds {
+        metric_name: dst.strings.intern("seed.summary")
+        service_name: dst.strings.intern("api")
+        kind: .Summary
+        meta_expanded_bytes: 15u64
+    }
+    dst.push_summary_ids(
+        m_s0, 2u64, 3.0, [0.5], [1.5],
+        [], [], 0u64, [], [], 0u64, [], [], 0u64,
+    )
+
+    dst.append_from(src)
+    assert dst.len() == 8u64
+    assert dst.count_kind(.Gauge) == 2u64
+    assert dst.count_kind(.Sum) == 2u64
+    assert dst.count_kind(.Histogram) == 2u64
+    assert dst.count_kind(.Summary) == 2u64
+
+    // Shared string "api" deduplicates to the exact same pool ID.
+    assert dst.service_name_ids[0u64] == dst.service_name_ids[3u64]
+    assert dst.service_name_ids[0u64] == dst.service_name_ids[5u64]
+
+    // Seed histogram had 1 bucket and 0 bounds; appended histogram at row 6 starts at 1 and 0.
+    assert dst.hist_bucket_range(1u64) == (0u64, 1u64)
+    assert dst.hist_bucket_range(6u64) == (1u64, 4u64)
+    assert dst.hist_bucket_counts[1u64] == 2u64
+    assert dst.hist_bucket_counts[2u64] == 5u64
+    assert dst.hist_bucket_counts[3u64] == 3u64
+    assert dst.hist_bound_range(6u64) == (0u64, 2u64)
+    assert dst.hist_explicit_bounds[0u64] == 5.0
+    assert dst.hist_explicit_bounds[1u64] == 25.0
+
+    // Seed summary had 1 quantile; appended summary at row 7 starts at 1.
+    assert dst.summary_quantile_range(2u64) == (0u64, 1u64)
+    assert dst.summary_quantile_range(7u64) == (1u64, 4u64)
+    assert dst.summary_quantiles[1u64] == 0.5
+    assert dst.summary_quantile_values[3u64] == 99.5
+
+    // Exact i64 value and attributes preserved after remapping.
+    assert dst.value_as_i64(4u64) == 9_007_199_254_740_993i64
+    assert dst.find_res_attr(3u64, "env") == Option.Some("prod")
+    assert dst.find_scope_attr(3u64, "scope.id") == Option.Some("s-1")
+    assert dst.find_attr(5u64, "method") == Option.Some("GET")
+    assert dst.find_scope_attr(6u64, "library") == Option.Some("otel-http")
+    assert dst.find_res_attr(7u64, "service.name") == Option.Some("gateway")
+    // Verify optional histogram flags on seed row remain false.
+    assert dst.hist_has_sum[1u64] == 0u8
+    assert dst.hist_has_min[1u64] == 0u8
+    assert dst.hist_has_max[1u64] == 0u8
+}
+
+test "MetricBatch copy_row_into copies all 4 metric kinds accurately" {
+    let src: MetricBatch = build_mixed_metric_batch()
+    let dst: MetricBatch = MetricBatch.new()
+
+    // Copy in reverse/mixed order: Summary, Histogram, Sum, Gauge Int64, Gauge Float64, plus OOB no-op.
+    src.copy_row_into(4u64, mut dst)
+    src.copy_row_into(3u64, mut dst)
+    src.copy_row_into(2u64, mut dst)
+    src.copy_row_into(1u64, mut dst)
+    src.copy_row_into(0u64, mut dst)
+    src.copy_row_into(99u64, mut dst)
+
+    assert dst.len() == 5u64
+    // Row 0: Summary
+    assert dst.kinds[0u64] == MetricKind.Summary
+    assert dst.metric_name(0u64) == "rpc.latency"
+    assert dst.summary_counts[0u64] == 20u64
+    assert dst.summary_sums[0u64] == 400.0
+    assert dst.summary_quantile_range(0u64) == (0u64, 3u64)
+    assert dst.summary_quantile_values[2u64] == 99.5
+    assert dst.find_res_attr(0u64, "service.name") == Option.Some("gateway")
+
+    // Row 1: Histogram
+    assert dst.kinds[1u64] == MetricKind.Histogram
+    assert dst.metric_name(1u64) == "http.server.duration"
+    assert dst.temporalities[1u64] == Temporality.Delta
+    assert dst.hist_counts[1u64] == 10u64
+    assert dst.hist_has_sum[1u64] == 1u8
+    assert dst.hist_sums[1u64] == 123.5
+    assert dst.hist_has_min[1u64] == 1u8
+    assert dst.hist_mins[1u64] == 1.25
+    assert dst.hist_has_max[1u64] == 1u8
+    assert dst.hist_maxs[1u64] == 45.0
+    assert dst.hist_bucket_range(1u64) == (0u64, 3u64)
+    assert dst.hist_bound_range(1u64) == (0u64, 2u64)
+    assert dst.find_scope_attr(1u64, "library") == Option.Some("otel-http")
+    assert dst.find_attr(1u64, "route") == Option.Some("/health")
+
+    // Row 2: Sum
+    assert dst.kinds[2u64] == MetricKind.Sum
+    assert dst.temporalities[2u64] == Temporality.Cumulative
+    assert dst.is_monotonic[2u64] == 1u8
+    assert dst.value_as_f64(2u64) == 42.0
+    assert dst.find_attr(2u64, "status") == Option.Some("200")
+
+    // Row 3: Gauge Int64
+    assert dst.kinds[3u64] == MetricKind.Gauge
+    assert dst.value_kinds[3u64] == NumberValueKind.Int64
+    assert dst.value_as_i64(3u64) == 9_007_199_254_740_993i64
+    assert dst.flags[3u64] == FLAG_NO_RECORDED_VALUE
+    assert dst.find_attr(3u64, "queue") == Option.Some("high")
+
+    // Row 4: Gauge Float64
+    assert dst.kinds[4u64] == MetricKind.Gauge
+    assert dst.value_kinds[4u64] == NumberValueKind.Float64
+    assert dst.value_as_f64(4u64) == 0.75
+    assert dst.find_res_attr(4u64, "env") == Option.Some("prod")
+    assert dst.find_scope_attr(4u64, "scope.id") == Option.Some("s-1")
+    assert dst.find_attr(4u64, "core") == Option.Some("0")
+}
+
+test "MetricBatch with_capacity, freeze, clear, and byte accounting" {
+    let b: MetricBatch = MetricBatch.with_capacity(8u64)
+    assert b.is_empty()
+    assert b.len() == 0u64
+    assert b.allocated_bytes() > 0u64
+
+    let src: MetricBatch = build_mixed_metric_batch()
+    b.append_from(src)
+    assert b.len() == 5u64
+    let approx: u64 = b.approx_bytes()
+    let expanded: u64 = b.expanded_bytes()
+    let alloc_before_freeze: u64 = b.allocated_bytes()
+    assert approx > 0u64
+    assert expanded >= approx
+    assert alloc_before_freeze >= approx
+
+    // Freezing drops the deduplication index without breaking reads or later inserts.
+    b.freeze()
+    assert b.metric_name(0u64) == "cpu.utilization"
+    assert b.strings.intern("api") == b.service_name_ids[0u64]
+
+    // Clear resets row count and CSR lengths while retaining capacity.
+    b.clear()
+    assert b.is_empty()
+    assert b.len() == 0u64
+    assert b.expanded_str_bytes == 0u64
+    assert b.hist_bucket_counts.len() == 0u64
+    assert b.hist_explicit_bounds.len() == 0u64
+    assert b.summary_quantiles.len() == 0u64
+    assert b.summary_quantile_values.len() == 0u64
+    assert b.res_attr_key_ids.len() == 0u64
+    assert b.scope_attr_key_ids.len() == 0u64
+    assert b.attr_key_ids.len() == 0u64
+    assert b.allocated_bytes() > 0u64
+}

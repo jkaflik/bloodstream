@@ -1,0 +1,581 @@
+/// Unit tests for OTLP/HTTP `/v1/metrics` protobuf decoder (`decode_otlp_metrics_protobuf`).
+namespace bs_otel
+
+priv fn kv_string(key: str, val: str) -> Vec<u8> {
+    let av = proto.Writer.new()
+    av.string(1u32, val)
+    let kv = proto.Writer.new()
+    kv.string(1u32, key)
+    kv.message(2u32, av.finish().view_of())
+    kv.finish()
+}
+
+priv fn wrap_export_metrics(res_metrics: [u8]) -> Vec<u8> {
+    let req = proto.Writer.new()
+    req.message(1u32, res_metrics)
+    req.finish()
+}
+
+test "decode_otlp_metrics_protobuf decodes Gauge, Sum, Histogram, and Summary with metadata and attributes" {
+    let large_exact: i64 = 9_007_199_254_740_993i64
+    let fallback_ns: i64 = 1_750_000_000_000_000_000i64
+
+    // Resource with service.name and env.
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_string("service.name", "payments").view_of())
+    res_w.message(1u32, kv_string("env", "prod").view_of())
+
+    // Scope with name, version, and attribute.
+    let scope_w = proto.Writer.new()
+    scope_w.string(1u32, "app.meter")
+    scope_w.string(2u32, "2.1.0")
+    scope_w.message(3u32, kv_string("scope.key", "scope.val").view_of())
+
+    // 1. Gauge with Float64, exact large Int64, and omitted value (proto3 default 0.0).
+    let g_dp1 = proto.Writer.new()
+    g_dp1.fixed64(2u32, 1_700_000_000_000_000_000u64)
+    g_dp1.fixed64(3u32, 1_700_000_001_000_000_000u64)
+    g_dp1.present_double(4u32, 3.25)
+    g_dp1.message(7u32, kv_string("host", "node-1").view_of())
+    g_dp1.uint32(8u32, 1u32)
+
+    let g_dp2 = proto.Writer.new()
+    g_dp2.fixed64(3u32, 1_700_000_002_000_000_000u64)
+    g_dp2.present_sfixed64(6u32, large_exact)
+    g_dp2.message(7u32, kv_string("host", "node-2").view_of())
+
+    let g_dp3 = proto.Writer.new()
+    // Missing time_unix_nano (uses fallback) and missing value (defaults to Float64 0.0).
+    g_dp3.uint32(8u32, 0u32)
+
+    let gauge_w = proto.Writer.new()
+    gauge_w.message(1u32, g_dp1.finish().view_of())
+    gauge_w.message(1u32, g_dp2.finish().view_of())
+    gauge_w.message(1u32, g_dp3.finish().view_of())
+
+    let m_gauge = proto.Writer.new()
+    // Put payload before metadata to verify order independence.
+    m_gauge.message(5u32, gauge_w.finish().view_of())
+    m_gauge.string(1u32, "system.load")
+    m_gauge.string(2u32, "System load average")
+    m_gauge.string(3u32, "1")
+
+    // 2. Sum: Cumulative monotonic Int64.
+    let s1_dp = proto.Writer.new()
+    s1_dp.fixed64(2u32, 1_700_000_000_000_000_000u64)
+    s1_dp.fixed64(3u32, 1_700_000_005_000_000_000u64)
+    s1_dp.present_sfixed64(6u32, large_exact)
+    s1_dp.message(7u32, kv_string("status", "200").view_of())
+
+    let sum1_w = proto.Writer.new()
+    sum1_w.message(1u32, s1_dp.finish().view_of())
+    sum1_w.enum_i32(2u32, 2i32) // Cumulative
+    sum1_w.bool(3u32, true)
+
+    let m_sum1 = proto.Writer.new()
+    m_sum1.string(1u32, "http.requests")
+    m_sum1.string(3u32, "{request}")
+    m_sum1.message(7u32, sum1_w.finish().view_of())
+
+    // 3. Sum: Delta non-monotonic Float64.
+    let s2_dp = proto.Writer.new()
+    s2_dp.fixed64(3u32, 1_700_000_006_000_000_000u64)
+    s2_dp.present_double(4u32, -4.5)
+
+    let sum2_w = proto.Writer.new()
+    sum2_w.enum_i32(2u32, 1i32) // Delta
+    sum2_w.bool(3u32, false)
+    sum2_w.message(1u32, s2_dp.finish().view_of())
+
+    let m_sum2 = proto.Writer.new()
+    m_sum2.string(1u32, "queue.delta")
+    m_sum2.message(7u32, sum2_w.finish().view_of())
+
+    // 4. Histogram: packed bucket_counts and explicit_bounds, one with sum/min/max and one without.
+    let h_dp1 = proto.Writer.new()
+    h_dp1.fixed64(3u32, 1_700_000_007_000_000_000u64)
+    h_dp1.fixed64(4u32, 10u64)
+    h_dp1.present_double(5u32, 123.5)
+    h_dp1.packed_fixed64(6u32, [2u64, 5u64, 3u64])
+    h_dp1.packed_double(7u32, [10.0, 50.0])
+    h_dp1.uint32(10u32, 2u32)
+    h_dp1.present_double(11u32, 1.5)
+    h_dp1.present_double(12u32, 42.0)
+
+    let h_dp2 = proto.Writer.new()
+    h_dp2.fixed64(3u32, 1_700_000_008_000_000_000u64)
+    h_dp2.fixed64(4u32, 3u64)
+    h_dp2.packed_fixed64(6u32, [1u64, 2u64])
+    h_dp2.packed_double(7u32, [5.0])
+
+    let hist_w = proto.Writer.new()
+    hist_w.message(1u32, h_dp1.finish().view_of())
+    hist_w.message(1u32, h_dp2.finish().view_of())
+    hist_w.enum_i32(2u32, 1i32) // Delta
+
+    let m_hist = proto.Writer.new()
+    m_hist.string(1u32, "http.duration")
+    m_hist.string(3u32, "ms")
+    m_hist.message(9u32, hist_w.finish().view_of())
+
+    // 5. Unsupported ExponentialHistogram (field 10) must be skipped gracefully.
+    let exp_hist_w = proto.Writer.new()
+    exp_hist_w.int32(1u32, 99i32)
+    let m_exp = proto.Writer.new()
+    m_exp.string(1u32, "ignored.exp.hist")
+    m_exp.message(10u32, exp_hist_w.finish().view_of())
+
+    // 6. Summary with quantile_values, count, and sum.
+    let q50 = proto.Writer.new()
+    q50.present_double(1u32, 0.5)
+    q50.present_double(2u32, 12.25)
+    let q99 = proto.Writer.new()
+    q99.present_double(1u32, 0.99)
+    q99.present_double(2u32, 98.75)
+
+    let su_dp = proto.Writer.new()
+    su_dp.fixed64(2u32, 1_700_000_000_000_000_000u64)
+    su_dp.fixed64(3u32, 1_700_000_009_000_000_000u64)
+    su_dp.fixed64(4u32, 100u64)
+    su_dp.present_double(5u32, 2500.5)
+    su_dp.message(6u32, q50.finish().view_of())
+    su_dp.message(6u32, q99.finish().view_of())
+    su_dp.message(7u32, kv_string("route", "/checkout").view_of())
+    su_dp.uint32(8u32, 3u32)
+
+    let summary_w = proto.Writer.new()
+    summary_w.message(1u32, su_dp.finish().view_of())
+
+    let m_summary = proto.Writer.new()
+    m_summary.string(1u32, "rpc.latency")
+    m_summary.string(3u32, "ms")
+    m_summary.message(11u32, summary_w.finish().view_of())
+
+    let sm_w = proto.Writer.new()
+    sm_w.message(1u32, scope_w.finish().view_of())
+    sm_w.string(3u32, "https://opentelemetry.io/schemas/1.26.0")
+    sm_w.message(2u32, m_gauge.finish().view_of())
+    sm_w.message(2u32, m_sum1.finish().view_of())
+    sm_w.message(2u32, m_sum2.finish().view_of())
+    sm_w.message(2u32, m_hist.finish().view_of())
+    sm_w.message(2u32, m_exp.finish().view_of())
+    sm_w.message(2u32, m_summary.finish().view_of())
+
+    let rm_w = proto.Writer.new()
+    rm_w.message(1u32, res_w.finish().view_of())
+    rm_w.string(3u32, "https://opentelemetry.io/schemas/1.25.0")
+    rm_w.message(2u32, sm_w.finish().view_of())
+
+    let wire: Vec<u8> = wrap_export_metrics(rm_w.finish().view_of())
+    let batch: bs_core.MetricBatch = decode_otlp_metrics_protobuf(
+        wire.view_of(),
+        100u64,
+        1_048_576u64,
+        fallback_ns,
+    )?
+
+    assert batch.len() == 8u64
+
+    // Row 0: Gauge Float64.
+    assert batch.kinds[0u64] == bs_core.MetricKind.Gauge
+    assert batch.metric_name(0u64) == "system.load"
+    assert batch.description(0u64) == "System load average"
+    assert batch.unit(0u64) == "1"
+    assert batch.service_name(0u64) == "payments"
+    assert batch.scope_name(0u64) == "app.meter"
+    assert batch.scope_version(0u64) == "2.1.0"
+    assert batch.strings.get_str(batch.resource_schema_url_ids[0u64]) == "https://opentelemetry.io/schemas/1.25.0"
+    assert batch.strings.get_str(batch.scope_schema_url_ids[0u64]) == "https://opentelemetry.io/schemas/1.26.0"
+    assert batch.find_res_attr(0u64, "env") == .Some("prod")
+    assert batch.find_scope_attr(0u64, "scope.key") == .Some("scope.val")
+    assert batch.find_attr(0u64, "host") == .Some("node-1")
+    assert batch.start_time_ns[0u64] == 1_700_000_000_000_000_000i64
+    assert batch.time_ns[0u64] == 1_700_000_001_000_000_000i64
+    assert batch.flags[0u64] == 1u32
+    assert batch.value_kinds[0u64] == bs_core.NumberValueKind.Float64
+    assert batch.value_as_f64(0u64) == 3.25
+
+    // Row 1: Gauge Int64 preserving exact precision above 2^53.
+    assert batch.kinds[1u64] == bs_core.MetricKind.Gauge
+    assert batch.value_kinds[1u64] == bs_core.NumberValueKind.Int64
+    assert batch.value_as_i64(1u64) == large_exact
+    assert batch.find_attr(1u64, "host") == .Some("node-2")
+
+    // Row 2: Gauge missing timestamp (fallback) and missing value (default 0.0).
+    assert batch.time_ns[2u64] == fallback_ns
+    assert batch.value_kinds[2u64] == bs_core.NumberValueKind.Float64
+    assert batch.value_as_f64(2u64) == 0.0
+
+    // Row 3: Sum Cumulative monotonic Int64.
+    assert batch.kinds[3u64] == bs_core.MetricKind.Sum
+    assert batch.metric_name(3u64) == "http.requests"
+    assert batch.unit(3u64) == "{request}"
+    assert batch.temporalities[3u64] == bs_core.Temporality.Cumulative
+    assert batch.is_monotonic[3u64] == 1u8
+    assert batch.value_kinds[3u64] == bs_core.NumberValueKind.Int64
+    assert batch.value_as_i64(3u64) == large_exact
+    assert batch.find_attr(3u64, "status") == .Some("200")
+
+    // Row 4: Sum Delta non-monotonic Float64.
+    assert batch.kinds[4u64] == bs_core.MetricKind.Sum
+    assert batch.metric_name(4u64) == "queue.delta"
+    assert batch.temporalities[4u64] == bs_core.Temporality.Delta
+    assert batch.is_monotonic[4u64] == 0u8
+    assert batch.value_kinds[4u64] == bs_core.NumberValueKind.Float64
+    assert batch.value_as_f64(4u64) == -4.5
+
+    // Row 5: Histogram with optional sum/min/max present.
+    assert batch.kinds[5u64] == bs_core.MetricKind.Histogram
+    assert batch.metric_name(5u64) == "http.duration"
+    assert batch.temporalities[5u64] == bs_core.Temporality.Delta
+    assert batch.hist_counts[5u64] == 10u64
+    assert batch.hist_has_sum[5u64] == 1u8
+    assert batch.hist_sums[5u64] == 123.5
+    assert batch.hist_has_min[5u64] == 1u8
+    assert batch.hist_mins[5u64] == 1.5
+    assert batch.hist_has_max[5u64] == 1u8
+    assert batch.hist_maxs[5u64] == 42.0
+    assert batch.flags[5u64] == 2u32
+    let (hb0_s, hb0_e) = batch.hist_bucket_range(5u64)
+    assert (hb0_e - hb0_s) == 3u64
+    assert batch.hist_bucket_counts[hb0_s] == 2u64
+    assert batch.hist_bucket_counts[hb0_s + 1u64] == 5u64
+    assert batch.hist_bucket_counts[hb0_s + 2u64] == 3u64
+    let (he0_s, he0_e) = batch.hist_bound_range(5u64)
+    assert (he0_e - he0_s) == 2u64
+    assert batch.hist_explicit_bounds[he0_s] == 10.0
+    assert batch.hist_explicit_bounds[he0_s + 1u64] == 50.0
+
+    // Row 6: Histogram with optional sum/min/max absent.
+    assert batch.kinds[6u64] == bs_core.MetricKind.Histogram
+    assert batch.hist_counts[6u64] == 3u64
+    assert batch.hist_has_sum[6u64] == 0u8
+    assert batch.hist_has_min[6u64] == 0u8
+    assert batch.hist_has_max[6u64] == 0u8
+    let (hb1_s, hb1_e) = batch.hist_bucket_range(6u64)
+    assert (hb1_e - hb1_s) == 2u64
+    assert batch.hist_bucket_counts[hb1_s] == 1u64
+    assert batch.hist_bucket_counts[hb1_s + 1u64] == 2u64
+    let (he1_s, he1_e) = batch.hist_bound_range(6u64)
+    assert (he1_e - he1_s) == 1u64
+    assert batch.hist_explicit_bounds[he1_s] == 5.0
+
+    // Row 7: Summary.
+    assert batch.kinds[7u64] == bs_core.MetricKind.Summary
+    assert batch.metric_name(7u64) == "rpc.latency"
+    assert batch.summary_counts[7u64] == 100u64
+    assert batch.summary_sums[7u64] == 2500.5
+    assert batch.flags[7u64] == 3u32
+    assert batch.find_attr(7u64, "route") == .Some("/checkout")
+    let (sq_s, sq_e) = batch.summary_quantile_range(7u64)
+    assert (sq_e - sq_s) == 2u64
+    assert batch.summary_quantiles[sq_s] == 0.5
+    assert batch.summary_quantile_values[sq_s] == 12.25
+    assert batch.summary_quantiles[sq_s + 1u64] == 0.99
+    assert batch.summary_quantile_values[sq_s + 1u64] == 98.75
+}
+
+test "decode_otlp_metrics_protobuf handles unpacked histogram arrays and zero optional values" {
+    let h_dp = proto.Writer.new()
+    h_dp.fixed64(3u32, 1_700_000_010_000_000_000u64)
+    h_dp.fixed64(4u32, 2u64)
+    h_dp.present_double(5u32, 0.0)
+    h_dp.fixed64(6u32, 1u64)
+    h_dp.fixed64(6u32, 1u64)
+    h_dp.present_double(7u32, 0.0)
+    h_dp.present_double(11u32, 0.0)
+    h_dp.present_double(12u32, 0.0)
+
+    let hist_w = proto.Writer.new()
+    hist_w.message(1u32, h_dp.finish().view_of())
+    let m_w = proto.Writer.new()
+    m_w.string(1u32, "zero.hist")
+    m_w.message(9u32, hist_w.finish().view_of())
+    let sm_w = proto.Writer.new()
+    sm_w.message(2u32, m_w.finish().view_of())
+    let rm_w = proto.Writer.new()
+    rm_w.message(2u32, sm_w.finish().view_of())
+
+    let wire: Vec<u8> = wrap_export_metrics(rm_w.finish().view_of())
+    let batch: bs_core.MetricBatch = decode_otlp_metrics_protobuf(wire.view_of(), 10u64, 65_536u64, 999i64)?
+    assert batch.len() == 1u64
+    assert batch.hist_has_sum[0u64] == 1u8
+    assert batch.hist_sums[0u64] == 0.0
+    assert batch.hist_has_min[0u64] == 1u8
+    assert batch.hist_mins[0u64] == 0.0
+    assert batch.hist_has_max[0u64] == 1u8
+    assert batch.hist_maxs[0u64] == 0.0
+    let (hb_s, hb_e) = batch.hist_bucket_range(0u64)
+    assert (hb_e - hb_s) == 2u64
+    let (he_s, he_e) = batch.hist_bound_range(0u64)
+    assert (he_e - he_s) == 1u64
+    assert batch.hist_explicit_bounds[he_s] == 0.0
+}
+
+test "decode_otlp_metrics_protobuf returns empty batch and enforces error codes" {
+    // Empty request -> empty batch.
+    let empty_wire: [u8] = []
+    let empty_batch: bs_core.MetricBatch = decode_otlp_metrics_protobuf(empty_wire, 10u64, 1024u64, 123i64)?
+    assert empty_batch.is_empty()
+
+    // Malformed wire -> 400.
+    let bad_wire: [u8] = [0x0au8, 0x10u8, 0x01u8]
+    let bad_res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(bad_wire, 10u64, 1024u64, 123i64)?
+    }
+    match bad_res {
+        .Err(err) => { assert err.status_code == 400u16 },
+        .Ok(_) => { assert false },
+    }
+
+    // Build a 2-datapoint Gauge payload.
+    let dp1 = proto.Writer.new()
+    dp1.present_double(4u32, 1.0)
+    let dp2 = proto.Writer.new()
+    dp2.present_double(4u32, 2.0)
+    let g_w = proto.Writer.new()
+    g_w.message(1u32, dp1.finish().view_of())
+    g_w.message(1u32, dp2.finish().view_of())
+    let m_w = proto.Writer.new()
+    m_w.string(1u32, "test.gauge")
+    m_w.message(5u32, g_w.finish().view_of())
+    let sm_w = proto.Writer.new()
+    sm_w.message(2u32, m_w.finish().view_of())
+    let rm_w = proto.Writer.new()
+    rm_w.message(2u32, sm_w.finish().view_of())
+    let two_dp_wire: Vec<u8> = wrap_export_metrics(rm_w.finish().view_of())
+
+    // max_records exceeded -> 413.
+    let rec_limit_res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(two_dp_wire.view_of(), 1u64, 65_536u64, 123i64)?
+    }
+    match rec_limit_res {
+        .Err(err) => { assert err.status_code == 413u16 },
+        .Ok(_) => { assert false },
+    }
+
+    // max_bytes exceeded (message too large / expanded bytes) -> 413.
+    let byte_limit_res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(two_dp_wire.view_of(), 10u64, 16u64, 123i64)?
+    }
+    match byte_limit_res {
+        .Err(err) => { assert err.status_code == 413u16 },
+        .Ok(_) => { assert false },
+    }
+
+    // max_bytes exceeded specifically by histogram bucket_counts payload -> 413.
+    let big_buckets: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < 64u64 {
+        big_buckets.push(i)
+        i += 1u64
+    }
+    let bh_dp = proto.Writer.new()
+    bh_dp.packed_fixed64(6u32, big_buckets.view_of())
+    let bh_w = proto.Writer.new()
+    bh_w.message(1u32, bh_dp.finish().view_of())
+    let bm_w = proto.Writer.new()
+    bm_w.string(1u32, "big.hist")
+    bm_w.message(9u32, bh_w.finish().view_of())
+    let bsm_w = proto.Writer.new()
+    bsm_w.message(2u32, bm_w.finish().view_of())
+    let brm_w = proto.Writer.new()
+    brm_w.message(2u32, bsm_w.finish().view_of())
+    let big_hist_wire: Vec<u8> = wrap_export_metrics(brm_w.finish().view_of())
+
+    let hist_limit_res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(big_hist_wire.view_of(), 10u64, 600u64, 123i64)?
+    }
+    match hist_limit_res {
+        .Err(err) => { assert err.status_code == 413u16 },
+        .Ok(_) => { assert false },
+    }
+}
+
+priv fn make_repeated_byte_str(b: u8, count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity_u8(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn kv_any(key: str, any_val: [u8]) -> Vec<u8> {
+    let kv = proto.Writer.new()
+    kv.string(1u32, key)
+    kv.message(2u32, any_val)
+    kv.finish()
+}
+
+priv fn wrap_array_value(elems: [[u8]]) -> Vec<u8> {
+    let arr = proto.Writer.new()
+    let i: u64 = 0u64
+    while i < elems.len() {
+        arr.message(1u32, elems[i])
+        i += 1u64
+    }
+    let av = proto.Writer.new()
+    av.message(5u32, arr.finish().view_of())
+    av.finish()
+}
+
+test "decode_otlp_metrics_protobuf rejects 0-datapoint ResourceMetrics exceeding max_bytes with 413" {
+    // Control byte 0x01 encodes as 1 byte on wire and expands to 6 bytes (\u0001) in JSON,
+    // so total wire size stays well under max_bytes while decoded attributes exceed it.
+    let ctrl_s: str = make_repeated_byte_str(1u8, 100u64)
+    let av_s = proto.Writer.new()
+    av_s.string(1u32, ctrl_s)
+    let av_s_bytes: Vec<u8> = av_s.finish()
+    let arr_av: Vec<u8> = wrap_array_value([av_s_bytes.view_of()])
+    let kv_bytes: Vec<u8> = kv_any("a", arr_av.view_of())
+
+    let req = proto.Writer.new()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let res_w = proto.Writer.new()
+        res_w.message(1u32, kv_bytes.view_of())
+        let rm_w = proto.Writer.new()
+        rm_w.message(1u32, res_w.finish().view_of())
+        // Intentionally zero ScopeMetrics / zero datapoints.
+        req.message(1u32, rm_w.finish().view_of())
+        i += 1u64
+    }
+    let wire: Vec<u8> = req.finish()
+    let max_bytes: u64 = 2048u64
+    assert wire.len() < max_bytes
+
+    let res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(wire.view_of(), 100u64, max_bytes, 123i64)?
+    }
+    match res {
+        .Err(err) => { assert err.status_code == 413u16 },
+        .Ok(_) => { assert false },
+    }
+}
+
+test "decode_otlp_metrics_protobuf bounds nested ArrayValue and KeyValueList attributes and returns 413 over max_bytes" {
+    // 1. Trigger 413 when amplified nested KeyValueList / ArrayValue exceeds max_bytes
+    //    even though raw protobuf wire size is smaller than max_bytes.
+    let ctrl_s: str = make_repeated_byte_str(2u8, 80u64)
+    let av_s = proto.Writer.new()
+    av_s.string(1u32, ctrl_s)
+    let av_s_bytes: Vec<u8> = av_s.finish()
+    let inner_arr: Vec<u8> = wrap_array_value([av_s_bytes.view_of(), av_s_bytes.view_of()])
+
+    let inner_kv = kv_any("k", inner_arr.view_of())
+    let kvl = proto.Writer.new()
+    kvl.message(1u32, inner_kv.view_of())
+    kvl.message(1u32, inner_kv.view_of())
+    let outer_kvl_av = proto.Writer.new()
+    outer_kvl_av.message(6u32, kvl.finish().view_of())
+    let outer_kvl_bytes: Vec<u8> = outer_kvl_av.finish()
+    let top_arr: Vec<u8> = wrap_array_value([outer_kvl_bytes.view_of()])
+
+    let res_w = proto.Writer.new()
+    res_w.message(1u32, kv_any("nested", top_arr.view_of()).view_of())
+    let rm_w = proto.Writer.new()
+    rm_w.message(1u32, res_w.finish().view_of())
+    let wire_over: Vec<u8> = wrap_export_metrics(rm_w.finish().view_of())
+    let max_bytes: u64 = 1024u64
+    assert wire_over.len() < max_bytes
+
+    let over_res: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(wire_over.view_of(), 10u64, max_bytes, 123i64)?
+    }
+    match over_res {
+        .Err(err) => { assert err.status_code == 413u16 },
+        .Ok(_) => { assert false },
+    }
+
+    // 2. When max_bytes is large (> MAX_ANY_VALUE_BYTES), a single oversized ArrayValue
+    //    must stay strictly capped within MAX_ANY_VALUE_BYTES.
+    let big_elem = proto.Writer.new()
+    big_elem.string(1u32, make_repeated_byte_str(120u8, 4096u64))
+    let big_elem_bytes: Vec<u8> = big_elem.finish()
+    let big_arr = proto.Writer.new()
+    let j: u64 = 0u64
+    while j < 24u64 {
+        big_arr.message(1u32, big_elem_bytes.view_of())
+        j += 1u64
+    }
+    let big_av = proto.Writer.new()
+    big_av.message(5u32, big_arr.finish().view_of())
+
+    let b_res = proto.Writer.new()
+    b_res.message(1u32, kv_any("huge", big_av.finish().view_of()).view_of())
+    let b_dp = proto.Writer.new()
+    b_dp.present_double(4u32, 1.0)
+    let b_g = proto.Writer.new()
+    b_g.message(1u32, b_dp.finish().view_of())
+    let b_m = proto.Writer.new()
+    b_m.string(1u32, "m")
+    b_m.message(5u32, b_g.finish().view_of())
+    let b_sm = proto.Writer.new()
+    b_sm.message(2u32, b_m.finish().view_of())
+    let b_rm = proto.Writer.new()
+    b_rm.message(1u32, b_res.finish().view_of())
+    b_rm.message(2u32, b_sm.finish().view_of())
+    let wire_bounded: Vec<u8> = wrap_export_metrics(b_rm.finish().view_of())
+
+    let batch: bs_core.MetricBatch = decode_otlp_metrics_protobuf(
+        wire_bounded.view_of(),
+        10u64,
+        1_048_576u64,
+        123i64,
+    )?
+    assert batch.len() == 1u64
+    let .Some(decoded_val) = batch.find_res_attr(0u64, "huge") else { assert false }
+    assert decoded_val.len() <= MAX_ANY_VALUE_BYTES
+}
+
+test "decode_otlp_metrics_protobuf rejects timestamps exceeding int64 max with 400" {
+    let bad_ts: u64 = 0x8000_0000_0000_0000u64
+
+    // time_unix_nano >= 2^63 -> 400.
+    let dp1 = proto.Writer.new()
+    dp1.fixed64(3u32, bad_ts)
+    dp1.present_double(4u32, 1.0)
+    let g1 = proto.Writer.new()
+    g1.message(1u32, dp1.finish().view_of())
+    let m1 = proto.Writer.new()
+    m1.string(1u32, "ts.overflow")
+    m1.message(5u32, g1.finish().view_of())
+    let sm1 = proto.Writer.new()
+    sm1.message(2u32, m1.finish().view_of())
+    let rm1 = proto.Writer.new()
+    rm1.message(2u32, sm1.finish().view_of())
+    let wire1: Vec<u8> = wrap_export_metrics(rm1.finish().view_of())
+
+    let res1: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(wire1.view_of(), 10u64, 65_536u64, 123i64)?
+    }
+    match res1 {
+        .Err(err) => { assert err.status_code == 400u16 },
+        .Ok(_) => { assert false },
+    }
+
+    // start_time_unix_nano >= 2^63 -> 400.
+    let dp2 = proto.Writer.new()
+    dp2.fixed64(2u32, bad_ts)
+    dp2.present_double(4u32, 1.0)
+    let g2 = proto.Writer.new()
+    g2.message(1u32, dp2.finish().view_of())
+    let m2 = proto.Writer.new()
+    m2.string(1u32, "start.ts.overflow")
+    m2.message(5u32, g2.finish().view_of())
+    let sm2 = proto.Writer.new()
+    sm2.message(2u32, m2.finish().view_of())
+    let rm2 = proto.Writer.new()
+    rm2.message(2u32, sm2.finish().view_of())
+    let wire2: Vec<u8> = wrap_export_metrics(rm2.finish().view_of())
+
+    let res2: Result<bs_core.MetricBatch, OtlpDecodeError> = try {
+        decode_otlp_metrics_protobuf(wire2.view_of(), 10u64, 65_536u64, 123i64)?
+    }
+    match res2 {
+        .Err(err) => { assert err.status_code == 400u16 },
+        .Ok(_) => { assert false },
+    }
+}

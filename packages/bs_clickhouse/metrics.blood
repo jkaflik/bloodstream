@@ -1,0 +1,809 @@
+/// Generic arbitrary-schema ClickHouse `Native` encoding/sending and typed
+/// OTLP metric table encoders (`otel_metrics_gauge`, `otel_metrics_sum`,
+/// `otel_metrics_histogram`, `otel_metrics_summary`) from `bs_core.MetricBatch`.
+namespace bs_clickhouse
+
+const OTEL_METRICS_GAUGE_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags)"
+const OTEL_METRICS_SUM_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags, AggregationTemporality, IsMonotonic)"
+const OTEL_METRICS_HISTOGRAM_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, BucketCounts, ExplicitBounds, Flags, Min, Max, AggregationTemporality)"
+const OTEL_METRICS_SUMMARY_COLS: str = "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, ValueAtQuantiles.Quantile, ValueAtQuantiles.Value, Flags)"
+
+// ---------------------------------------------------------------------------
+// Internal helpers.
+// ---------------------------------------------------------------------------
+
+priv fn ensure_remap_capacity(mut remap: Vec<u32>, pool_len: u64) {
+    if remap.len() < pool_len {
+        remap.reserve(pool_len - remap.len())
+        while remap.len() < pool_len {
+            remap.push(NO_LC_REMAP)
+        }
+    }
+}
+
+priv fn validate_db_table(cfg: ClickHouseConfig) -> () fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) || !is_valid_sql_ident(cfg.table) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse database or table SQL identifier",
+        )
+    }
+}
+
+priv fn format_validated_columns(column_names: [str]) -> str fails { bs_core.SinkError } {
+    if column_names.len() == 0u64 {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "ClickHouse INSERT column list must not be empty",
+        )
+    }
+    let cols: str = "("
+    let i: u64 = 0u64
+    while i < column_names.len() {
+        let name: str = column_names[i]
+        if !is_valid_sql_ident(name) {
+            fail bs_core.SinkError.permanent(
+                0u16,
+                "invalid ClickHouse column SQL identifier",
+            )
+        }
+        if i > 0u64 {
+            cols.push(", ")
+        }
+        cols.push(name)
+        i += 1u64
+    }
+    cols.push(")")
+    cols
+}
+
+priv fn clone_cfg_with_zstd(cfg: ClickHouseConfig) -> ClickHouseConfig {
+    ClickHouseConfig {
+        url: cfg.url.clone()
+        database: cfg.database.clone()
+        table: cfg.table.clone()
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        scope_name: cfg.scope_name.clone()
+        scope_version: cfg.scope_version.clone()
+        format: cfg.format
+        compression: Compression.Zstd
+        async_insert: cfg.async_insert
+        wait_for_async_insert: cfg.wait_for_async_insert
+        timeout_ms: cfg.timeout_ms
+        allow_private_ips: cfg.allow_private_ips
+        retry_max_attempts: cfg.retry_max_attempts
+        retry_initial_ms: cfg.retry_initial_ms
+        retry_max_ms: cfg.retry_max_ms
+    }
+}
+
+priv fn make_prepared_insert_for_cols(
+    cfg: ClickHouseConfig,
+    cols: str,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let plain_cfg: ClickHouseConfig = clone_cfg_with_zstd(cfg)
+    let url_plain: str = build_insert_url_with_cols(plain_cfg, cols)
+    let url_lz4: str = "${url_plain}&decompress=1"
+    let sched: schedule.Schedule = retry_schedule(cfg)
+    PreparedInsert {
+        cfg: plain_cfg
+        url_plain: url_plain
+        url_lz4: url_lz4
+        sched: sched
+    }
+}
+
+@inline(always)
+priv fn row_csr_range(offsets: [u32], row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { offsets[row - 1u64].to_u64() }
+    let end: u64 = offsets[row].to_u64()
+    (start, end)
+}
+
+@inline(always)
+priv fn temporality_to_i32(t: bs_core.Temporality) -> i32 {
+    match t {
+        .Unspecified => 0i32,
+        .Delta => 1i32,
+        .Cumulative => 2i32,
+    }
+}
+
+priv fn collect_rows_of_kind(batch: bs_core.MetricBatch, kind: bs_core.MetricKind) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < batch.rows {
+        if batch.kinds[i] == kind {
+            out.push(i)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn prepare_metric_wire(batch: bs_core.MetricBatch, row_count: u64, mut sc: EncodeScratch) {
+    sc.wire.clear()
+    let want: u64 = std.u64.saturating_add(std.u64.saturating_mul(row_count, 160u64), 256u64)
+    if sc.wire.cap() < want {
+        sc.wire.grow(want)
+    }
+    if row_count > 0u64 {
+        ensure_remap_capacity(mut sc.remap, batch.strings.len())
+    }
+}
+
+priv fn write_lc_dict_header(
+    pool: bs_core.StringPool,
+    dict_len: u64,
+    total: u64,
+    dict_ids: [u32],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let idx_type: u64 = bh_types.dict_index_width(dict_len).to_u64()
+    // 0x0600 = HasAdditionalKeysBit (0x0200) | NeedUpdateDictionary (0x0400).
+    let flags: u64 = idx_type | 0x0600u64
+    out.push_u64_le(flags)
+    out.push_u64_le(dict_len)
+    let d: u64 = 0u64
+    while d < dict_len {
+        write_native_bytes(pool.get_bytes(dict_ids[d]), mut out)
+        d += 1u64
+    }
+    out.push_u64_le(total)
+    idx_type
+}
+
+priv fn write_lc_single_key_zeros(total: u64, mut out: std.bytes.Bytes) {
+    let k: u64 = 0u64
+    while k + 8u64 <= total {
+        out.push_u64_le(0u64)
+        k += 8u64
+    }
+    while k < total {
+        out.push_byte(0u8)
+        k += 1u64
+    }
+}
+
+@inline(always)
+priv fn write_lc_index(idx: u32, idx_type: u64, mut out: std.bytes.Bytes) {
+    if idx_type == 0u64 {
+        out.push_byte(idx.to_u8())
+    } else if idx_type == 1u64 {
+        out.push_u16_le(idx.to_u16())
+    } else {
+        out.push_u32_le(idx)
+    }
+}
+
+priv fn reset_lc_remap(dict_ids: [u32], mut remap: Vec<u32>) {
+    let r: u64 = 0u64
+    while r < dict_ids.len() {
+        remap[dict_ids[r].to_u64()] = NO_LC_REMAP
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_string_col(
+    name: str,
+    pool: bs_core.StringPool,
+    rows: [u64],
+    ids: [u32],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("String", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        write_native_bytes(pool.get_bytes(ids[rows[r]]), mut out)
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_lc_col(
+    name: str,
+    pool: bs_core.StringPool,
+    rows: [u64],
+    ids: [u32],
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    let nrows: u64 = rows.len()
+    if nrows == 0u64 {
+        return
+    }
+    out.push_u64_le(1u64)
+
+    dict_ids.clear()
+    let r: u64 = 0u64
+    while r < nrows {
+        let pid: u32 = ids[rows[r]]
+        if remap[pid.to_u64()] == NO_LC_REMAP {
+            let next_idx: u32 = dict_ids.len().to_u32()
+            remap[pid.to_u64()] = next_idx
+            dict_ids.push(pid)
+        }
+        r += 1u64
+    }
+
+    let dict_len: u64 = dict_ids.len()
+    let idx_type: u64 = write_lc_dict_header(
+        pool,
+        dict_len,
+        nrows,
+        dict_ids.view_of(),
+        mut out,
+    )
+    if dict_len == 1u64 {
+        write_lc_single_key_zeros(nrows, mut out)
+    } else {
+        r = 0u64
+        while r < nrows {
+            let idx: u32 = remap[ids[rows[r]].to_u64()]
+            write_lc_index(idx, idx_type, mut out)
+            r += 1u64
+        }
+    }
+    reset_lc_remap(dict_ids.view_of(), mut remap)
+}
+
+priv fn write_native_filtered_map_col(
+    name: str,
+    pool: bs_core.StringPool,
+    rows: [u64],
+    offsets: [u32],
+    key_ids: [u32],
+    val_ids: [u32],
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Map(LowCardinality(String), String)", mut out)
+    let nrows: u64 = rows.len()
+    if nrows == 0u64 {
+        return
+    }
+    out.push_u64_le(1u64)
+
+    let total: u64 = 0u64
+    let r: u64 = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        total += end - start
+        out.push_u64_le(total)
+        r += 1u64
+    }
+    if total == 0u64 {
+        return
+    }
+
+    dict_ids.clear()
+    r = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        let e: u64 = start
+        while e < end {
+            let pid: u32 = key_ids[e]
+            if remap[pid.to_u64()] == NO_LC_REMAP {
+                let next_idx: u32 = dict_ids.len().to_u32()
+                remap[pid.to_u64()] = next_idx
+                dict_ids.push(pid)
+            }
+            e += 1u64
+        }
+        r += 1u64
+    }
+
+    let dict_len: u64 = dict_ids.len()
+    let idx_type: u64 = write_lc_dict_header(
+        pool,
+        dict_len,
+        total,
+        dict_ids.view_of(),
+        mut out,
+    )
+    if dict_len == 1u64 {
+        write_lc_single_key_zeros(total, mut out)
+    } else {
+        r = 0u64
+        while r < nrows {
+            let (start, end) = row_csr_range(offsets, rows[r])
+            let e: u64 = start
+            while e < end {
+                let idx: u32 = remap[key_ids[e].to_u64()]
+                write_lc_index(idx, idx_type, mut out)
+                e += 1u64
+            }
+            r += 1u64
+        }
+    }
+    reset_lc_remap(dict_ids.view_of(), mut remap)
+
+    r = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        let e: u64 = start
+        while e < end {
+            write_native_bytes(pool.get_bytes(val_ids[e]), mut out)
+            e += 1u64
+        }
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_u64_col(
+    name: str,
+    rows: [u64],
+    values: [u64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("UInt64", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push_u64_le(values[rows[r]])
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_u32_col(
+    name: str,
+    rows: [u64],
+    values: [u32],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("UInt32", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push_u32_le(values[rows[r]])
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_f64_col(
+    name: str,
+    rows: [u64],
+    values: [f64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Float64", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push_u64_le(std.f64.to_bits(values[rows[r]]))
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_temporality_col(
+    rows: [u64],
+    temporalities: [bs_core.Temporality],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string("AggregationTemporality", mut out)
+    write_native_string("Int32", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        out.push_u32_le(temporality_to_i32(temporalities[rows[r]]).to_u32())
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_u64_array_col(
+    name: str,
+    rows: [u64],
+    offsets: [u32],
+    values: [u64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Array(UInt64)", mut out)
+    let nrows: u64 = rows.len()
+    if nrows == 0u64 {
+        return
+    }
+    let total: u64 = 0u64
+    let r: u64 = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        total += end - start
+        out.push_u64_le(total)
+        r += 1u64
+    }
+    r = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        let e: u64 = start
+        while e < end {
+            out.push_u64_le(values[e])
+            e += 1u64
+        }
+        r += 1u64
+    }
+}
+
+priv fn write_native_filtered_f64_array_col(
+    name: str,
+    rows: [u64],
+    offsets: [u32],
+    values: [f64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Array(Float64)", mut out)
+    let nrows: u64 = rows.len()
+    if nrows == 0u64 {
+        return
+    }
+    let total: u64 = 0u64
+    let r: u64 = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        total += end - start
+        out.push_u64_le(total)
+        r += 1u64
+    }
+    r = 0u64
+    while r < nrows {
+        let (start, end) = row_csr_range(offsets, rows[r])
+        let e: u64 = start
+        while e < end {
+            out.push_u64_le(std.f64.to_bits(values[e]))
+            e += 1u64
+        }
+        r += 1u64
+    }
+}
+
+priv fn write_native_metric_common_cols(
+    batch: bs_core.MetricBatch,
+    rows: [u64],
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    // 1. ResourceAttributes: Map(LowCardinality(String), String)
+    write_native_filtered_map_col(
+        "ResourceAttributes",
+        batch.strings,
+        rows,
+        batch.res_attr_offsets.view_of(),
+        batch.res_attr_key_ids.view_of(),
+        batch.res_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut out,
+    )
+    // 2. ScopeName: String
+    write_native_filtered_string_col("ScopeName", batch.strings, rows, batch.scope_name_ids.view_of(), mut out)
+    // 3. ScopeVersion: String
+    write_native_filtered_string_col("ScopeVersion", batch.strings, rows, batch.scope_version_ids.view_of(), mut out)
+    // 4. ServiceName: LowCardinality(String)
+    write_native_filtered_lc_col(
+        "ServiceName",
+        batch.strings,
+        rows,
+        batch.service_name_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut out,
+    )
+    // 5. MetricName: String
+    write_native_filtered_string_col("MetricName", batch.strings, rows, batch.metric_name_ids.view_of(), mut out)
+    // 6. MetricDescription: String
+    write_native_filtered_string_col("MetricDescription", batch.strings, rows, batch.description_ids.view_of(), mut out)
+    // 7. MetricUnit: String
+    write_native_filtered_string_col("MetricUnit", batch.strings, rows, batch.unit_ids.view_of(), mut out)
+    // 8. Attributes: Map(LowCardinality(String), String)
+    write_native_filtered_map_col(
+        "Attributes",
+        batch.strings,
+        rows,
+        batch.attr_offsets.view_of(),
+        batch.attr_key_ids.view_of(),
+        batch.attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut out,
+    )
+    // 9. StartTimeUnix: DateTime64(9)
+    write_native_string("StartTimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    let r: u64 = 0u64
+    while r < rows.len() {
+        bh_types.write_i64_le(batch.start_time_ns[rows[r]], mut out)
+        r += 1u64
+    }
+    // 10. TimeUnix: DateTime64(9)
+    write_native_string("TimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    r = 0u64
+    while r < rows.len() {
+        bh_types.write_i64_le(batch.time_ns[rows[r]], mut out)
+        r += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Generic arbitrary-schema ClickHouse `Native` encoding & URL helpers.
+// ---------------------------------------------------------------------------
+
+/// Builds an HTTP `INSERT INTO <db>.<table> (<cols...>) FORMAT <format>` URL
+/// after validating database, table, and every column name with `is_valid_sql_ident`.
+pub fn build_custom_insert_url(
+    cfg: ClickHouseConfig,
+    column_names: [str],
+) -> str fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let cols: str = format_validated_columns(column_names)?
+    build_insert_url_with_cols(cfg, cols)
+}
+
+/// Pre-builds cached plain/LZ4 insert URLs and retry schedule for any custom
+/// projected table schema.
+pub fn PreparedInsert.for_columns(
+    cfg: ClickHouseConfig,
+    column_names: [str],
+) -> PreparedInsert fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let cols: str = format_validated_columns(column_names)?
+    make_prepared_insert_for_cols(cfg, cols)?
+}
+
+/// Validates `cfg.database` and `cfg.table`, encodes `block` into `sc.wire` in
+/// ClickHouse `Native` format, and compresses it using `sc`.
+pub fn encode_and_compress_block_with_scratch(
+    cfg: ClickHouseConfig,
+    block: bh_types.Block,
+    mut sc: EncodeScratch,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    sc.wire.clear()
+    encode_native_block(block, mut sc.wire)
+    compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+}
+
+/// Validates `cfg.database` and `cfg.table`, encodes `block` in ClickHouse
+/// `Native` format, and compresses it using a fresh scratch workspace.
+pub fn encode_and_compress_block(
+    cfg: ClickHouseConfig,
+    block: bh_types.Block,
+) -> Vec<u8> fails { bs_core.SinkError } {
+    let sc: EncodeScratch = EncodeScratch.new()
+    encode_and_compress_block_with_scratch(cfg, block, mut sc)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. Standard typed OTLP metric table Native encoders.
+// ---------------------------------------------------------------------------
+
+/// Encodes all `MetricKind.Gauge` rows in `batch` directly into `sc.wire` using
+/// the 12-column `otel_metrics_gauge` schema. Returns the encoded row count.
+pub fn encode_native_metric_gauges(
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> u64 {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.Gauge)
+    let rows_view: [u64] = matched.view_of()
+    let nrows: u64 = rows_view.len()
+    prepare_metric_wire(batch, nrows, mut sc)
+
+    bh_types.write_varuint(12u64, mut sc.wire)
+    bh_types.write_varuint(nrows, mut sc.wire)
+    write_native_metric_common_cols(batch, rows_view, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    // 11. Value: Float64
+    write_native_filtered_f64_col("Value", rows_view, batch.values_f64.view_of(), mut sc.wire)
+    // 12. Flags: UInt32
+    write_native_filtered_u32_col("Flags", rows_view, batch.flags.view_of(), mut sc.wire)
+    nrows
+}
+
+/// Encodes and compresses all `MetricKind.Gauge` rows in `batch`.
+pub fn encode_and_compress_metric_gauges(
+    cfg: ClickHouseConfig,
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> (u64, Vec<u8>) fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let nrows: u64 = encode_native_metric_gauges(batch, mut sc)
+    if nrows == 0u64 {
+        return (0u64, [])
+    }
+    let payload: Vec<u8> = compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+    (nrows, payload)
+}
+
+/// Pre-builds a `PreparedInsert` for the 12-column `otel_metrics_gauge` schema.
+pub fn PreparedInsert.for_otel_metrics_gauge(
+    cfg: ClickHouseConfig,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    make_prepared_insert_for_cols(cfg, OTEL_METRICS_GAUGE_COLS)?
+}
+
+/// Encodes all `MetricKind.Sum` rows in `batch` directly into `sc.wire` using
+/// the 14-column `otel_metrics_sum` schema. Returns the encoded row count.
+pub fn encode_native_metric_sums(
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> u64 {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.Sum)
+    let rows_view: [u64] = matched.view_of()
+    let nrows: u64 = rows_view.len()
+    prepare_metric_wire(batch, nrows, mut sc)
+
+    bh_types.write_varuint(14u64, mut sc.wire)
+    bh_types.write_varuint(nrows, mut sc.wire)
+    write_native_metric_common_cols(batch, rows_view, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    // 11. Value: Float64
+    write_native_filtered_f64_col("Value", rows_view, batch.values_f64.view_of(), mut sc.wire)
+    // 12. Flags: UInt32
+    write_native_filtered_u32_col("Flags", rows_view, batch.flags.view_of(), mut sc.wire)
+    // 13. AggregationTemporality: Int32
+    write_native_filtered_temporality_col(rows_view, batch.temporalities.view_of(), mut sc.wire)
+    // 14. IsMonotonic: Bool
+    write_native_string("IsMonotonic", mut sc.wire)
+    write_native_string("Bool", mut sc.wire)
+    let r: u64 = 0u64
+    while r < nrows {
+        sc.wire.push_byte(if batch.is_monotonic[rows_view[r]] != 0u8 { 1u8 } else { 0u8 })
+        r += 1u64
+    }
+    nrows
+}
+
+/// Encodes and compresses all `MetricKind.Sum` rows in `batch`.
+pub fn encode_and_compress_metric_sums(
+    cfg: ClickHouseConfig,
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> (u64, Vec<u8>) fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let nrows: u64 = encode_native_metric_sums(batch, mut sc)
+    if nrows == 0u64 {
+        return (0u64, [])
+    }
+    let payload: Vec<u8> = compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+    (nrows, payload)
+}
+
+/// Pre-builds a `PreparedInsert` for the 14-column `otel_metrics_sum` schema.
+pub fn PreparedInsert.for_otel_metrics_sum(
+    cfg: ClickHouseConfig,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    make_prepared_insert_for_cols(cfg, OTEL_METRICS_SUM_COLS)?
+}
+
+/// Encodes all `MetricKind.Histogram` rows in `batch` directly into `sc.wire` using
+/// the 18-column `otel_metrics_histogram` schema. Returns the encoded row count.
+pub fn encode_native_metric_histograms(
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> u64 {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.Histogram)
+    let rows_view: [u64] = matched.view_of()
+    let nrows: u64 = rows_view.len()
+    prepare_metric_wire(batch, nrows, mut sc)
+
+    bh_types.write_varuint(18u64, mut sc.wire)
+    bh_types.write_varuint(nrows, mut sc.wire)
+    write_native_metric_common_cols(batch, rows_view, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    // 11. Count: UInt64
+    write_native_filtered_u64_col("Count", rows_view, batch.hist_counts.view_of(), mut sc.wire)
+    // 12. Sum: Float64
+    write_native_filtered_f64_col("Sum", rows_view, batch.hist_sums.view_of(), mut sc.wire)
+    // 13. BucketCounts: Array(UInt64)
+    write_native_filtered_u64_array_col(
+        "BucketCounts",
+        rows_view,
+        batch.hist_bucket_offsets.view_of(),
+        batch.hist_bucket_counts.view_of(),
+        mut sc.wire,
+    )
+    // 14. ExplicitBounds: Array(Float64)
+    write_native_filtered_f64_array_col(
+        "ExplicitBounds",
+        rows_view,
+        batch.hist_bound_offsets.view_of(),
+        batch.hist_explicit_bounds.view_of(),
+        mut sc.wire,
+    )
+    // 15. Flags: UInt32
+    write_native_filtered_u32_col("Flags", rows_view, batch.flags.view_of(), mut sc.wire)
+    // 16. Min: Float64
+    write_native_filtered_f64_col("Min", rows_view, batch.hist_mins.view_of(), mut sc.wire)
+    // 17. Max: Float64
+    write_native_filtered_f64_col("Max", rows_view, batch.hist_maxs.view_of(), mut sc.wire)
+    // 18. AggregationTemporality: Int32
+    write_native_filtered_temporality_col(rows_view, batch.temporalities.view_of(), mut sc.wire)
+    nrows
+}
+
+/// Encodes and compresses all `MetricKind.Histogram` rows in `batch`.
+pub fn encode_and_compress_metric_histograms(
+    cfg: ClickHouseConfig,
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> (u64, Vec<u8>) fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let nrows: u64 = encode_native_metric_histograms(batch, mut sc)
+    if nrows == 0u64 {
+        return (0u64, [])
+    }
+    let payload: Vec<u8> = compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+    (nrows, payload)
+}
+
+/// Pre-builds a `PreparedInsert` for the 18-column `otel_metrics_histogram` schema.
+pub fn PreparedInsert.for_otel_metrics_histogram(
+    cfg: ClickHouseConfig,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    make_prepared_insert_for_cols(cfg, OTEL_METRICS_HISTOGRAM_COLS)?
+}
+
+/// Encodes all `MetricKind.Summary` rows in `batch` directly into `sc.wire` using
+/// the 15-column `otel_metrics_summary` schema. Returns the encoded row count.
+pub fn encode_native_metric_summaries(
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> u64 {
+    let matched: Vec<u64> = collect_rows_of_kind(batch, bs_core.MetricKind.Summary)
+    let rows_view: [u64] = matched.view_of()
+    let nrows: u64 = rows_view.len()
+    prepare_metric_wire(batch, nrows, mut sc)
+
+    bh_types.write_varuint(15u64, mut sc.wire)
+    bh_types.write_varuint(nrows, mut sc.wire)
+    write_native_metric_common_cols(batch, rows_view, mut sc.remap, mut sc.dict_ids, mut sc.wire)
+    // 11. Count: UInt64
+    write_native_filtered_u64_col("Count", rows_view, batch.summary_counts.view_of(), mut sc.wire)
+    // 12. Sum: Float64
+    write_native_filtered_f64_col("Sum", rows_view, batch.summary_sums.view_of(), mut sc.wire)
+    // 13. ValueAtQuantiles.Quantile: Array(Float64)
+    write_native_filtered_f64_array_col(
+        "ValueAtQuantiles.Quantile",
+        rows_view,
+        batch.summary_quantile_offsets.view_of(),
+        batch.summary_quantiles.view_of(),
+        mut sc.wire,
+    )
+    // 14. ValueAtQuantiles.Value: Array(Float64)
+    write_native_filtered_f64_array_col(
+        "ValueAtQuantiles.Value",
+        rows_view,
+        batch.summary_quantile_offsets.view_of(),
+        batch.summary_quantile_values.view_of(),
+        mut sc.wire,
+    )
+    // 15. Flags: UInt32
+    write_native_filtered_u32_col("Flags", rows_view, batch.flags.view_of(), mut sc.wire)
+    nrows
+}
+
+/// Encodes and compresses all `MetricKind.Summary` rows in `batch`.
+pub fn encode_and_compress_metric_summaries(
+    cfg: ClickHouseConfig,
+    batch: bs_core.MetricBatch,
+    mut sc: EncodeScratch,
+) -> (u64, Vec<u8>) fails { bs_core.SinkError } {
+    validate_db_table(cfg)?
+    let nrows: u64 = encode_native_metric_summaries(batch, mut sc)
+    if nrows == 0u64 {
+        return (0u64, [])
+    }
+    let payload: Vec<u8> = compress_payload_with_scratch(sc.wire.view_of(), cfg.compression, mut sc)?
+    (nrows, payload)
+}
+
+/// Pre-builds a `PreparedInsert` for the 15-column `otel_metrics_summary` schema.
+pub fn PreparedInsert.for_otel_metrics_summary(
+    cfg: ClickHouseConfig,
+) -> PreparedInsert fails { bs_core.SinkError } {
+    make_prepared_insert_for_cols(cfg, OTEL_METRICS_SUMMARY_COLS)?
+}

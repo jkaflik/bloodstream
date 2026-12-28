@@ -1,4 +1,4 @@
-/// `bs_chaos`: Fuzzing, backpressure chaos tests, and live PRW 2.0 HTTP chaos driver for Bloodstream.
+/// `bs_chaos`: Fuzzing, backpressure chaos tests, and live PRW 2.0 & OTLP metrics HTTP chaos driver for Bloodstream.
 Package {
     name: "bs_chaos"
     entry: "bs_chaos.main"
@@ -6,9 +6,15 @@ Package {
     deps: [
         Dep { name: "bs_core" }
         Dep { name: "bs_prw" }
+        Dep { name: "bs_otel", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_transform" }
+        Dep { name: "bs_projection" }
+        Dep { name: "bs_clickhouse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bs_spool", caps: [.Fs] }
         Dep { name: "bs_pipeline", caps: [.Clock, .Random, .Scheduler] }
         Dep { name: "proto", source: .Blood }
         Dep { name: "snappy", source: .Blood }
+        Dep { name: "toml", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]

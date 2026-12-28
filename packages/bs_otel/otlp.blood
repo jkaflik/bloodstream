@@ -29,13 +29,69 @@ priv fn bytes_to_lower_hex(raw: [u8]) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-priv fn push_json_escaped(mut out: Vec<u8>, s: str) {
+priv fn fail_limit(msg: str) fails { OtlpDecodeError } {
+    fail OtlpDecodeError {
+        status_code: 413u16,
+        msg: msg.clone(),
+    }
+}
+
+priv fn account_entity_bytes(
+    expanded_bytes: u64,
+    string_bytes: u64,
+    mut total_entity_bytes: u64,
+    added_bytes: u64,
+    max_bytes: u64,
+) fails { OtlpDecodeError } {
+    total_entity_bytes = std.u64.saturating_add(total_entity_bytes, added_bytes)
+    let tracked: u64 = std.u64.saturating_add(
+        expanded_bytes,
+        std.num.max<u64>(string_bytes, total_entity_bytes),
+    )
+    if tracked > max_bytes {
+        fail_limit("decoded OTLP metadata/attributes exceed memory limit")?
+    }
+}
+
+priv fn remaining_budget(max_bytes: u64, used_bytes: u64) -> u64 {
+    if used_bytes >= max_bytes {
+        0u64
+    } else {
+        max_bytes - used_bytes
+    }
+}
+
+priv fn any_value_budget(max_bytes: u64, used_bytes: u64) -> (u64, bool) {
+    let rem: u64 = remaining_budget(max_bytes, used_bytes)
+    if rem <= MAX_ANY_VALUE_BYTES {
+        (rem, true)
+    } else {
+        (MAX_ANY_VALUE_BYTES, false)
+    }
+}
+
+priv fn push_json_escaped_capped(mut out: Vec<u8>, s: str, limit: u64) -> bool {
+    if std.u64.saturating_add(out.len(), 2u64) > limit {
+        return false
+    }
     out.push_byte(34u8) // '"'
     let raw: [u8] = s
     let hex: [u8] = "0123456789abcdef"
     let i: u64 = 0u64
-    while i < raw.len() && out.len() < MAX_ANY_VALUE_BYTES {
+    let body_limit: u64 = limit - 1u64
+    while i < raw.len() {
         let b: u8 = raw[i]
+        let need: u64 = if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 {
+            2u64
+        } else if b < 32u8 {
+            6u64
+        } else {
+            1u64
+        }
+        if std.u64.saturating_add(out.len(), need) > body_limit {
+            out.push_byte(34u8) // '"'
+            return false
+        }
         if b == 34u8 {
             out.push_byte(92u8)
             out.push_byte(34u8)
@@ -62,20 +118,32 @@ priv fn push_json_escaped(mut out: Vec<u8>, s: str) {
         i += 1u64
     }
     out.push_byte(34u8) // '"'
+    true
 }
 
 /// Decodes an OTLP `AnyValue` protobuf message to a deterministic string representation
 /// (scalars as plain text; `array_value` and `kvlist_value` as bounded JSON; `bytes_value`
-/// as lowercase hex).
+/// as lowercase hex). Enforces `budget` strictly across recursive calls.
 priv fn decode_any_value(
     wire: [u8],
     parent_r: proto.Reader,
     field: proto.Field,
     depth: u64,
     as_json_scalar: bool,
-) -> str fails { proto.Error } {
+    budget: u64,
+    fail_on_cap: bool,
+) -> str fails { proto.Error, OtlpDecodeError } {
     if depth >= MAX_ANY_VALUE_DEPTH {
-        return if as_json_scalar { "null" } else { "" }
+        if as_json_scalar {
+            if budget < 4u64 {
+                if fail_on_cap {
+                    fail_limit("decoded OTLP attribute exceeds memory limit")?
+                }
+                return ""
+            }
+            return "null"
+        }
+        return ""
     }
     let r: proto.Reader = parent_r.child(wire, field)?
     let out: str = if as_json_scalar { "null" } else { "" }
@@ -86,8 +154,11 @@ priv fn decode_any_value(
             1u32 => {
                 let s: str = r.string(wire, f)?
                 if as_json_scalar {
-                    let j: Vec<u8> = Vec.with_capacity_u8(std.num.min<u64>(s.len() + 2u64, MAX_ANY_VALUE_BYTES))
-                    push_json_escaped(mut j, s)
+                    let j: Vec<u8> = Vec.with_capacity_u8(std.num.min<u64>(std.u64.saturating_add(s.len(), 2u64), budget))
+                    let ok: bool = push_json_escaped_capped(mut j, s, budget)
+                    if !ok && fail_on_cap {
+                        fail_limit("decoded OTLP attribute exceeds memory limit")?
+                    }
                     out = std.text.from_utf8_lossy(j.view_of())
                 } else {
                     out = s
@@ -107,19 +178,41 @@ priv fn decode_any_value(
             },
             5u32 => {
                 // ArrayValue { repeated AnyValue values = 1; }
+                if budget < 2u64 {
+                    if fail_on_cap {
+                        fail_limit("decoded OTLP attribute exceeds memory limit")?
+                    }
+                    out = ""
+                    continue
+                }
                 let ar: proto.Reader = r.child(wire, f)?
                 let buf: Vec<u8> = []
                 buf.push_byte(91u8) // '['
+                let content_limit: u64 = budget - 1u64
                 let first: bool = true
-                while buf.len() < MAX_ANY_VALUE_BYTES {
+                while fail_on_cap || buf.len() < content_limit {
                     let an = ar.next(wire)?
                     let .Some(af) = an else { break }
                     if af.number() == 1u32 {
+                        let sep_len: u64 = if first { 0u64 } else { 1u64 }
+                        if std.u64.saturating_add(buf.len(), sep_len) >= content_limit {
+                            if fail_on_cap {
+                                fail_limit("decoded OTLP attribute exceeds memory limit")?
+                            }
+                            break
+                        }
+                        let elem_budget: u64 = content_limit - buf.len() - sep_len
+                        let elem: str = decode_any_value(wire, ar, af, depth + 1u64, true, elem_budget, fail_on_cap)?
+                        if elem.is_empty() || elem.len() > elem_budget {
+                            if fail_on_cap {
+                                fail_limit("decoded OTLP attribute exceeds memory limit")?
+                            }
+                            break
+                        }
                         if !first {
                             buf.push_byte(44u8) // ','
                         }
                         first = false
-                        let elem: str = decode_any_value(wire, ar, af, depth + 1u64, true)?
                         buf.push_str(elem)
                     }
                 }
@@ -128,31 +221,93 @@ priv fn decode_any_value(
             },
             6u32 => {
                 // KeyValueList { repeated KeyValue values = 1; }
+                if budget < 2u64 {
+                    if fail_on_cap {
+                        fail_limit("decoded OTLP attribute exceeds memory limit")?
+                    }
+                    out = ""
+                    continue
+                }
                 let kr: proto.Reader = r.child(wire, f)?
                 let buf: Vec<u8> = []
                 buf.push_byte(123u8) // '{'
+                let content_limit: u64 = budget - 1u64
                 let first: bool = true
-                while buf.len() < MAX_ANY_VALUE_BYTES {
+                while fail_on_cap || buf.len() < content_limit {
                     let kn = kr.next(wire)?
                     let .Some(kf) = kn else { break }
                     if kf.number() == 1u32 {
+                        let sep_len: u64 = if first { 0u64 } else { 1u64 }
+                        if std.u64.saturating_add(buf.len(), sep_len + 4u64) > content_limit {
+                            if fail_on_cap {
+                                fail_limit("decoded OTLP attribute exceeds memory limit")?
+                            }
+                            break
+                        }
+                        let entry_budget: u64 = content_limit - buf.len() - sep_len
                         let kvr: proto.Reader = kr.child(wire, kf)?
                         let k: str = ""
+                        let has_k: bool = false
+                        let key_encoded: bool = false
+                        let key_buf: Vec<u8> = []
+                        let key_ok: bool = true
                         let v: str = "null"
                         while true {
                             let kvn = kvr.next(wire)?
                             let .Some(kvf) = kvn else { break }
                             match kvf.number() {
-                                1u32 => { k = kvr.string(wire, kvf)? },
-                                2u32 => { v = decode_any_value(wire, kvr, kvf, depth + 1u64, true)? },
+                                1u32 => {
+                                    k = kvr.string(wire, kvf)?
+                                    has_k = true
+                                    key_encoded = false
+                                },
+                                2u32 => {
+                                    let v_budget: u64 = if has_k {
+                                        if !key_encoded {
+                                            key_buf.clear()
+                                            key_ok = push_json_escaped_capped(mut key_buf, k, entry_budget)
+                                            key_encoded = true
+                                        }
+                                        let prefix_len: u64 = std.u64.saturating_add(key_buf.len(), 1u64)
+                                        if !key_ok || prefix_len >= entry_budget {
+                                            0u64
+                                        } else {
+                                            entry_budget - prefix_len
+                                        }
+                                    } else {
+                                        entry_budget
+                                    }
+                                    if v_budget == 0u64 {
+                                        if fail_on_cap {
+                                            fail_limit("decoded OTLP attribute exceeds memory limit")?
+                                        }
+                                        v = ""
+                                    } else {
+                                        v = decode_any_value(wire, kvr, kvf, depth + 1u64, true, v_budget, fail_on_cap)?
+                                    }
+                                },
                                 _ => {},
                             }
+                        }
+                        if !key_encoded {
+                            key_buf.clear()
+                            key_ok = push_json_escaped_capped(mut key_buf, k, entry_budget)
+                        }
+                        let entry_len: u64 = std.u64.saturating_add(
+                            std.u64.saturating_add(key_buf.len(), 1u64),
+                            v.len(),
+                        )
+                        if !key_ok || v.is_empty() || entry_len > entry_budget {
+                            if fail_on_cap {
+                                fail_limit("decoded OTLP attribute exceeds memory limit")?
+                            }
+                            break
                         }
                         if !first {
                             buf.push_byte(44u8) // ','
                         }
                         first = false
-                        push_json_escaped(mut buf, k)
+                        buf.push_bytes(key_buf.view_of())
                         buf.push_byte(58u8) // ':'
                         buf.push_str(v)
                     }
@@ -162,13 +317,18 @@ priv fn decode_any_value(
             },
             7u32 => {
                 let raw: [u8] = r.bytes_view(wire, f)?
-                let hex_str: str = bytes_to_lower_hex(raw)
                 if as_json_scalar {
-                    let j: Vec<u8> = Vec.with_capacity_u8(hex_str.len() + 2u64)
-                    push_json_escaped(mut j, hex_str)
+                    let max_raw_len: u64 = if budget >= 2u64 { (budget - 2u64) / 2u64 } else { 0u64 }
+                    if raw.len() > max_raw_len && fail_on_cap {
+                        fail_limit("decoded OTLP attribute exceeds memory limit")?
+                    }
+                    let bounded_raw: [u8] = if raw.len() > max_raw_len { raw[0u64..max_raw_len] } else { raw }
+                    let hex_str: str = bytes_to_lower_hex(bounded_raw)
+                    let j: Vec<u8> = Vec.with_capacity_u8(std.u64.saturating_add(hex_str.len(), 2u64))
+                    let _ = push_json_escaped_capped(mut j, hex_str, budget)
                     out = std.text.from_utf8_lossy(j.view_of())
                 } else {
-                    out = hex_str
+                    out = bytes_to_lower_hex(raw)
                 }
             },
             _ => {},
@@ -191,6 +351,7 @@ priv fn decode_key_value(
     if keys.len() >= MAX_ATTRS_PER_ENTITY {
         return
     }
+    let (val_budget, fail_on_cap): (u64, bool) = any_value_budget(max_bytes, total_attr_bytes)
     let r: proto.Reader = parent_r.child(wire, field)?
     let k: str = ""
     let v: str = ""
@@ -199,17 +360,14 @@ priv fn decode_key_value(
         let .Some(f) = next else { break }
         match f.number() {
             1u32 => { k = r.string(wire, f)? },
-            2u32 => { v = decode_any_value(wire, r, f, 0u64, false)? },
+            2u32 => { v = decode_any_value(wire, r, f, 0u64, false, val_budget, fail_on_cap)? },
             _ => {},
         }
     }
     if !k.is_empty() {
-        total_attr_bytes = std.u64.saturating_add(total_attr_bytes, k.len() + v.len())
+        total_attr_bytes = std.u64.saturating_add(total_attr_bytes, std.u64.saturating_add(k.len(), v.len()))
         if total_attr_bytes > max_bytes {
-            fail OtlpDecodeError {
-                status_code: 413u16,
-                msg: "decoded OTLP attributes exceed memory limit",
-            }
+            fail_limit("decoded OTLP attributes exceed memory limit")?
         }
         keys.push(k)
         vals.push(v)
@@ -282,6 +440,7 @@ priv fn decode_otlp_logs_inner(
     let log_key_ids: Vec<u32> = Vec.with_capacity(16u64)
     let log_val_ids: Vec<u32> = Vec.with_capacity(16u64)
     let hex_buf: Vec<u8> = Vec.with_capacity_u8(32u64)
+    let total_entity_bytes: u64 = 0u64
 
     while true {
         let next = req_r.next(wire)?
@@ -293,7 +452,6 @@ priv fn decode_otlp_logs_inner(
         let res_keys: Vec<str> = []
         let res_vals: Vec<str> = []
         let res_schema_url: str = ""
-        let res_attr_bytes: u64 = 0u64
 
         // Pass 1: extract resource & schema_url.
         let rl1: proto.Reader = req_r.child(wire, rl_field)?
@@ -307,7 +465,8 @@ priv fn decode_otlp_logs_inner(
                         let rfn = rr.next(wire)?
                         let .Some(rff) = rfn else { break }
                         if rff.number() == 1u32 {
-                            decode_key_value(wire, rr, rff, mut res_keys, mut res_vals, mut res_attr_bytes, max_bytes)?
+                            let res_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                            decode_key_value(wire, rr, rff, mut res_keys, mut res_vals, mut total_entity_bytes, res_max)?
                         }
                     }
                 },
@@ -319,6 +478,13 @@ priv fn decode_otlp_logs_inner(
         }
         let service_name: str = find_service_name(res_keys.view_of(), res_vals.view_of())
         let res_wire_est: u64 = estimate_attrs_wire_bytes(res_keys.view_of(), res_vals.view_of())
+        account_entity_bytes(
+            batch.expanded_bytes(),
+            batch.strings.byte_len(),
+            mut total_entity_bytes,
+            res_schema_url.len(),
+            max_bytes,
+        )?
 
         // Pre-intern ResourceLogs metadata and attributes once for all child records.
         let service_name_id: u32 = batch.strings.intern(service_name)
@@ -349,7 +515,6 @@ priv fn decode_otlp_logs_inner(
             let scope_schema_url: str = ""
             let scope_keys: Vec<str> = []
             let scope_vals: Vec<str> = []
-            let scope_attr_bytes: u64 = 0u64
 
             let sl1: proto.Reader = rl2.child(wire, sl_field)?
             while true {
@@ -365,7 +530,8 @@ priv fn decode_otlp_logs_inner(
                                 1u32 => { scope_name = sr.string(wire, sff)? },
                                 2u32 => { scope_ver = sr.string(wire, sff)? },
                                 3u32 => {
-                                    decode_key_value(wire, sr, sff, mut scope_keys, mut scope_vals, mut scope_attr_bytes, max_bytes)?
+                                    let scope_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                                    decode_key_value(wire, sr, sff, mut scope_keys, mut scope_vals, mut total_entity_bytes, scope_max)?
                                 },
                                 _ => {},
                             }
@@ -378,12 +544,19 @@ priv fn decode_otlp_logs_inner(
                 }
             }
             let scope_wire_est: u64 = estimate_attrs_wire_bytes(scope_keys.view_of(), scope_vals.view_of())
+            let scope_meta_bytes: u64 = std.u64.saturating_add(scope_name.len(), scope_ver.len())
+            account_entity_bytes(
+                batch.expanded_bytes(),
+                batch.strings.byte_len(),
+                mut total_entity_bytes,
+                std.u64.saturating_add(scope_schema_url.len(), scope_meta_bytes),
+                max_bytes,
+            )?
 
             // Pre-intern ScopeLogs metadata and attributes once for all child records.
             let scope_schema_id: u32 = batch.strings.intern(scope_schema_url)
             let scope_name_id: u32 = batch.strings.intern(scope_name)
             let scope_ver_id: u32 = batch.strings.intern(scope_ver)
-            let scope_meta_bytes: u64 = scope_name.len() + scope_ver.len()
             let sn: u64 = std.num.min<u64>(scope_keys.len(), scope_vals.len())
             let scope_key_ids: Vec<u32> = Vec.with_capacity(sn)
             let scope_val_ids: Vec<u32> = Vec.with_capacity(sn)
@@ -445,9 +618,13 @@ priv fn decode_otlp_logs_inner(
                             }
                             sev_text_id = batch.strings.intern_bytes(sev_raw)
                         },
-                        5u32 => { body = decode_any_value(wire, lr, lf, 0u64, false)? },
+                        5u32 => {
+                            let (body_budget, body_fail_on_cap): (u64, bool) = any_value_budget(max_bytes, batch.expanded_bytes())
+                            body = decode_any_value(wire, lr, lf, 0u64, false, body_budget, body_fail_on_cap)?
+                        },
                         6u32 => {
-                            decode_key_value(wire, lr, lf, mut log_keys, mut log_vals, mut log_attr_bytes, max_bytes)?
+                            let log_max: u64 = remaining_budget(max_bytes, batch.expanded_bytes())
+                            decode_key_value(wire, lr, lf, mut log_keys, mut log_vals, mut log_attr_bytes, log_max)?
                         },
                         8u32 => { flags = (lr.fixed32(wire, lf)? & 255u32).to_u8() },
                         9u32 => {
