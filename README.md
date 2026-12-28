@@ -4,9 +4,13 @@
 
 # Bloodstream
 
-Experimental **Prometheus Remote Write 2.0** multi-destination metrics router and writer implemented in 100% pure [Blood](https://github.com/anomalyco/blood) — zero FFI, zero `unsafe`.
+Experimental, high-efficiency telemetry ingestion suite for **ClickHouse** implemented in 100% pure [Blood](https://github.com/anomalyco/blood) — zero FFI, zero `unsafe`.
 
-ClickHouse support is powered by columnar types and block compression framing from [BloodHouse](https://github.com/sdairs/bloodhouse) (`bh_types`, `bh_codec`).
+Ships two purpose-built binaries targeting OpenTelemetry ClickHouse schemas directly:
+- **`bloodstream-prw`** — Prometheus Remote Write 2.0 metrics writer (`otel_metrics_gauge`)
+- **`bloodstream-otel`** — Kubernetes node log collector (CRI `filelog` + `journald` + K8s pod enrichment) and OTLP/HTTP `/v1/logs` receiver with a durable `fsync` disk spool (`otel_logs` v2)
+
+ClickHouse wire encoding and block compression framing interoperate with [BloodHouse](https://github.com/sdairs/bloodhouse) (`bh_types`, `bh_codec`).
 
 </div>
 
@@ -14,46 +18,73 @@ ClickHouse support is powered by columnar types and block compression framing fr
 
 ---
 
-## Why Bloodstream?
+## Architecture
 
-Traditional collectors translate Prometheus Remote Write payloads into rich per-datapoint object graphs in memory before serializing them to a destination format. Under bursty load or slow upstream writes, memory usage climbs quickly.
+Traditional general-purpose collectors decode incoming telemetry into rich per-record object graphs in memory before serializing to ClickHouse. Under bursty load or slow upstream writes, heap usage climbs rapidly.
 
-Bloodstream takes a flat, columnar approach:
+Bloodstream uses flat, columnar batches backed by interned string pools and encodes directly to compressed ClickHouse wire blocks:
 
 ```text
-Prometheus (Remote Write 2.0, Snappy + Protobuf)
-  │  POST /api/v1/write
-  ▼
-[Ingest HTTP/1.1 Server]   (pkg/http + pkg/snappy + pkg/proto)
-  │  direct decode → interned StringPool + columnar SampleBatch (u32 IDs + CSR offsets)
-  ▼
-[Batcher & Pre-Encoder]    (single reused buffer → direct Native/RowBinary → exact-sized zstd/lz4)
-  │  bounded MPMC Channel of compact compressed payloads
-  ▼
-[Worker Pool & Fan-out]    (N parallel HTTP/HTTPS workers with jittered retries)
-  ├──► [clickhouse]        direct Native / RowBinary → zstd / bh_codec LZ4 → HTTPS :8443
-  ├──► [noop]              benchmarking / dry-run sink
-  └──► [future sinks]      pluggable Sink trait (Parquet/S3, PRW forwarder, OTLP, …)
+  bloodstream-prw (:9090)                      bloodstream-otel (:4318)
+  ───────────────────────────────────────      ───────────────────────────────────────────────
+  Prometheus Remote Write 2.0                  CRI /var/log/pods + K8s Pod Metadata
+    POST /api/v1/write (Snappy+Proto)          systemd journald (JSON stream + cursor)
+             │                                 OTLP/HTTP POST /v1/logs (Protobuf + gzip/zstd)
+             ▼                                                    │
+    Interned StringPool + SampleBatch                             ▼
+    (u32 IDs + CSR offsets)                        Interned StringPool + LogBatch
+             │                                     (u32 IDs + CSR attribute maps)
+             ▼                                                    │
+    Single-Buffer Native/RowBinary                                ▼
+    Pre-Encoder (zstd / LZ4)                       Single-Buffer Native Encoder (zstd / LZ4)
+             │                                                    │
+             ▼                                                    ▼
+    Bounded Channel + Worker Pool                  Durable fsync Disk Spool (bs_spool)
+    (jittered retries, backpressure)               + Parallel ClickHouse Delivery Workers
+             │                                                    │
+             └─────────────────────────┬──────────────────────────┘
+                                       ▼
+                        ClickHouse HTTP/HTTPS (:8123 / :8443)
+                         otel_metrics_gauge  •  otel_logs
 ```
 
 ---
 
 ## Features
 
-- **Prometheus Remote Write 2.0 (`io.prometheus.write.v2.Request`)**
+### `bloodstream-prw` — Prometheus Remote Write 2.0 Metrics Writer
+
+- **PRW 2.0 (`io.prometheus.write.v2.Request`)**
   - Raw Snappy block decompression with bounded output caps (`pkg/snappy`).
-  - Symbol-table interning (`symbols` + `labels_refs`), sample timestamps, metadata (`help`, `unit`), created timestamps, and Prometheus stale-NaN (`0x7ff0000000000002`) handling.
-  - Spec-compliant response headers: `X-Prometheus-Remote-Write-Samples-Written`, `X-Prometheus-Remote-Write-Histograms-Written`, `X-Prometheus-Remote-Write-Exemplars-Written` (histograms and exemplars are currently reported as `0` written while float samples are persisted).
-- **Pluggable multi-destination pipeline (`bs_core` + `bs_pipeline`)**
-  - Compact columnar `SampleBatch` backed by a flat interned `StringPool` (`u32` IDs + CSR-encoded attributes, zero per-sample string or `Map` allocations).
-  - Single-buffer in-place batch accumulation and pre-compression with expanded-wire amplification guards, bounded MPMC queues with explicit backpressure (`429`/`503`), parallel flush workers, exponential backoff retries with jitter (`pkg/schedule`), periodic/idle heap trimming (`std.mem.trim_heap`), and graceful `SIGTERM`/`SIGINT` drain.
-- **ClickHouse destination (`bs_clickhouse`)**
-  - Direct ClickHouse **`Native`** (`encode_native_batch`, O(1) `LowCardinality` dictionary remapping) and **`RowBinary`** encoders, plus [BloodHouse](https://github.com/sdairs/bloodhouse) `bh_types` + `bh_codec` interop and byte-for-byte wire equivalence tests.
-  - Compresses HTTP request bodies with exact-sized `zstd` (`Content-Encoding: zstd`) or ClickHouse native block framing (`bh_codec` LZ4 + CityHash128) over pooled keep-alive HTTP/HTTPS connections (`pkg/http` + `pkg/http/tls`).
-  - Configurable `async_insert` and `wait_for_async_insert`.
-- **Observability**
-  - Native Prometheus `/metrics` endpoint (`pkg/metrics`) exposing received/written/failed samples, queue depth, in-flight flushes, batch sizes, and ClickHouse flush latency histograms.
-  - `/healthz` and `/readyz` probes.
+  - Two-pass symbol-table interning (`symbols` + `labels_refs`), timestamps, metadata (`help`, `unit`), created timestamps, and Prometheus stale-NaN (`0x7ff0000000000002`) handling.
+  - Spec-compliant response headers (`X-Prometheus-Remote-Write-Samples-Written`, `...-Histograms-Written`, `...-Exemplars-Written`).
+- **Flat columnar pipeline (`bs_core` + `bs_pipeline`)**
+  - Compact `SampleBatch` backed by a flat interned `StringPool` (`u32` IDs + CSR-encoded attributes).
+  - Single-buffer pre-encoding and exact-sized compression on the batcher thread, bounded MPMC queues with explicit backpressure (`429`/`503`), parallel flush workers, jittered exponential backoff retries (`pkg/schedule`), periodic/idle `std.mem.trim_heap()`, and graceful `SIGTERM`/`SIGINT` drain.
+  - Optional `noop` sink for dry-run and benchmarking.
+
+### `bloodstream-otel` — Kubernetes Log Agent & OTLP/HTTP Receiver
+
+- **Three native log sources (`bs_otel`)**
+  - **CRI Container Filelog:** Rotation- and truncation-safe `/var/log/pods` tailer with inode/device tracking, per-stream (`stdout`/`stderr`) partial-line reassembly (`P`/`F` tags), round-robin per-poll memory budgets, and atomic checkpoints committed only after spool durability.
+  - **Kubernetes Pod Metadata Enrichment:** Direct HTTPS node-scoped pod cache (`spec.nodeName`, ServiceAccount bearer token + pinned CA bundle) injecting `k8s.*`, `container.image.*`, workload owner, `service.name`, and bounded pod labels/annotations.
+  - **systemd `journald`:** Streaming JSON collection via `journalctl` (direct or `chroot /host`) with isolated child environment (no credential inheritance) and durable `--after-cursor` checkpoints.
+  - **OTLP/HTTP `POST /v1/logs`:** Protobuf `ExportLogsServiceRequest` decoder (`gzip` / `zstd` / identity) with bounded admission memory and deterministic JSON serialization of complex `AnyValue` arrays/kvlists.
+- **Durable crash-safe FIFO disk spool (`bs_spool`)**
+  - Pre-compressed ClickHouse `Native` segments written atomically via temp file + `fsync` + rename + directory `fsync` (`<seq>_<records>_<comp>.chz`), outside the spool mutex.
+  - OTLP `/v1/logs` returns HTTP `200` only after durable spool persistence (`503` when full); `filelog` and `journald` checkpoints advance only after segment commit.
+  - Bounded disk quota with `block_on_overflow` backpressure; network, TLS, auth, and `5xx` errors retain segments on disk with interruptible exponential backoff (`400`/`413`/`415`/`422` poison payloads are isolated).
+
+### Direct ClickHouse Integration (`bs_clickhouse`)
+
+- Direct ClickHouse **`Native`** (`encode_native_batch` / `encode_native_log_batch`, O(1) `LowCardinality` dictionary remapping) and **`RowBinary`** encoders targeting standard 12-column `otel_metrics_gauge` and 15-column `otel_logs` v2 schemas (`TimestampTime` populated by ClickHouse default).
+- Exact-sized `zstd` (`Content-Encoding: zstd`) or ClickHouse native block framing (`bh_codec` LZ4 + CityHash128) over pooled keep-alive HTTP/HTTPS connections (`pkg/http` + `pkg/http/tls`).
+- Configurable `async_insert` and `wait_for_async_insert`.
+
+### Observability
+
+- Native Prometheus `/metrics` endpoint (`pkg/metrics`) exposing received/written/failed counters, queue/spool bytes and segments, batch sizes, and ClickHouse flush latency histograms.
+- `/healthz` and `/readyz` probes on both binaries.
 
 ---
 
@@ -61,7 +92,7 @@ Prometheus (Remote Write 2.0, Snappy + Protobuf)
 
 Bloodstream was designed, implemented, tested, deployed as a shadow writer, profiled, and optimized by AI coding agents — even in a brand-new, pre-alpha language with minimal training-data footprint.
 
-The numbers below are **not** intended as a language shootout or a claim that Blood is inherently faster than Go or OpenTelemetry Collector. OpenTelemetry Collector is a mature, general-purpose observability pipeline supporting dozens of protocols, processors, and schemas, whereas Bloodstream is a single-purpose Prometheus Remote Write 2.0 writer. Rather, this is a concrete case study in **how an AI agent approaches real systems engineering**: shipping a working v1, hitting an actual production OOM, measuring heap internals instead of guessing, redesigning data layouts, catching subtle allocator traps through independent cross-model code review, and verifying the result under live traffic.
+The numbers below are **not** intended as a language shootout or a claim that Blood is inherently faster than Go or OpenTelemetry Collector. OpenTelemetry Collector is a mature, general-purpose observability pipeline supporting dozens of protocols, processors, and schemas, whereas `bloodstream-prw` is a purpose-built Prometheus Remote Write 2.0 writer for ClickHouse. Rather, this is a concrete case study in **how an AI agent approaches real systems engineering**: shipping a working v1, hitting an actual production OOM, measuring heap internals instead of guessing, redesigning data layouts, catching subtle allocator traps through independent cross-model code review, and verifying the result under live traffic.
 
 ### 1. The v1 failure: immediate parity, followed by OOM
 
@@ -79,7 +110,7 @@ Instead of guessing or bumping container limits, the agent built a local reprodu
 
 - **Interned `StringPool` (`bs_core` + `bs_prw`):** Replaced 9 `Vec<str>` columns with one contiguous UTF-8 byte buffer (`Vec<u8>`) addressed by `u32` IDs. PRW 2.0 symbols are interned once in Pass 1 and the lookup map is immediately dropped; Pass 2 decodes timeseries and samples using pure `u32` IDs and reused scratch vectors with zero per-sample string allocations.
 - **Direct `Native` encoder (`bs_clickhouse`):** Added `encode_native_batch` to serialize ClickHouse `Native` wire format directly from `SampleBatch`, deduplicating `LowCardinality(String)` columns via O(1) flat `u32` remap tables (zero hash maps, zero intermediate `bh_types.Block`), verified byte-for-byte against `encode_native_block`.
-- **Single-buffer pre-compressed batcher (`bs_pipeline` + `apps/bloodstream`):** Moved encoding and compression onto the single batcher thread using one reused `SampleBatch` and one reused wire scratch buffer, so `flush_ch` and all 8 HTTP workers only hold compact compressed payloads (~100 KB), paired with periodic/idle `std.mem.trim_heap()` and `MALLOC_ARENA_MAX=2` in [`Dockerfile`](Dockerfile).
+- **Single-buffer pre-compressed batcher (`bs_pipeline` + `apps/bloodstream-prw`):** Moved encoding and compression onto the single batcher thread using one reused `SampleBatch` and one reused wire scratch buffer, so `flush_ch` and all 8 HTTP workers only hold compact compressed payloads (~100 KB), paired with periodic/idle `std.mem.trim_heap()` and `MALLOC_ARENA_MAX=2` in [`Dockerfile`](Dockerfile).
 
 ### 4. Catch from independent cross-model review
 
@@ -112,22 +143,17 @@ The key takeaway is methodological: **good systems engineering still comes down 
 | `packages/bs_spool` | Durable, crash-safe FIFO disk spool with atomic `fsync` segments and bounded byte quota. |
 | `packages/bs_pipeline` | Batcher, bounded channel queue, worker pool, retry loop, and Prometheus metrics. |
 | `packages/bs_clickhouse` | ClickHouse HTTP destination (`Native` + `RowBinary`, `zstd` / `bh_codec` LZ4) for `otel_metrics_gauge` and `otel_logs` v2. |
-| `apps/bloodstream-prw` | Prometheus Remote Write 2.0 router/writer binary (`ghcr.io/jkaflik/bloodstream-prw`, alias `ghcr.io/jkaflik/bloodstream`). |
-| `apps/bloodstream-otel` | Lightweight OpenTelemetry log agent & OTLP/HTTP receiver binary (`ghcr.io/jkaflik/bloodstream-otel`). |
+| `apps/bloodstream-prw` | Prometheus Remote Write 2.0 metrics writer (`ghcr.io/jkaflik/bloodstream-prw`, legacy alias `ghcr.io/jkaflik/bloodstream`). |
+| `apps/bloodstream-otel` | OpenTelemetry log agent & OTLP/HTTP receiver (`ghcr.io/jkaflik/bloodstream-otel`). |
 | `tools/bs_chaos` | Deterministic PRW 2.0 fuzz, backpressure, and live load/chaos driver. |
 
 ---
 
 ## Configuration
 
-Bloodstream ships two binaries:
+### `bloodstream-prw`
 
-- **`bloodstream-prw`** (`ghcr.io/jkaflik/bloodstream-prw`, legacy alias `ghcr.io/jkaflik/bloodstream`): Prometheus Remote Write 2.0 router/writer. Reads an optional TOML configuration file (`--config path/to/config.toml` or `BLOODSTREAM_CONFIG`) and allows overriding any setting via environment variables (recommended for secrets).
-- **`bloodstream-otel`** (`ghcr.io/jkaflik/bloodstream-otel`): Lightweight OpenTelemetry log agent & OTLP/HTTP `POST /v1/logs` receiver targeting ClickHouse's standard 15-column `otel_logs` v2 schema with a durable `fsync` disk spool. Configured via environment variables (`BLOODSTREAM_CLICKHOUSE_*`, `BLOODSTREAM_STATE_DIR`, `BLOODSTREAM_SPOOL_MAX_BYTES`, `BLOODSTREAM_FILELOG_ENABLED`, `BLOODSTREAM_JOURNALD_ENABLED`, `BLOODSTREAM_K8S_ENABLED`, `K8S_NODE_NAME`, `BLOODSTREAM_START_AT=end|beginning`). For receiver-only non-root deployments, set `BLOODSTREAM_FILELOG_ENABLED=false`, `BLOODSTREAM_JOURNALD_ENABLED=false`, and `BLOODSTREAM_K8S_ENABLED=false`. For Kubernetes DaemonSet collection, mount `/var/log/pods` (ro), `/` at `/host` (ro, for `chroot /host /usr/bin/journalctl`), a persistent hostPath for `BLOODSTREAM_STATE_DIR`, and grant a ServiceAccount `pods: get, list, watch` RBAC.
-
-See [`config.example.toml`](config.example.toml) for a full example.
-
-Key environment variables:
+Reads an optional TOML configuration file (`--config path/to/config.toml` or `BLOODSTREAM_CONFIG`) and allows overriding any setting via environment variables (recommended for secrets). See [`config.example.toml`](config.example.toml) for a full example.
 
 | Variable | Default | Description |
 |---|---|---|
@@ -149,7 +175,48 @@ Key environment variables:
 | `BLOODSTREAM_BATCH_MAX_ROWS` | `10000` | Flush batch once this many samples are accumulated. |
 | `BLOODSTREAM_BATCH_FLUSH_MS` | `2000` | Maximum wait before flushing a partial batch. |
 | `BLOODSTREAM_TIMEOUT_MS` | `15000` | Per-request ClickHouse HTTP timeout in milliseconds. |
-| `BLOODSTREAM_ALLOW_PRIVATE_IPS` | `false` | Allow connecting to RFC1918 / loopback destination IPs (useful for local ClickHouse or BloodHouse). |
+| `BLOODSTREAM_ALLOW_PRIVATE_IPS` | `false` | Allow RFC1918 / loopback destination IPs (for local ClickHouse or BloodHouse). |
+
+### `bloodstream-otel`
+
+Configured entirely via environment variables.
+
+| Variable | Default | Description |
+|---|---|---|
+| `BLOODSTREAM_LISTEN_PORT` | `4318` | HTTP listen port (`POST /v1/logs`, `/metrics`, `/healthz`, `/readyz`). |
+| `BLOODSTREAM_LISTEN_ADDR` | `0.0.0.0` | IPv4 listen address. |
+| `BLOODSTREAM_NODE_NAME` / `K8S_NODE_NAME` | `""` | Kubernetes node name (required when `BLOODSTREAM_K8S_ENABLED=true`). |
+| `BLOODSTREAM_STATE_DIR` | `/var/lib/bloodstream-otel` | Persistent directory for disk spool segments, filelog checkpoints, and journald cursor. |
+| `BLOODSTREAM_SPOOL_MAX_BYTES` | `536870912` | Durable disk spool quota in bytes (512 MiB default). |
+| `BLOODSTREAM_FILELOG_ENABLED` | `true` | Tail CRI container logs under `BLOODSTREAM_PODS_LOG_DIR`. |
+| `BLOODSTREAM_PODS_LOG_DIR` | `/var/log/pods` | Directory containing Kubernetes pod logs. |
+| `BLOODSTREAM_START_AT` | `end` | Initial read position (`end` or `beginning`) when no checkpoint/cursor exists. |
+| `BLOODSTREAM_JOURNALD_ENABLED` | `true` | Stream host `systemd` journal entries via `journalctl`. |
+| `BLOODSTREAM_JOURNALD_ROOT` | `/host` | Host root mount for `chroot <root> <journalctl>` (empty runs `journalctl` directly). |
+| `BLOODSTREAM_JOURNALD_DIR` | `/var/log/journal` | Journal directory passed to `journalctl -D`. |
+| `BLOODSTREAM_JOURNALCTL_PATH` | `/usr/bin/journalctl` | Path to `journalctl` binary inside `BLOODSTREAM_JOURNALD_ROOT`. |
+| `BLOODSTREAM_K8S_ENABLED` | `true` | Enrich pod logs via node-scoped Kubernetes API queries. |
+| `BLOODSTREAM_K8S_API_URL` | `https://kubernetes.default.svc` | HTTPS Kubernetes API server URL. |
+| `BLOODSTREAM_K8S_REFRESH_SECS` | `30` | Pod metadata cache refresh interval in seconds. |
+| `BLOODSTREAM_CLICKHOUSE_URL` | `http://localhost:8123` | ClickHouse HTTP/HTTPS endpoint URL. |
+| `BLOODSTREAM_CLICKHOUSE_DATABASE` | `default` | Target ClickHouse database. |
+| `BLOODSTREAM_CLICKHOUSE_TABLE` | `otel_logs` | Target ClickHouse table (standard 15-column `otel_logs` v2 schema). |
+| `BLOODSTREAM_CLICKHOUSE_USER` | `default` | ClickHouse username (`X-ClickHouse-User`). |
+| `BLOODSTREAM_CLICKHOUSE_PASSWORD` | `""` | ClickHouse password (`X-ClickHouse-Key`). |
+| `BLOODSTREAM_CLICKHOUSE_COMPRESSION` | `zstd` | Request compression: `zstd`, `lz4`, or `none`. |
+| `BLOODSTREAM_CLICKHOUSE_ASYNC_INSERT` | `true` | Send `async_insert=1` query parameter. |
+| `BLOODSTREAM_CLICKHOUSE_WAIT_FOR_ASYNC_INSERT` | `true` | Send `wait_for_async_insert=1`. |
+| `BLOODSTREAM_ALLOW_PRIVATE_IPS` | `false` | Allow RFC1918 / loopback destination IPs (required when pointing at local ClickHouse). |
+| `BLOODSTREAM_WORKERS` | `2` | Concurrent ClickHouse spool delivery workers. |
+| `BLOODSTREAM_BATCH_MAX_ROWS` | `5000` | Maximum log records per spool segment. |
+| `BLOODSTREAM_BATCH_MAX_BYTES` | `1048576` | Maximum expanded bytes per spool segment (1 MiB default). |
+| `BLOODSTREAM_BATCH_FLUSH_MS` | `1000` | Maximum wait before flushing a partial log batch to disk. |
+| `BLOODSTREAM_TIMEOUT_MS` | `15000` | Per-request ClickHouse HTTP timeout in milliseconds. |
+| `BLOODSTREAM_DRAIN_MS` | `10000` | Graceful shutdown drain budget in milliseconds. |
+
+**Deployment modes for `bloodstream-otel`:**
+- **Kubernetes DaemonSet (node log collector):** Mount `/var/log/pods` (`readOnly`), host `/` at `/host` (`readOnly`, for `chroot /host /usr/bin/journalctl`), a persistent `hostPath` at `BLOODSTREAM_STATE_DIR`, inject `K8S_NODE_NAME` from `spec.nodeName`, and grant a ServiceAccount `pods: get, list, watch` RBAC.
+- **Standalone OTLP/HTTP receiver (non-root):** Set `BLOODSTREAM_FILELOG_ENABLED=false`, `BLOODSTREAM_JOURNALD_ENABLED=false`, `BLOODSTREAM_K8S_ENABLED=false`, mount a writable volume at `BLOODSTREAM_STATE_DIR`, and run as an unprivileged user.
 
 ---
 
@@ -162,8 +229,19 @@ blood pkg lock
 blood check
 blood test
 blood lint
-blood build bloodstream.main --release -o bloodstream
-./bloodstream --config config.example.toml
+
+# Build Prometheus Remote Write 2.0 writer
+blood build bloodstream.main --release -o bloodstream-prw
+./bloodstream-prw --config config.example.toml
+
+# Build OpenTelemetry log agent & OTLP/HTTP receiver
+blood build bloodstream_otel.main --release -o bloodstream-otel
+BLOODSTREAM_FILELOG_ENABLED=false \
+BLOODSTREAM_JOURNALD_ENABLED=false \
+BLOODSTREAM_K8S_ENABLED=false \
+BLOODSTREAM_ALLOW_PRIVATE_IPS=true \
+BLOODSTREAM_STATE_DIR=/tmp/bloodstream-otel \
+  ./bloodstream-otel
 ```
 
 ### Docker
@@ -171,9 +249,20 @@ blood build bloodstream.main --release -o bloodstream
 Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GHCR on push to `main`:
 
 ```sh
+# Prometheus Remote Write 2.0 writer (also tagged as ghcr.io/jkaflik/bloodstream:latest)
 docker run --rm -p 9090:9090 \
   -e BLOODSTREAM_SINK=noop \
-  ghcr.io/jkaflik/bloodstream:latest
+  ghcr.io/jkaflik/bloodstream-prw:latest
+
+# Standalone OTLP/HTTP log receiver
+docker run --rm -p 4318:4318 \
+  -e BLOODSTREAM_FILELOG_ENABLED=false \
+  -e BLOODSTREAM_JOURNALD_ENABLED=false \
+  -e BLOODSTREAM_K8S_ENABLED=false \
+  -e BLOODSTREAM_CLICKHOUSE_URL=https://your-clickhouse-host:8443 \
+  -e BLOODSTREAM_CLICKHOUSE_USER=otel \
+  -e BLOODSTREAM_CLICKHOUSE_PASSWORD=secret \
+  ghcr.io/jkaflik/bloodstream-otel:latest
 ```
 
 ---
