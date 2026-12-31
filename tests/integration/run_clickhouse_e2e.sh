@@ -256,6 +256,11 @@ build_or_check_binaries() {
     log "Building bloodstream-prw (--release --lto thin)..."
     (cd "${REPO_ROOT}" && blood build bloodstream.main --release --lto thin -o "${BLOODSTREAM_PRW_BIN}")
   fi
+  if [[ -z "${BLOODSTREAM_SCRAPER_BIN:-}" ]]; then
+    BLOODSTREAM_SCRAPER_BIN="${TMPDIR_ROOT}/bin/bloodstream-scraper"
+    log "Building bloodstream-scraper (--release --lto thin)..."
+    (cd "${REPO_ROOT}" && blood build bloodstream_scraper.main --release --lto thin -o "${BLOODSTREAM_SCRAPER_BIN}")
+  fi
   if [[ -z "${BS_CHAOS_BIN:-}" ]]; then
     BS_CHAOS_BIN="${TMPDIR_ROOT}/bin/bs_chaos"
     log "Building bs_chaos (--release --lto thin)..."
@@ -264,10 +269,12 @@ build_or_check_binaries() {
 
   [[ -x "${BLOODSTREAM_METRICS_BIN}" ]] || die "BLOODSTREAM_METRICS_BIN not executable: ${BLOODSTREAM_METRICS_BIN}"
   [[ -x "${BLOODSTREAM_PRW_BIN}" ]] || die "BLOODSTREAM_PRW_BIN not executable: ${BLOODSTREAM_PRW_BIN}"
+  [[ -x "${BLOODSTREAM_SCRAPER_BIN}" ]] || die "BLOODSTREAM_SCRAPER_BIN not executable: ${BLOODSTREAM_SCRAPER_BIN}"
   [[ -x "${BS_CHAOS_BIN}" ]] || die "BS_CHAOS_BIN not executable: ${BS_CHAOS_BIN}"
   log "Binaries ready:"
   log "  bloodstream-metrics: ${BLOODSTREAM_METRICS_BIN}"
   log "  bloodstream-prw:     ${BLOODSTREAM_PRW_BIN}"
+  log "  bloodstream-scraper: ${BLOODSTREAM_SCRAPER_BIN}"
   log "  bs_chaos:            ${BS_CHAOS_BIN}"
 }
 
@@ -1163,8 +1170,8 @@ PY
 # Scenario 4: bloodstream-prw + bs_chaos --mode prw smoke check.
 # ---------------------------------------------------------------------------
 run_scenario_4() {
-  log "=== Scenario 4: bloodstream-prw + bs_chaos --mode prw smoke check ==="
-  ch_query "TRUNCATE TABLE default.otel_metrics_gauge" >/dev/null
+  log "=== Scenario 4: bloodstream-prw + bs_chaos --mode prw typed 5-table check ==="
+  truncate_otel_tables
 
   local port
   port="$(find_free_port)"
@@ -1235,12 +1242,20 @@ EOF
   sleep 1
   stop_process_expect_zero "bloodstream-prw (s4)"
 
-  local ch_count
-  ch_count="$(ch_query "SELECT count() FROM default.otel_metrics_gauge")"
-  if [[ "${ch_count}" != "${accepted}" ]]; then
-    die "Scenario 4: ClickHouse otel_metrics_gauge count ${ch_count} != samples_accepted_header ${accepted}"
+  local ch_gauge ch_sum ch_hist ch_exp ch_summary ch_total
+  ch_gauge="$(ch_query "SELECT count() FROM default.otel_metrics_gauge")"
+  ch_sum="$(ch_query "SELECT count() FROM default.otel_metrics_sum")"
+  ch_hist="$(ch_query "SELECT count() FROM default.otel_metrics_histogram")"
+  ch_exp="$(ch_query "SELECT count() FROM default.otel_metrics_exponential_histogram")"
+  ch_summary="$(ch_query "SELECT count() FROM default.otel_metrics_summary")"
+  ch_total=$(( ch_gauge + ch_sum + ch_hist + ch_exp + ch_summary ))
+  if [[ "${ch_total}" != "${accepted}" ]]; then
+    die "Scenario 4: ClickHouse typed total ${ch_total} (gauge=${ch_gauge}, sum=${ch_sum}, hist=${ch_hist}, exp=${ch_exp}, summary=${ch_summary}) != samples_accepted_header ${accepted}"
   fi
-  log "Scenario 4 OK: ClickHouse otel_metrics_gauge count=${ch_count} == samples_accepted_header=${accepted}"
+  if (( ch_gauge == 0 || ch_sum == 0 )); then
+    die "Scenario 4: expected both gauge (${ch_gauge}) and sum (${ch_sum}) rows in typed PRW mode"
+  fi
+  log "Scenario 4 OK: ClickHouse typed total=${ch_total} (gauge=${ch_gauge}, sum=${ch_sum}, hist=${ch_hist}, exp=${ch_exp}, summary=${ch_summary}) == samples_accepted_header=${accepted}"
 }
 
 # ---------------------------------------------------------------------------
@@ -1315,6 +1330,153 @@ EOF
   verify_otel_5tables "Scenario 5 [otlp-grpc]" "otlp_grpc" "${metrics_text}" 1
 }
 
+# ---------------------------------------------------------------------------
+# Scenario 6: bloodstream-scraper scraping OpenMetrics 1.0 -> real ClickHouse.
+# ---------------------------------------------------------------------------
+run_scenario_6() {
+  log "=== Scenario 6: bloodstream-scraper OpenMetrics 1.0 -> ClickHouse 5 tables ==="
+  truncate_otel_tables
+
+  local scraper_port
+  scraper_port="$(find_free_port)"
+  local target_port
+  target_port="$(find_distinct_port "${scraper_port}")"
+  local cfg_path="${TMPDIR_ROOT}/s6_scraper.yaml"
+  local log_path="${TMPDIR_ROOT}/s6_scraper.log"
+
+  python3 - "${target_port}" <<'PY' >/dev/null 2>&1 &
+import http.server, sys
+
+BODY = (
+    "# HELP e2e_temp_celsius Current temperature\n"
+    "# TYPE e2e_temp_celsius gauge\n"
+    'e2e_temp_celsius{room="lab"} 23.5\n'
+    "# HELP e2e_requests Total requests\n"
+    "# TYPE e2e_requests counter\n"
+    'e2e_requests_total{method="GET"} 142\n'
+    'e2e_requests_created{method="GET"} 1700000000\n'
+    "# HELP e2e_latency_seconds Request latency\n"
+    "# TYPE e2e_latency_seconds histogram\n"
+    'e2e_latency_seconds_bucket{route="/api",le="0.1"} 3\n'
+    'e2e_latency_seconds_bucket{route="/api",le="0.5"} 8\n'
+    'e2e_latency_seconds_bucket{route="/api",le="+Inf"} 10\n'
+    'e2e_latency_seconds_sum{route="/api"} 2.75\n'
+    'e2e_latency_seconds_count{route="/api"} 10\n'
+    "# HELP e2e_rpc_seconds RPC duration summary\n"
+    "# TYPE e2e_rpc_seconds summary\n"
+    'e2e_rpc_seconds{service="auth",quantile="0.5"} 0.02\n'
+    'e2e_rpc_seconds{service="auth",quantile="0.99"} 0.15\n'
+    'e2e_rpc_seconds_sum{service="auth"} 1.4\n'
+    'e2e_rpc_seconds_count{service="auth"} 20\n'
+    "# EOF\n"
+).encode("utf-8")
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")
+        self.send_header("Content-Length", str(len(BODY)))
+        self.end_headers()
+        self.wfile.write(BODY)
+    def log_message(self, format, *args):
+        pass
+
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+  local target_pid=$!
+  wait_for_http_ok "http://127.0.0.1:${target_port}/metrics" "s6 fixture target" 15
+
+  cat >"${cfg_path}" <<EOF
+global:
+  listen_addr: "127.0.0.1"
+  listen_port: ${scraper_port}
+  scrape_interval: 1s
+  scrape_timeout: 5s
+  max_concurrent_scrapes: 4
+  drain_ms: 5s
+  workers: 2
+  queue_size: 32
+  batch_max_rows: 1000
+  batch_max_bytes: 4MiB
+  batch_flush_ms: 500ms
+  sink: "clickhouse"
+
+clickhouse:
+  url: "${CH_URL}"
+  database: "default"
+  table: "otel_metrics_gauge"
+  username: "${CLICKHOUSE_USER}"
+  scope_name: "bloodstream-scraper-e2e"
+  scope_version: "0.1.0"
+  format: "Native"
+  compression: "zstd"
+  async_insert: true
+  wait_for_async_insert: true
+  timeout: 15s
+  allow_private_ips: true
+  retry_max_attempts: 5
+  retry_initial_ms: 200
+  retry_max_ms: 2000
+
+scrape_configs:
+  - job_name: "e2e-fixture"
+    scrape_interval: 1s
+    scrape_timeout: 5s
+    metrics_path: "/metrics"
+    allow_private_ips: true
+    static_configs:
+      - targets:
+          - "127.0.0.1:${target_port}"
+EOF
+
+  ACTIVE_LOG="${log_path}"
+  BLOODSTREAM_CH_PASSWORD="${CLICKHOUSE_PASSWORD}" \
+    "${BLOODSTREAM_SCRAPER_BIN}" --config "${cfg_path}" >"${log_path}" 2>&1 &
+  ACTIVE_PID=$!
+  wait_for_http_ok "http://127.0.0.1:${scraper_port}/readyz" "bloodstream-scraper /readyz" 20
+
+  local deadline=$((SECONDS + 20))
+  local g_cnt=0 s_cnt=0 h_cnt=0 sm_cnt=0
+  while (( SECONDS < deadline )); do
+    g_cnt="$(ch_query "SELECT count() FROM default.otel_metrics_gauge WHERE MetricName = 'e2e_temp_celsius'")"
+    s_cnt="$(ch_query "SELECT count() FROM default.otel_metrics_sum WHERE MetricName = 'e2e_requests_total'")"
+    h_cnt="$(ch_query "SELECT count() FROM default.otel_metrics_histogram WHERE MetricName = 'e2e_latency_seconds'")"
+    sm_cnt="$(ch_query "SELECT count() FROM default.otel_metrics_summary WHERE MetricName = 'e2e_rpc_seconds'")"
+    if (( g_cnt > 0 && s_cnt > 0 && h_cnt > 0 && sm_cnt > 0 )); then
+      break
+    fi
+    sleep 0.5
+  done
+
+  local scraper_metrics
+  scraper_metrics="$(parse_prom_metrics_py "http://127.0.0.1:${scraper_port}/metrics")"
+  stop_process_expect_zero "bloodstream-scraper (s6)"
+  kill "${target_pid}" >/dev/null 2>&1 || true
+  wait "${target_pid}" 2>/dev/null || true
+
+  if (( g_cnt == 0 || s_cnt == 0 || h_cnt == 0 || sm_cnt == 0 )); then
+    die "Scenario 6: missing typed rows in ClickHouse (gauge=${g_cnt}, sum=${s_cnt}, hist=${h_cnt}, summary=${sm_cnt})"
+  fi
+
+  local up_cnt
+  up_cnt="$(ch_query "SELECT countIf(Value = 1) FROM default.otel_metrics_gauge WHERE MetricName = 'up' AND Attributes['job'] = 'e2e-fixture'")"
+  (( up_cnt > 0 )) || die "Scenario 6: expected synthetic up=1 rows in otel_metrics_gauge"
+
+  local hist_check
+  hist_check="$(ch_query "SELECT countIf(Count = 10 AND length(ExplicitBounds) = 2 AND length(BucketCounts) = 3) FROM default.otel_metrics_histogram WHERE MetricName = 'e2e_latency_seconds'")"
+  (( hist_check > 0 )) || die "Scenario 6: expected reconstructed histogram row with Count=10, 2 bounds, 3 buckets"
+
+  local sum_check
+  sum_check="$(ch_query "SELECT countIf(Value = 142 AND IsMonotonic = 1) FROM default.otel_metrics_sum WHERE MetricName = 'e2e_requests_total'")"
+  (( sum_check > 0 )) || die "Scenario 6: expected monotonic counter row with Value=142"
+
+  local sm_check
+  sm_check="$(ch_query "SELECT countIf(Count = 20 AND length(ValueAtQuantiles.Quantile) = 2) FROM default.otel_metrics_summary WHERE MetricName = 'e2e_rpc_seconds'")"
+  (( sm_check > 0 )) || die "Scenario 6: expected summary row with Count=20 and 2 quantiles"
+
+  log "Scenario 6 OK: bloodstream-scraper typed ClickHouse E2E verified (gauge=${g_cnt}, sum=${s_cnt}, hist=${h_cnt}, summary=${sm_cnt}, up=${up_cnt})"
+}
+
 main() {
   build_or_check_binaries
   start_clickhouse
@@ -1323,7 +1485,8 @@ main() {
   run_scenario_3
   run_scenario_4
   run_scenario_5
-  log "ALL 5 REAL CLICKHOUSE E2E SCENARIOS PASSED"
+  run_scenario_6
+  log "ALL 6 REAL CLICKHOUSE E2E SCENARIOS PASSED"
 }
 
 main "$@"

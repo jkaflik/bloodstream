@@ -84,6 +84,7 @@ jobs:
         run: |
           BLOODSTREAM_METRICS_BIN=./bloodstream-metrics \
           BLOODSTREAM_PRW_BIN=./bloodstream-prw \
+          BLOODSTREAM_SCRAPER_BIN=./bloodstream-scraper \
           BS_CHAOS_BIN=./bs_chaos \
           ./tests/integration/run_clickhouse_e2e.sh
 
