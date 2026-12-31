@@ -1242,20 +1242,23 @@ EOF
   sleep 1
   stop_process_expect_zero "bloodstream-prw (s4)"
 
-  local ch_gauge ch_sum ch_hist ch_exp ch_summary ch_total
+  local ch_gauge ch_sum ch_hist ch_exp ch_summary ch_float
   ch_gauge="$(ch_query "SELECT count() FROM default.otel_metrics_gauge")"
   ch_sum="$(ch_query "SELECT count() FROM default.otel_metrics_sum")"
   ch_hist="$(ch_query "SELECT count() FROM default.otel_metrics_histogram")"
   ch_exp="$(ch_query "SELECT count() FROM default.otel_metrics_exponential_histogram")"
   ch_summary="$(ch_query "SELECT count() FROM default.otel_metrics_summary")"
-  ch_total=$(( ch_gauge + ch_sum + ch_hist + ch_exp + ch_summary ))
-  if [[ "${ch_total}" != "${accepted}" ]]; then
-    die "Scenario 4: ClickHouse typed total ${ch_total} (gauge=${ch_gauge}, sum=${ch_sum}, hist=${ch_hist}, exp=${ch_exp}, summary=${ch_summary}) != samples_accepted_header ${accepted}"
+  # Per PRW 2.0 spec, X-Prometheus-Remote-Write-Samples-Written counts float
+  # samples (gauge + sum); native histograms are counted in Histograms-Written
+  # and inserted into otel_metrics_exponential_histogram.
+  ch_float=$(( ch_gauge + ch_sum ))
+  if [[ "${ch_float}" != "${accepted}" ]]; then
+    die "Scenario 4: ClickHouse float samples ${ch_float} (gauge=${ch_gauge}, sum=${ch_sum}) != samples_accepted_header ${accepted} (hist=${ch_hist}, exp=${ch_exp}, summary=${ch_summary})"
   fi
-  if (( ch_gauge == 0 || ch_sum == 0 )); then
-    die "Scenario 4: expected both gauge (${ch_gauge}) and sum (${ch_sum}) rows in typed PRW mode"
+  if (( ch_gauge == 0 || ch_sum == 0 || ch_exp == 0 )); then
+    die "Scenario 4: expected gauge (${ch_gauge}), sum (${ch_sum}), and exp_histogram (${ch_exp}) rows in typed PRW mode"
   fi
-  log "Scenario 4 OK: ClickHouse typed total=${ch_total} (gauge=${ch_gauge}, sum=${ch_sum}, hist=${ch_hist}, exp=${ch_exp}, summary=${ch_summary}) == samples_accepted_header=${accepted}"
+  log "Scenario 4 OK: ClickHouse float=${ch_float} == samples_accepted_header=${accepted} (gauge=${ch_gauge}, sum=${ch_sum}, exp_hist=${ch_exp}, hist=${ch_hist}, summary=${ch_summary})"
 }
 
 # ---------------------------------------------------------------------------
