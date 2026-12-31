@@ -920,6 +920,127 @@ pub fn emit_synthetic_scrape_metrics_typed(
     )
 }
 
+/// Emits staleness markers (`FLAG_NO_RECORDED_VALUE` + `StaleNaN`) for the four synthetic
+/// scrape metrics (`up`, `scrape_duration_seconds`, `scrape_samples_scraped`, and
+/// `scrape_samples_post_metric_relabeling`) when a target is permanently removed.
+/// Returns `4u64` (number of staleness markers emitted).
+pub fn emit_synthetic_scrape_stale_typed(
+    target: ScrapeTarget,
+    stale_time_ns: i64,
+    mut batch: bs_core.MetricBatch,
+) -> u64 {
+    let (eff_job, eff_instance): (str, str) =
+        resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
+    let svc_id: u32 = batch.strings.intern(eff_job)
+    let inst_id: u32 = batch.strings.intern(eff_instance)
+
+    let attr_keys: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let attr_vals: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let base_attr_bytes: u64 = eff_job.len() + eff_instance.len()
+    for i in 0u64..target.labels.len() {
+        let (lk, lv): (str, str) = target.labels[i]
+        if lk == "job" || lk == "instance" {
+            continue
+        }
+        attr_keys.push(batch.strings.intern(lk))
+        attr_vals.push(batch.strings.intern(lv))
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, lk.len() + lv.len())
+    }
+    let res_keys: Vec<u32> = Vec.with_capacity(2u64)
+    let res_vals: Vec<u32> = Vec.with_capacity(2u64)
+    if !eff_job.is_empty() {
+        res_keys.push(batch.strings.intern("service.name"))
+        res_vals.push(svc_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 12u64 + eff_job.len())
+    }
+    if !eff_instance.is_empty() {
+        res_keys.push(batch.strings.intern("service.instance.id"))
+        res_vals.push(inst_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 19u64 + eff_instance.len())
+    }
+
+    let up_id: u32 = batch.strings.intern("up")
+    let dur_id: u32 = batch.strings.intern("scrape_duration_seconds")
+    let sec_id: u32 = batch.strings.intern("s")
+    let scraped_id: u32 = batch.strings.intern("scrape_samples_scraped")
+    let post_id: u32 = batch.strings.intern("scrape_samples_post_metric_relabeling")
+    let stale_v: f64 = bs_core.stale_nan()
+
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: up_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 2u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: dur_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: sec_id
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 24u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: scraped_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 22u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: post_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 37u64),
+    )
+    4u64
+}
+
 /// Emits the four standard Prometheus synthetic scrape metrics (`up`,
 /// `scrape_duration_seconds`, `scrape_samples_scraped`, and
 /// `scrape_samples_post_metric_relabeling`) as gauges into `batch`.

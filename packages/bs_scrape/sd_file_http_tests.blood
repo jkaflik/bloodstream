@@ -1,0 +1,358 @@
+/// Deterministic offline tests for `bs_scrape` File SD (`file_sd_configs`) and HTTP SD (`http_sd_configs`).
+namespace bs_scrape
+
+priv fn sd_test_stub_route(
+    path: str,
+    status: u16,
+    move headers: http.ClientHeaders,
+    move body: Vec<u8>,
+    chunk_size: u64,
+) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_chunk_size(chunk_size)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: path.clone() },
+            status,
+            move headers,
+            move body,
+        ))
+}
+
+priv fn sd_test_find_label(labels: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < labels.len {
+        let (k, v): (str, str) = labels[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "sd_glob matches wildcards and single chars without recursion" {
+    assert match_glob_pattern("*.json", "nodes.json")
+    assert !match_glob_pattern("*.json", "nodes.yaml")
+    assert match_glob_pattern("node-?.yaml", "node-1.yaml")
+    assert !match_glob_pattern("node-?.yaml", "node-12.yaml")
+    assert match_glob_pattern("a*b*c", "axxxbyyyc")
+    assert match_glob_pattern("a*b*c", "abc")
+    assert !match_glob_pattern("a*b*c", "ac")
+    assert match_glob_pattern("*", "anything")
+    assert match_glob_pattern("", "")
+    assert !match_glob_pattern("", "x")
+    assert match_glob_pattern("a?c", "a\u{00E9}c")
+    assert !match_glob_pattern("a?c", "a\u{00E9}xc")
+}
+
+test "sd_json_groups parses valid payload, handles null labels, and rejects malformed inputs" {
+    let valid: str = """
+        [
+            {"targets": ["10.0.0.1:9100", "10.0.0.2:9100"], "labels": {"env": "prod", "tier": "db"}},
+            {"targets": [], "labels": null}
+        ]
+        """
+    let groups: Vec<DiscoveredGroup> = parse_sd_json_groups(
+        std.bytes.of_str(valid).view_of(),
+        "http://sd.local/targets",
+        "__meta_url",
+        "http://sd.local/targets",
+    )?
+    assert groups.len() == 2u64
+    assert groups[0u64].targets == ["10.0.0.1:9100", "10.0.0.2:9100"]
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "env") == .Some("prod")
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "tier") == .Some("db")
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "__meta_url") == .Some("http://sd.local/targets")
+    assert groups[1u64].targets.is_empty()
+    assert sd_test_find_label(groups[1u64].labels.view_of(), "__meta_url") == .Some("http://sd.local/targets")
+
+    let missing_targets: Result<Vec<DiscoveredGroup>, ScrapeError> = try {
+        .Ok(parse_sd_json_groups(std.bytes.of_str("[{\"labels\":{\"a\":\"b\"}}]").view_of(), "src", "", "")?)
+    } catch {
+        err => .Err(err),
+    }
+    match missing_targets {
+        .Err(err) => assert err.kind == ScrapeErrorKind.Parse,
+        .Ok(_) => assert false,
+    }
+
+    let trailing: Result<Vec<DiscoveredGroup>, ScrapeError> = try {
+        .Ok(parse_sd_json_groups(std.bytes.of_str("[] trailing").view_of(), "src", "", "")?)
+    } catch {
+        err => .Err(err),
+    }
+    match trailing {
+        .Err(err) => assert err.kind == ScrapeErrorKind.Parse,
+        .Ok(_) => assert false,
+    }
+}
+
+test "sd_file_yaml resolves aliases and injects __meta_filepath" {
+    let yml: str = """
+- targets: &base_targets
+    - "web-1:8080"
+    - "web-2:8080"
+  labels: &base_labels
+    env: "staging"
+    service: "api"
+- targets: *base_targets
+  labels: *base_labels
+"""
+    let groups: Vec<DiscoveredGroup> = parse_file_sd_yaml_groups(yml, "/etc/prom/sd/web.yaml")?
+    assert groups.len() == 2u64
+    assert groups[0u64].targets == ["web-1:8080", "web-2:8080"]
+    assert groups[1u64].targets == ["web-1:8080", "web-2:8080"]
+    assert sd_test_find_label(groups[1u64].labels.view_of(), "env") == .Some("staging")
+    assert sd_test_find_label(groups[1u64].labels.view_of(), "__meta_filepath") == .Some("/etc/prom/sd/web.yaml")
+}
+
+test "sd_file expands globs, parses json and yaml, detects fingerprint changes, and survives bad files" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/etc/sd/sub")?
+        std.sys.Fs.write(
+            "/etc/sd/a.json",
+            std.bytes.of_str("[{\"targets\":[\"10.0.0.1:9100\"],\"labels\":{\"role\":\"node\"}}]"),
+        )?
+        std.sys.Fs.write(
+            "/etc/sd/b.yaml",
+            std.bytes.of_str("- targets:\n    - \"10.0.0.2:9100\"\n  labels:\n    role: \"db\"\n"),
+        )?
+        std.sys.Fs.write(
+            "/etc/sd/c.json",
+            std.bytes.of_str("{not valid json"),
+        )?
+        std.sys.Fs.write("/etc/sd/ignore.txt", std.bytes.of_str("nope"))?
+        std.sys.Fs.make_dir_all("/etc/sd/dir.json")?
+
+        let cfg: FileSdConfig = FileSdConfig {
+            files: ["/etc/sd/*.json", "/etc/sd/*.yaml", "/etc/sd/a.json"]
+        }
+        let r1: FileSdResult = discover_file_targets(cfg)
+        assert r1.files_read == 3u64
+        assert r1.errors.len() == 1u64
+        assert r1.groups.len() == 2u64
+        assert sd_test_find_label(r1.groups[0u64].labels.view_of(), "__meta_filepath") == .Some("/etc/sd/a.json")
+        assert sd_test_find_label(r1.groups[0u64].labels.view_of(), "role") == .Some("node")
+        assert sd_test_find_label(r1.groups[1u64].labels.view_of(), "__meta_filepath") == .Some("/etc/sd/b.yaml")
+        assert sd_test_find_label(r1.groups[1u64].labels.view_of(), "role") == .Some("db")
+
+        let r2: FileSdResult = discover_file_targets(cfg)
+        assert r2.fingerprint == r1.fingerprint
+
+        std.sys.Fs.write(
+            "/etc/sd/b.yaml",
+            std.bytes.of_str("- targets:\n    - \"10.0.0.3:9100\"\n  labels:\n    role: \"db\"\n"),
+        )?
+        let r3: FileSdResult = discover_file_targets(cfg)
+        assert r3.fingerprint != r1.fingerprint
+        assert r3.groups[1u64].targets == ["10.0.0.3:9100"]
+
+        let (_, dir_errs): (Vec<str>, Vec<str>) = expand_file_sd_paths(["/etc/sd/missing/*.json"])
+        assert dir_errs.len() == 1u64
+    }
+}
+
+test "sd_http bearer auth parses json, honors refresh header, and redacts __meta_url" {
+    let payload: str = "[{\"targets\":[\"svc-1:8080\"],\"labels\":{\"env\":\"prod\"}}]"
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "application/json; charset=utf-8")?
+    hdrs.set("X-Prometheus-Refresh-Interval-Seconds", "45")?
+    let cfg_stub: http.ClientStubConfig = sd_test_stub_route(
+        "/sd/targets",
+        200u16,
+        move hdrs,
+        std.bytes.of_str(payload),
+        11u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg_stub) } {
+        let cfg: HttpSdConfig = HttpSdConfig {
+            url: "http://sd.internal:8080/sd/targets?token=secret#frag"
+            refresh_interval_ms: 60_000u64
+            timeout_ms: 5_000u64
+            bearer_token: "my-bearer-tok"
+        }
+        let res: HttpSdResult = discover_http_targets(cfg)?
+        assert res.wire_bytes == payload.len()
+        assert res.refresh_interval_override_ms == .Some(45_000u64)
+        assert res.groups.len() == 1u64
+        assert res.groups[0u64].targets == ["svc-1:8080"]
+        assert sd_test_find_label(res.groups[0u64].labels.view_of(), "__meta_url") == .Some("http://sd.internal:8080/sd/targets")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Accept") == .Some("application/json")
+        assert reqs[0u64].headers.get("User-Agent") == .Some("bloodstream-scraper/0.1.0")
+        assert reqs[0u64].headers.get("X-Prometheus-Refresh-Interval-Seconds") == .Some("60")
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer my-bearer-tok")
+    }
+}
+
+test "sd_http basic auth reads password_file from SimFs" {
+    let payload: str = "[{\"targets\":[\"db-1:9187\"]}]"
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "APPLICATION/JSON")?
+    let cfg_stub: http.ClientStubConfig = sd_test_stub_route(
+        "/sd",
+        200u16,
+        move hdrs,
+        std.bytes.of_str(payload),
+        64u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg_stub) } {
+        std.sys.Fs.make_dir_all("/etc/secrets")?
+        std.sys.Fs.write("/etc/secrets/sd_pw", std.bytes.of_str("topsecret\n"))?
+        let cfg: HttpSdConfig = HttpSdConfig {
+            url: "http://sd.internal/sd"
+            basic_auth: .Some(BasicAuthConfig {
+                username: "scraper"
+                password_file: "/etc/secrets/sd_pw"
+            })
+        }
+        let res: HttpSdResult = discover_http_targets(cfg)?
+        assert res.groups.len() == 1u64
+        assert res.refresh_interval_override_ms == .None
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let expected: str = std.enc.base64_str("scraper:topsecret", std.enc.Base64.Standard)
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0u64].headers.get("Authorization") == .Some("Basic $expected")
+    }
+}
+
+test "sd_http rejects non-200, non-json content-type, and oversized bodies with zero leaked handles" {
+    // 1. Non-200 status
+    let h503: http.ClientHeaders = http.ClientHeaders.new()
+    h503.set("Content-Type", "application/json")?
+    let stub503: http.ClientStubConfig = sd_test_stub_route(
+        "/sd",
+        503u16,
+        move h503,
+        std.bytes.of_str("[]"),
+        8u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub503) } {
+        let res: Result<HttpSdResult, ScrapeError> = try {
+            .Ok(discover_http_targets(HttpSdConfig { url: "http://sd.internal/sd" })?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 503u16
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 2. Non-JSON Content-Type
+    let htxt: http.ClientHeaders = http.ClientHeaders.new()
+    htxt.set("Content-Type", "text/plain; charset=utf-8")?
+    let stub_txt: http.ClientStubConfig = sd_test_stub_route(
+        "/sd",
+        200u16,
+        move htxt,
+        std.bytes.of_str("[]"),
+        8u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_txt) } {
+        let res: Result<HttpSdResult, ScrapeError> = try {
+            .Ok(discover_http_targets(HttpSdConfig { url: "http://sd.internal/sd" })?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Parse,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 3. Body exceeding max_response_bytes
+    let hbig: http.ClientHeaders = http.ClientHeaders.new()
+    hbig.set("Content-Type", "application/json")?
+    let big_body: str = "[{\"targets\":[\"host-1:9100\",\"host-2:9100\",\"host-3:9100\"]}]"
+    let stub_big: http.ClientStubConfig = sd_test_stub_route(
+        "/sd",
+        200u16,
+        move hbig,
+        std.bytes.of_str(big_body),
+        8u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_big) } {
+        let cfg_big: HttpSdConfig = HttpSdConfig {
+            url: "http://sd.internal/sd"
+            max_response_bytes: 16u64
+        }
+        let res: Result<HttpSdResult, ScrapeError> = try {
+            .Ok(discover_http_targets(cfg_big)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "sd_file cache retains last-known-good groups on corruption and evicts on delete (H2)" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/etc/sd-cache")?
+        std.sys.Fs.write(
+            "/etc/sd-cache/nodes.json",
+            std.bytes.of_str("[{\"targets\":[\"10.1.0.1:9100\"],\"labels\":{\"role\":\"api\"}}]"),
+        )?
+
+        let cfg: FileSdConfig = FileSdConfig {
+            files: ["/etc/sd-cache/*.json"]
+        }
+        let cache: FileSdCache = FileSdCache.new()
+
+        // 1. Healthy read populates cache
+        let r1: FileSdResult = discover_file_targets_cached(cfg, mut cache)
+        assert r1.errors.is_empty()
+        assert r1.groups.len() == 1u64
+        assert r1.groups[0u64].targets == ["10.1.0.1:9100"]
+
+        // 2. Corrupted / half-written file still exists -> retain last-known-good groups & fingerprint
+        std.sys.Fs.write(
+            "/etc/sd-cache/nodes.json",
+            std.bytes.of_str("[{\"targets\":[\"10.1.0.1"),
+        )?
+        let r2: FileSdResult = discover_file_targets_cached(cfg, mut cache)
+        assert r2.errors.len() == 1u64
+        assert r2.groups.len() == 1u64
+        assert r2.groups[0u64].targets == ["10.1.0.1:9100"]
+        assert r2.fingerprint == r1.fingerprint
+
+        // 3. Confirmed delete removes cached groups and updates fingerprint
+        std.sys.Fs.remove("/etc/sd-cache/nodes.json")?
+        let r3: FileSdResult = discover_file_targets_cached(cfg, mut cache)
+        assert r3.errors.is_empty()
+        assert r3.groups.is_empty()
+        assert r3.fingerprint != r1.fingerprint
+    }
+}
+
+test "sd_file yaml coerces unquoted scalar label values (M9)" {
+    let yml: str = """
+- targets:
+    - "app-1:9090"
+  labels:
+    shard: 1
+    enabled: true
+    empty: null
+    service: api
+"""
+    let groups: Vec<DiscoveredGroup> = parse_file_sd_yaml_groups(yml, "/etc/sd/scalars.yaml")?
+    assert groups.len() == 1u64
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "shard") == .Some("1")
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "enabled") == .Some("true")
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "empty") == .Some("")
+    assert sd_test_find_label(groups[0u64].labels.view_of(), "service") == .Some("api")
+}

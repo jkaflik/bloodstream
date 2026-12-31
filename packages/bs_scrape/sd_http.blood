@@ -1,0 +1,369 @@
+/// Prometheus HTTP Service Discovery (`http_sd_configs`).
+namespace bs_scrape
+
+const SDH_ACCEPT_HEADER: str = "application/json"
+const SDH_USER_AGENT: str = "bloodstream-scraper/0.1.0"
+const SDH_DEFAULT_TIMEOUT_MS: u64 = 15_000u64
+const SDH_READ_CHUNK_BYTES: u64 = 32_768u64
+const SDH_MAX_EMPTY_READS: u32 = 64u32
+
+/// Result of one `http_sd_configs` discovery fetch.
+@derive(Eq, Show)
+pub struct HttpSdResult {
+    pub groups: Vec<DiscoveredGroup>
+    pub refresh_interval_override_ms: Option<u64>
+    pub wire_bytes: u64
+}
+
+priv fn sdh_effective_timeout_ms(cfg: HttpSdConfig) -> u64 {
+    if cfg.timeout_ms == 0u64 { SDH_DEFAULT_TIMEOUT_MS } else { cfg.timeout_ms }
+}
+
+priv fn sdh_effective_max_bytes(cfg: HttpSdConfig) -> u64 {
+    if cfg.max_response_bytes == 0u64 { DEFAULT_BODY_SIZE_LIMIT } else { cfg.max_response_bytes }
+}
+
+priv fn sdh_effective_refresh_ms(cfg: HttpSdConfig) -> u64 {
+    if cfg.refresh_interval_ms == 0u64 { DEFAULT_HTTP_SD_REFRESH_MS } else { cfg.refresh_interval_ms }
+}
+
+priv fn sdh_format_seconds(ms: u64) -> str {
+    let secs: u64 = ms / 1_000u64
+    let rem_ms: u64 = ms % 1_000u64
+    if rem_ms == 0u64 {
+        return "$secs"
+    }
+    let d1: u64 = rem_ms / 100u64
+    let d2: u64 = (rem_ms / 10u64) % 10u64
+    let d3: u64 = rem_ms % 10u64
+    if d3 != 0u64 {
+        "$secs.$d1$d2$d3"
+    } else if d2 != 0u64 {
+        "$secs.$d1$d2"
+    } else {
+        "$secs.$d1"
+    }
+}
+
+priv fn sdh_read_secret_file(path: str, kind_label: str) -> str needs { std.sys.Fs } fails { ScrapeError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "failed to read $kind_label file `$path`",
+        },
+        std.Malformed { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is not valid UTF-8",
+        },
+    }
+    let trimmed: str = raw.trim()
+    std.text.zeroize(mut raw)
+    if trimmed.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is empty",
+        }
+    }
+    trimmed
+}
+
+priv fn sdh_close_body_quiet(move handle: http.BodyHandle) needs { http.Client } {
+    http.Client.close_body(move handle) ?? ()
+}
+
+priv fn sdh_map_client_error(err: http.ClientError) -> ScrapeError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Timeout,
+                msg: err.describe(),
+            },
+            http.RequestError.InvalidUrl { .. } => ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: err.describe(),
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.Transport,
+                msg: err.describe(),
+            },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: err.describe(),
+                status_code: status,
+            },
+            http.ResponseError.Decode { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Decompress,
+                msg: err.describe(),
+                status_code: status,
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.HttpStatus,
+                msg: err.describe(),
+                status_code: status,
+            },
+        },
+    }
+}
+
+priv fn sdh_validate_json_content_type(headers: http.ClientHeaders, redacted_url: str) fails { ScrapeError } {
+    let ct_opt: Option<str> = headers.get("Content-Type")
+    let .Some(ct) = ct_opt else {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "http_sd endpoint `$redacted_url` omitted Content-Type header (expected application/json)",
+        }
+    }
+    let media_raw: str = match (try std.text.find(ct, ";")) {
+        .Ok(semi_pos) => ct[0u64..semi_pos].clone(),
+        .Err(_) => ct.clone(),
+    }
+    let media: str = media_raw.trim()
+    if !std.text.eq_ignore_ascii_case(media, "application/json") {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "http_sd endpoint `$redacted_url` returned unsupported Content-Type `$media` (expected application/json)",
+        }
+    }
+}
+
+priv fn sdh_parse_refresh_override(headers: http.ClientHeaders) -> Option<u64> {
+    let .Some(raw) = headers.get("X-Prometheus-Refresh-Interval-Seconds") else {
+        return .None
+    }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let parsed: Result<u64, std.Malformed> = try {
+        .Ok(std.text.parse_u64(trimmed)?)
+    } catch {
+        std.Overflow { .. } => .Err(std.Malformed { at: 0u64 }),
+        err => .Err(err),
+    }
+    match parsed {
+        .Ok(secs) if secs > 0u64 => .Some(std.u64.saturating_mul(secs, 1_000u64)),
+        _ => .None,
+    }
+}
+
+priv fn sdh_read_body_bounded(
+    mut handle: http.BodyHandle,
+    limit: u64,
+) -> (Vec<u8>, u64) needs { http.Client } fails { ScrapeError } {
+    let body: Vec<u8> = []
+    let wire_bytes: u64 = 0u64
+    let empty_reads: u32 = 0u32
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, SDH_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail sdh_map_client_error(err),
+        }
+        let n: u64 = chunk.data.len()
+        if n > std.u64.saturating_sub(limit, wire_bytes) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "http_sd response body exceeded limit ($limit bytes)",
+            }
+        }
+        wire_bytes += n
+        if n > 0u64 {
+            empty_reads = 0u32
+            body.push_bytes(chunk.data.view_of())
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= SDH_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "http_sd response stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    (body, wire_bytes)
+}
+
+/// Validates TLS settings fail-closed, sets Prometheus HTTP SD headers and timeouts, and
+/// applies bearer or basic authentication to construct an outbound `http.ClientRequest`.
+pub fn build_http_sd_request(cfg: HttpSdConfig) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    if cfg.url.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "http_sd url must not be empty",
+        }
+    }
+    validate_tls_config(cfg.tls_config, "http_sd") catch {
+        ConfigError { msg } => fail ScrapeError {
+            kind: ScrapeErrorKind.TlsConfig,
+            msg: msg,
+        },
+    }
+    if !cfg.tls_config.server_name.is_empty() {
+        let parsed: http.Url = http.parse_url(cfg.url) catch {
+            http.BadUrl { url } => fail ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: "invalid http_sd URL `${redact_url_for_display(url)}`",
+            },
+        }
+        if !std.text.eq_ignore_ascii_case(parsed.host, cfg.tls_config.server_name) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.TlsConfig,
+                msg: "http_sd: tls_config.server_name override (`${cfg.tls_config.server_name}`) is not supported by Blood 0.0.25 http.ClientRequest",
+            }
+        }
+    }
+
+    let timeout_ms: u64 = sdh_effective_timeout_ms(cfg)
+    let limit: u64 = sdh_effective_max_bytes(cfg)
+    let refresh_hdr: str = sdh_format_seconds(sdh_effective_refresh_ms(cfg))
+
+    let req: http.ClientRequest = http.ClientRequest.get(cfg.url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms
+            headers_ms: timeout_ms
+            total_ms: timeout_ms
+            idle_ms: timeout_ms
+        })
+        .with_max_response_bytes(limit)
+
+    req = try {
+        req.with_header("Accept", SDH_ACCEPT_HEADER)?
+            .with_header("User-Agent", SDH_USER_AGENT)?
+            .with_header("X-Prometheus-Refresh-Interval-Seconds", refresh_hdr)?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "failed to set http_sd request header: $err",
+        },
+    }
+
+    let has_bearer: bool = !cfg.bearer_token.is_empty() || !cfg.bearer_token_file.is_empty()
+    if !cfg.bearer_token.is_empty() && !cfg.bearer_token_file.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "http_sd: bearer_token and bearer_token_file are mutually exclusive",
+        }
+    }
+    if cfg.basic_auth is .Some(ba) {
+        if has_bearer {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "http_sd: basic_auth and bearer_token are mutually exclusive",
+            }
+        }
+        if !ba.password.is_empty() && !ba.password_file.is_empty() {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "http_sd: basic_auth password and password_file are mutually exclusive",
+            }
+        }
+        let pass: str = if !ba.password_file.is_empty() {
+            sdh_read_secret_file(ba.password_file, "basic_auth password")?
+        } else {
+            ba.password.clone()
+        }
+        defer std.text.zeroize(mut pass)
+        let creds: str = "${ba.username}:$pass"
+        defer std.text.zeroize(mut creds)
+        let encoded: str = std.enc.base64_str(creds, std.enc.Base64.Standard)
+        defer std.text.zeroize(mut encoded)
+        let auth_value: str = "Basic $encoded"
+        defer std.text.zeroize(mut auth_value)
+        req = try {
+            req.with_header("Authorization", auth_value)?
+        } catch {
+            err => fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "invalid basic auth Authorization header: $err",
+            },
+        }
+    } else if has_bearer {
+        let token: str = if !cfg.bearer_token_file.is_empty() {
+            sdh_read_secret_file(cfg.bearer_token_file, "bearer_token")?
+        } else {
+            cfg.bearer_token.clone()
+        }
+        defer std.text.zeroize(mut token)
+        req = try {
+            req.with_bearer(token)?
+        } catch {
+            err => fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "invalid bearer token: $err",
+            },
+        }
+    }
+
+    req
+}
+
+/// Fetches target groups from a Prometheus HTTP SD endpoint, enforcing HTTP 200,
+/// `application/json` `Content-Type`, bounded response reading, and linear `BodyHandle` cleanup
+/// on every exit path.
+pub fn discover_http_targets(cfg: HttpSdConfig) -> HttpSdResult needs { http.Client, std.sys.Fs } fails { ScrapeError } {
+    let req: http.ClientRequest = build_http_sd_request(cfg)?
+    let limit: u64 = sdh_effective_max_bytes(cfg)
+    let redacted: str = redact_url_for_display(cfg.url)
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.InvalidUrl { .. }, .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "invalid http_sd URL `$redacted`",
+        },
+        err => fail sdh_map_client_error(err),
+    }
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status != 200u16 {
+        sdh_close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "http_sd endpoint `$redacted` returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let ct_res: Result<(), ScrapeError> = try {
+        sdh_validate_json_content_type(headers, redacted)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if ct_res is .Err(err) {
+        sdh_close_body_quiet(move handle)
+        fail err
+    }
+
+    let refresh_override: Option<u64> = sdh_parse_refresh_override(headers)
+    let body_res: Result<(Vec<u8>, u64), ScrapeError> = try {
+        .Ok(sdh_read_body_bounded(mut handle, limit)?)
+    } catch {
+        err => .Err(err),
+    }
+    sdh_close_body_quiet(move handle)
+
+    let (body, wire_bytes): (Vec<u8>, u64) = match body_res {
+        .Ok(pair) => pair,
+        .Err(err) => fail err,
+    }
+    let groups: Vec<DiscoveredGroup> = parse_sd_json_groups(
+        body.view_of(),
+        redacted,
+        "__meta_url",
+        redacted,
+    )?
+    HttpSdResult {
+        groups: groups
+        refresh_interval_override_ms: refresh_override
+        wire_bytes: wire_bytes
+    }
+}

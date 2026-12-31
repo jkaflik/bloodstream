@@ -40,68 +40,120 @@ pub struct EncodedTypedBatch {
     pub payload: Vec<u8>
 }
 
-/// Thread-safe per-target cumulative counter/staleness state store.
+/// Thread-safe shared wrapper around `bs_scrape.TargetPoolManager`.
 ///
-/// Workers swap a target's state out under the mutex before scraping and swap it back
-/// afterwards so no network I/O ever runs while holding the mutex.
-pub struct TargetStateStore {
-    priv inner: std.sync.Shared<std.sync.Mutex<Vec<bs_scrape.TargetScrapeState>>>
-    priv limits: Vec<u64>
+/// Mutex holds are strictly limited to target reconciliation, state swap-out/in,
+/// scheduling decisions, and status JSON rendering; no HTTP or filesystem I/O ever
+/// runs under the lock.
+pub struct SharedPool {
+    priv inner: std.sync.Shared<std.sync.Mutex<bs_scrape.TargetPoolManager>>
 }
 
-pub fn TargetStateStore.new(targets: [bs_scrape.ScrapeTarget]) -> TargetStateStore {
-    let states: Vec<bs_scrape.TargetScrapeState> = Vec.with_capacity(targets.len())
-    let limits: Vec<u64> = Vec.with_capacity(targets.len())
-    let i: u64 = 0u64
-    while i < targets.len() {
-        let raw_limit: u64 = targets[i].sample_limit
-        let limit: u64 = if raw_limit == 0u64 {
-            bs_scrape.DEFAULT_SAMPLE_LIMIT
-        } else {
-            raw_limit
-        }
-        states.push(bs_scrape.TargetScrapeState.new(limit))
-        limits.push(limit)
-        i += 1u64
-    }
-    TargetStateStore {
-        inner: std.sync.Shared.new_mutex(move states)
-        limits: limits
+pub fn SharedPool.new(move mgr: bs_scrape.TargetPoolManager) -> SharedPool {
+    SharedPool {
+        inner: std.sync.Shared.new_mutex(move mgr)
     }
 }
 
-pub fn TargetStateStore.share(s: TargetStateStore) -> TargetStateStore {
-    TargetStateStore {
-        inner: std.sync.Shared.share(s.inner)
-        limits: s.limits.clone()
+pub fn SharedPool.share(p: SharedPool) -> SharedPool {
+    SharedPool {
+        inner: std.sync.Shared.share(p.inner)
     }
 }
 
-pub fn TargetStateStore.close(move s: TargetStateStore) {
-    let TargetStateStore { inner, .. } = move s
-    std.sync.Shared.release_mutex<Vec<bs_scrape.TargetScrapeState>>(move inner)
+pub fn SharedPool.close(move p: SharedPool) {
+    let SharedPool { inner } = move p
+    std.sync.Shared.release_mutex<bs_scrape.TargetPoolManager>(move inner)
 }
 
-pub fn TargetStateStore.take(s: TargetStateStore, idx: u64) -> bs_scrape.TargetScrapeState {
-    let placeholder_limit: u64 = if idx < s.limits.len() {
-        s.limits[idx]
-    } else {
-        bs_scrape.DEFAULT_SAMPLE_LIMIT
-    }
-    std.sync.Shared.with_mutex(s.inner, |mut list| {
-        std.mem.replace(mut list[idx], bs_scrape.TargetScrapeState.new(placeholder_limit))
+pub fn SharedPool.active_target_count(p: SharedPool) -> u64 {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.active_target_count()
     })
 }
 
-pub fn TargetStateStore.put(s: TargetStateStore, idx: u64, move state: bs_scrape.TargetScrapeState) {
-    std.sync.Shared.with_mutex(s.inner, |mut list| {
-        let _ = std.mem.replace(mut list[idx], move state)
+pub fn SharedPool.render_targets_json(p: SharedPool) -> str {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.render_targets_json()
+    })
+}
+
+pub fn SharedPool.merge_job_source_groups(
+    p: SharedPool,
+    job_idx: u64,
+    source_key: str,
+    groups: [bs_scrape.DiscoveredGroup],
+) -> Vec<bs_scrape.DiscoveredGroup> {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.merge_job_source_groups(job_idx, source_key, groups)
+    })
+}
+
+pub fn SharedPool.reconcile_job_targets(
+    p: SharedPool,
+    job_idx: u64,
+    job_name: str,
+    new_targets: [bs_scrape.ScrapeTarget],
+    dropped_by_relabel: u64,
+    now_ns: u64,
+    wall_ns: i64,
+) -> bs_scrape.ReconcileResult {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.reconcile_job_targets(job_idx, job_name, new_targets, dropped_by_relabel, now_ns, wall_ns)
+    })
+}
+
+pub fn SharedPool.enqueue_stale_retry(p: SharedPool, move batch: bs_core.MetricBatch) -> bool {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.enqueue_stale_retry(move batch)
+    })
+}
+
+pub fn SharedPool.pop_stale_retry(p: SharedPool) -> Option<bs_core.MetricBatch> {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.pop_stale_retry()
+    })
+}
+
+pub fn SharedPool.dispatch_due(p: SharedPool, now_ns: u64) -> Vec<bs_scrape.DispatchedScrape> {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.dispatch_due(now_ns)
+    })
+}
+
+pub fn SharedPool.complete_scrape(
+    p: SharedPool,
+    target_id: u64,
+    move state: bs_scrape.TargetScrapeState,
+    up: bool,
+    wall_ns: i64,
+    duration_sec: f64,
+    stats: bs_scrape.ScrapeStats,
+    error_msg: str,
+) -> Option<bs_core.MetricBatch> {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.complete_scrape(target_id, move state, up, wall_ns, duration_sec, stats, error_msg)
+    })
+}
+
+pub fn SharedPool.next_sleep_ms(p: SharedPool, now_ns: u64, max_poll_ms: u64) -> u64 {
+    std.sync.Shared.with_mutex(p.inner, |mut mgr| {
+        mgr.next_sleep_ms(now_ns, max_poll_ms)
     })
 }
 
 const USAGE_TEXT: str = "Usage: bloodstream-scraper [OPTIONS]\n\nOptions:\n  -c, --config <path>          Path to YAML or TOML config file (env: BLOODSTREAM_SCRAPER_CONFIG)\n      --config-format <fmt>    Force config format: yaml or toml (env: BLOODSTREAM_SCRAPER_CONFIG_FORMAT)\n  -h, --help                   Show this help text and exit\n\nEnvironment overrides:\n  BLOODSTREAM_CH_PASSWORD      Override clickhouse.password\n  BLOODSTREAM_LISTEN_ADDR      Override global.listen_addr\n  BLOODSTREAM_LISTEN_PORT      Override global.listen_port\n"
 
 const SCHEDULER_MAX_POLL_MS: u64 = 100u64
+const DISCOVERY_SLEEP_SLICE_MS: u64 = 200u64
+const MAX_SCRAPE_WORKERS: u64 = 128u64
+const K8S_IN_CLUSTER_CA_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+const K8S_WATCH_TIMEOUT_CAP_SECS: u64 = 5u64
+const K8S_BACKOFF_INITIAL_MS: u64 = 500u64
+const K8S_BACKOFF_MAX_MS: u64 = 30_000u64
+const HTTP_SD_MIN_REFRESH_MS: u64 = 5_000u64
+const HTTP_SD_MAX_REFRESH_MS: u64 = 3_600_000u64
+const HTTP_SD_TIMEOUT_CAP_MS: u64 = 5_000u64
 
 priv fn parse_sink_kind(raw: str) -> SinkKind fails { bs_scrape.ConfigError } {
     if std.text.eq_ignore_ascii_case(raw, "clickhouse") {
@@ -269,9 +321,54 @@ priv fn is_loopback_url(url: str) -> bool {
         || host == "::1"
 }
 
-/// Validates runtime destination safety rules (including loopback ClickHouse guard).
+/// Compiles `relabel_configs` for every scrape job in order.
+priv fn compile_target_relabels(
+    jobs: [bs_scrape.ScrapeJobConfig],
+) -> Vec<bs_scrape.CompiledRelabelSet> fails { bs_scrape.ConfigError } {
+    let out: Vec<bs_scrape.CompiledRelabelSet> = Vec.with_capacity(jobs.len())
+    let i: u64 = 0u64
+    while i < jobs.len() {
+        let job: bs_scrape.ScrapeJobConfig = jobs[i]
+        let compiled: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.compile(
+            job.relabel_configs.view_of(),
+        ) catch {
+            bs_scrape.ConfigError { msg } => fail bs_scrape.ConfigError {
+                msg: "job `${job.job_name}` relabel_configs: $msg"
+            },
+        }
+        out.push(move compiled)
+        i += 1u64
+    }
+    out
+}
+
+/// Compiles `metric_relabel_configs` for every scrape job in order.
+priv fn compile_metric_relabels(
+    jobs: [bs_scrape.ScrapeJobConfig],
+) -> Vec<bs_scrape.CompiledRelabelSet> fails { bs_scrape.ConfigError } {
+    let out: Vec<bs_scrape.CompiledRelabelSet> = Vec.with_capacity(jobs.len())
+    let i: u64 = 0u64
+    while i < jobs.len() {
+        let job: bs_scrape.ScrapeJobConfig = jobs[i]
+        let compiled: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.compile(
+            job.metric_relabel_configs.view_of(),
+        ) catch {
+            bs_scrape.ConfigError { msg } => fail bs_scrape.ConfigError {
+                msg: "job `${job.job_name}` metric_relabel_configs: $msg"
+            },
+        }
+        out.push(move compiled)
+        i += 1u64
+    }
+    out
+}
+
+/// Validates runtime destination safety rules (including loopback ClickHouse guard)
+/// and fails fast if any job has invalid `relabel_configs` or `metric_relabel_configs`.
 pub fn validate_runtime_config(cfg: bs_scrape.ScraperConfig) fails { bs_scrape.ConfigError } {
     bs_scrape.validate_scraper_config(cfg)?
+    let _ = compile_target_relabels(cfg.scrape_configs.view_of())?
+    let _ = compile_metric_relabels(cfg.scrape_configs.view_of())?
     if cfg.listen_port < 1u16 {
         fail bs_scrape.ConfigError { msg: "global.listen_port must be at least 1" }
     }
@@ -423,34 +520,72 @@ pub fn parse_ipv4_addr(s: str) -> u32 fails { bs_scrape.ConfigError } {
     (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
 }
 
+priv fn preload_single_ca_bundle(
+    mut entries: Vec<CaBundleEntry>,
+    ca_path: str,
+) needs { std.sys.Fs } fails { bs_scrape.ConfigError } {
+    if ca_path.is_empty() {
+        return
+    }
+    let j: u64 = 0u64
+    while j < entries.len() {
+        if entries[j].path == ca_path {
+            return
+        }
+        j += 1u64
+    }
+    let pem: Vec<u8> = bs_scrape.load_ca_bundle(ca_path) catch {
+        bs_scrape.ScrapeError { msg, .. } => fail bs_scrape.ConfigError { msg: msg },
+    }
+    entries.push(CaBundleEntry {
+        path: ca_path.clone()
+        pem: pem
+    })
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)) is .Ok(_)
+}
+
 /// Pre-loads all unique `tls_config.ca_file` PEM bundles at startup, failing fast if any
 /// configured bundle is missing, unreadable, or empty.
 pub fn preload_ca_bundles(targets: [bs_scrape.ScrapeTarget]) -> Vec<CaBundleEntry> needs { std.sys.Fs } fails { bs_scrape.ConfigError } {
     let entries: Vec<CaBundleEntry> = []
     let i: u64 = 0u64
     while i < targets.len() {
-        let ca_path: str = targets[i].tls_config.ca_file
-        if !ca_path.is_empty() {
-            let exists: bool = false
-            let j: u64 = 0u64
-            while j < entries.len() {
-                if entries[j].path == ca_path {
-                    exists = true
-                    break
-                }
-                j += 1u64
-            }
-            if !exists {
-                let pem: Vec<u8> = bs_scrape.load_ca_bundle(ca_path) catch {
-                    bs_scrape.ScrapeError { msg, .. } => fail bs_scrape.ConfigError { msg: msg },
-                }
-                entries.push(CaBundleEntry {
-                    path: ca_path.clone()
-                    pem: pem
-                })
-            }
-        }
+        preload_single_ca_bundle(mut entries, targets[i].tls_config.ca_file)?
         i += 1u64
+    }
+    entries
+}
+
+/// Pre-loads unique PEM CA bundles referenced by jobs, `http_sd_configs`, and
+/// `kubernetes_sd_configs` (plus the in-cluster serviceaccount CA when used and present).
+pub fn preload_ca_bundles_for_config(cfg: bs_scrape.ScraperConfig) -> Vec<CaBundleEntry> needs { std.sys.Fs } fails { bs_scrape.ConfigError } {
+    let entries: Vec<CaBundleEntry> = []
+    let ji: u64 = 0u64
+    while ji < cfg.scrape_configs.len() {
+        let job: bs_scrape.ScrapeJobConfig = cfg.scrape_configs[ji]
+        preload_single_ca_bundle(mut entries, job.tls_config.ca_file)?
+
+        let hi: u64 = 0u64
+        while hi < job.http_sd_configs.len() {
+            preload_single_ca_bundle(mut entries, job.http_sd_configs[hi].tls_config.ca_file)?
+            hi += 1u64
+        }
+
+        let ki: u64 = 0u64
+        while ki < job.kubernetes_sd_configs.len() {
+            let ksd: bs_scrape.K8sSdConfig = job.kubernetes_sd_configs[ki]
+            if !ksd.tls_config.ca_file.is_empty() {
+                preload_single_ca_bundle(mut entries, ksd.tls_config.ca_file)?
+            } else if ksd.api_server.is_empty() && file_exists(K8S_IN_CLUSTER_CA_PATH) {
+                preload_single_ca_bundle(mut entries, K8S_IN_CLUSTER_CA_PATH)?
+            }
+            ki += 1u64
+        }
+
+        ji += 1u64
     }
     entries
 }
@@ -468,20 +603,20 @@ priv fn find_ca_bundle(bundles: [CaBundleEntry], ca_file: str) -> Option<Vec<u8>
 
 /// Linear HTTP/1.1 observability handler serving `/healthz`, `/readyz`, `/metrics`, and `/targets`.
 pub struct ScraperHttpHandler {
-    priv registry: bs_scrape.TargetRegistry
+    priv pool: SharedPool
     priv sm: bs_scrape.ScraperMetrics
     priv pm: bs_pipeline.PipelineMetrics
     priv ready_flag: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 pub fn ScraperHttpHandler.new(
-    move registry: bs_scrape.TargetRegistry,
+    move pool: SharedPool,
     move sm: bs_scrape.ScraperMetrics,
     move pm: bs_pipeline.PipelineMetrics,
     move ready_flag: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> ScraperHttpHandler {
     ScraperHttpHandler {
-        registry: move registry
+        pool: move pool
         sm: move sm
         pm: move pm
         ready_flag: move ready_flag
@@ -497,8 +632,8 @@ pub fn ScraperHttpHandler.set_ready(h: ScraperHttpHandler, ready: bool) {
 }
 
 pub fn ScraperHttpHandler.close(move h: ScraperHttpHandler) {
-    let ScraperHttpHandler { registry, sm, pm, ready_flag } = move h
-    registry.close()
+    let ScraperHttpHandler { pool, sm, pm, ready_flag } = move h
+    pool.close()
     sm.close()
     pm.close()
     std.sync.Shared.release_atomic<bool>(move ready_flag)
@@ -540,7 +675,7 @@ pub fn ScraperHttpHandler.dispatch(
 
     if std.bytes.eq(path, "/targets") {
         if method == http.Method.Get || method == http.Method.Head {
-            let body: str = h.registry.render_targets_json()
+            let body: str = h.pool.render_targets_json()
             return http.Response.text(200u16, move body)
                 .with_content_type("application/json")
         }
@@ -877,18 +1012,18 @@ pub fn run_flush_worker(
                 if rows == 0u64 {
                     continue
                 }
-                let stopping: bool = is_stopped(stop_flag)
+                let raw_deadline: u64 = load_deadline_ns(drain_deadline_ns)
+                let stopping: bool = is_stopped(stop_flag) && raw_deadline > 0u64
                 let rem_ms: u64 = if stopping {
-                    let deadline: u64 = load_deadline_ns(drain_deadline_ns)
                     let now_ns: u64 = std.sys.Clock.now()
-                    if now_ns >= deadline {
+                    if now_ns >= raw_deadline {
                         pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
                             "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (table=${table_kind.as_str()}, rows=$rows)",
                         )
                         continue
                     }
-                    let left_ns: u64 = deadline - now_ns
+                    let left_ns: u64 = raw_deadline - now_ns
                     let left_ms: u64 = left_ns / 1_000_000u64
                     if left_ms == 0u64 {
                         pm.record_dropped(rows)
@@ -978,14 +1113,12 @@ priv fn build_scrape_reactor_config(allow_private_ips: bool, pool_cap: u64) -> h
 
 priv fn scrape_with_ca_bundle(
     target: bs_scrape.ScrapeTarget,
-    target_idx: u64,
+    metric_relabel: bs_scrape.CompiledRelabelSet,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
     mut state: bs_scrape.TargetScrapeState,
     ca_pem: Vec<u8>,
-    registry: bs_scrape.TargetRegistry,
-    sm: bs_scrape.ScraperMetrics,
-) -> bs_core.MetricBatch needs {
+) -> bs_scrape.TypedScrapeOutcome needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Net,
@@ -1000,14 +1133,12 @@ priv fn scrape_with_ca_bundle(
         http.DnsLookup,
         http.Client.Reactor(rc),
     } {
-        bs_scrape.scrape_and_record_typed(
+        bs_scrape.scrape_target_typed_with_relabel(
             target,
-            target_idx,
+            metric_relabel,
             mut fetch_scratch,
             mut parse_scratch,
             mut state,
-            registry,
-            sm,
         )
     }
 }
@@ -1018,13 +1149,11 @@ priv fn scrape_with_ca_bundle(
 /// reuse the single shared outer reactor without entering this path.
 priv fn scrape_with_public_reactor(
     target: bs_scrape.ScrapeTarget,
-    target_idx: u64,
+    metric_relabel: bs_scrape.CompiledRelabelSet,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
     mut state: bs_scrape.TargetScrapeState,
-    registry: bs_scrape.TargetRegistry,
-    sm: bs_scrape.ScraperMetrics,
-) -> bs_core.MetricBatch needs {
+) -> bs_scrape.TypedScrapeOutcome needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Net,
@@ -1039,29 +1168,25 @@ priv fn scrape_with_public_reactor(
         http.DnsLookup,
         http.Client.Reactor(pub_rc),
     } {
-        bs_scrape.scrape_and_record_typed(
+        bs_scrape.scrape_target_typed_with_relabel(
             target,
-            target_idx,
+            metric_relabel,
             mut fetch_scratch,
             mut parse_scratch,
             mut state,
-            registry,
-            sm,
         )
     }
 }
 
 priv fn execute_target_scrape(
     target: bs_scrape.ScrapeTarget,
-    target_idx: u64,
+    metric_relabel: bs_scrape.CompiledRelabelSet,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
     mut state: bs_scrape.TargetScrapeState,
     ca_bundles: [CaBundleEntry],
     default_outer_allows_private: bool,
-    registry: bs_scrape.TargetRegistry,
-    sm: bs_scrape.ScraperMetrics,
-) -> bs_core.MetricBatch needs {
+) -> bs_scrape.TypedScrapeOutcome needs {
     http.Client,
     std.sys.Fs,
     std.sys.Clock,
@@ -1077,21 +1202,33 @@ priv fn execute_target_scrape(
             .Some(ca_pem) => {
                 return scrape_with_ca_bundle(
                     target,
-                    target_idx,
+                    metric_relabel,
                     mut fetch_scratch,
                     mut parse_scratch,
                     mut state,
                     ca_pem,
-                    registry,
-                    sm,
                 )
             },
             .None => {
                 let fail_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
                 let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
-                registry.record_failure(target_idx, scrape_wall_ns, 0.0f64, "missing preloaded CA bundle")
-                sm.record_failure(target.job_name, bs_scrape.ScrapeErrorKind.TlsConfig, 0.0f64)
-                return fail_batch
+                let stale_count: u64 = state.emit_stale_all(scrape_wall_ns, mut fail_batch)
+                if fail_batch.total_rows() > 0u64 {
+                    fail_batch.freeze()
+                }
+                return bs_scrape.TypedScrapeOutcome {
+                    up: false
+                    duration_sec: 0.0f64
+                    stats: bs_scrape.ScrapeStats {
+                        stale_markers: stale_count
+                        ..bs_scrape.ScrapeStats.empty()
+                    }
+                    error: .Some(bs_scrape.ScrapeError {
+                        kind: bs_scrape.ScrapeErrorKind.TlsConfig
+                        msg: "missing preloaded CA bundle"
+                    })
+                    batch: move fail_batch
+                }
             },
         }
     }
@@ -1099,23 +1236,19 @@ priv fn execute_target_scrape(
     if default_outer_allows_private && !target.allow_private_ips {
         return scrape_with_public_reactor(
             target,
-            target_idx,
+            metric_relabel,
             mut fetch_scratch,
             mut parse_scratch,
             mut state,
-            registry,
-            sm,
         )
     }
 
-    bs_scrape.scrape_and_record_typed(
+    bs_scrape.scrape_target_typed_with_relabel(
         target,
-        target_idx,
+        metric_relabel,
         mut fetch_scratch,
         mut parse_scratch,
         mut state,
-        registry,
-        sm,
     )
 }
 
@@ -1153,15 +1286,100 @@ priv fn submit_scraped_batch(
     }
 }
 
+priv fn submit_stale_batch(
+    job_name: str,
+    move batch: bs_core.MetricBatch,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+    stale_markers: u64,
+) needs { std.sys.Stdio } {
+    if stale_markers > 0u64 {
+        sm.record_stale_markers(job_name, stale_markers)
+    }
+    let row_count: u64 = batch.total_rows()
+    if row_count == 0u64 {
+        return
+    }
+    batch.freeze()
+    match ingest_sink.try_send(move batch) {
+        .Ok(()) => {
+            pm.inc_queue_size()
+            pm.record_request(200u16, row_count)
+        },
+        .Err(err) => match move err {
+            .Full { item } => {
+                if pool.enqueue_stale_retry(move item) {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: queued stale batch for retry (queue_full, rows=$row_count, job=$job_name)",
+                    )
+                } else {
+                    pm.record_dropped(row_count)
+                    pm.record_request(503u16, 0u64)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: dropped stale batch (retry_queue_full, rows=$row_count, job=$job_name)",
+                    )
+                }
+            },
+            .Closed { .. } => {
+                pm.record_dropped(row_count)
+                pm.record_request(503u16, 0u64)
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: dropped stale batch (closed, rows=$row_count, job=$job_name)",
+                )
+            },
+        },
+    }
+}
+
+priv fn drain_pending_stale_retries(
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Stdio } {
+    while true {
+        let next_opt: Option<bs_core.MetricBatch> = pool.pop_stale_retry()
+        let .Some(batch) = next_opt else {
+            return
+        }
+        let row_count: u64 = batch.total_rows()
+        if row_count == 0u64 {
+            continue
+        }
+        batch.freeze()
+        match ingest_sink.try_send(move batch) {
+            .Ok(()) => {
+                pm.inc_queue_size()
+                pm.record_request(200u16, row_count)
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    let _ = pool.enqueue_stale_retry(move item)
+                    return
+                },
+                .Closed { .. } => {
+                    pm.record_dropped(row_count)
+                    pm.record_request(503u16, 0u64)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: dropped queued stale batch (closed, rows=$row_count)",
+                    )
+                    return
+                },
+            },
+        }
+    }
+}
+
 priv fn run_scrape_worker(
-    targets: [bs_scrape.ScrapeTarget],
+    jobs: [bs_scrape.ScrapeJobConfig],
     ca_bundles: [CaBundleEntry],
     default_outer_allows_private: bool,
-    job_ch: std.sync.Channel<bs_scrape.ScrapeJobToken>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    job_ch: std.sync.Channel<bs_scrape.DispatchedScrape>,
     done_sink: std.sync.Sink<u64>,
     ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
-    target_states: TargetStateStore,
-    registry: bs_scrape.TargetRegistry,
+    pool: SharedPool,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs {
@@ -1176,36 +1394,98 @@ priv fn run_scrape_worker(
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
+    let metric_relabels: Vec<bs_scrape.CompiledRelabelSet> = match (try compile_metric_relabels(jobs)) {
+        .Ok(sets) => move sets,
+        .Err(bs_scrape.ConfigError { msg }) => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: scrape worker failed to compile metric_relabel_configs: $msg")
+            return
+        },
+    }
+    let empty_relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
     let scratch: bs_scrape.WorkerScratch = bs_scrape.WorkerScratch.new()
     while true {
-        let next_job: Result<bs_scrape.ScrapeJobToken, std.sync.ChannelClosed> = try {
+        let next_job: Result<bs_scrape.DispatchedScrape, std.sync.ChannelClosed> = try {
             job_ch.recv()?
         }
         match move next_job {
             .Err(_) => return,
-            .Ok(token) => {
-                let idx: u64 = token.target_idx
-                if idx < targets.len() {
-                    let target: bs_scrape.ScrapeTarget = targets[idx]
-                    let state: bs_scrape.TargetScrapeState = target_states.take(idx)
-                    let batch: bs_core.MetricBatch = execute_target_scrape(
+            .Ok(bs_scrape.DispatchedScrape { target_id, job_idx, target, state }) => {
+                if is_stopped(stop_flag) {
+                    let stop_wall_ns: i64 = std.sys.Clock.wall().ns
+                    let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+                        target_id,
+                        move state,
+                        false,
+                        stop_wall_ns,
+                        0.0f64,
+                        bs_scrape.ScrapeStats.empty(),
+                        "shutdown",
+                    )
+                    if removed_stale is .Some(stale_batch) {
+                        let stale_rows: u64 = stale_batch.total_rows()
+                        submit_stale_batch(target.job_name, move stale_batch, pool, ingest_sink, sm, pm, stale_rows)
+                    }
+                    let _ = done_sink.try_send(target_id)
+                    continue
+                }
+                sm.inc_in_flight()
+                let outcome: bs_scrape.TypedScrapeOutcome = if job_idx < metric_relabels.len() {
+                    execute_target_scrape(
                         target,
-                        idx,
+                        metric_relabels[job_idx],
                         mut scratch.fetch,
                         mut scratch.parse,
                         mut state,
                         ca_bundles,
                         default_outer_allows_private,
-                        registry,
-                        sm,
                     )
-                    let submitted_ok: bool = submit_scraped_batch(target, move batch, ingest_sink, pm)
-                    if !submitted_ok {
-                        state.rearm_last_stale()
-                    }
-                    target_states.put(idx, move state)
+                } else {
+                    execute_target_scrape(
+                        target,
+                        empty_relabel,
+                        mut scratch.fetch,
+                        mut scratch.parse,
+                        mut state,
+                        ca_bundles,
+                        default_outer_allows_private,
+                    )
                 }
-                let _ = done_sink.try_send(idx)
+                sm.dec_in_flight()
+
+                let err_msg: str = if outcome.up {
+                    sm.record_success(target.job_name, outcome.duration_sec, outcome.stats)
+                    ""
+                } else {
+                    let (kind, msg): (bs_scrape.ScrapeErrorKind, str) = match outcome.error {
+                        .Some(e) => (e.kind, e.msg.clone()),
+                        .None => (bs_scrape.ScrapeErrorKind.Transport, "unknown scrape error"),
+                    }
+                    sm.record_failure(target.job_name, kind, outcome.duration_sec)
+                    sm.record_stale_markers(target.job_name, outcome.stats.stale_markers)
+                    msg
+                }
+
+                let submitted_ok: bool = submit_scraped_batch(target, move outcome.batch, ingest_sink, pm)
+                if !submitted_ok {
+                    state.rearm_last_stale()
+                }
+                // H4: Capture wall clock AFTER scrape completes so removal staleness
+                // timestamps stay strictly >= last emitted sample timestamp.
+                let complete_wall_ns: i64 = std.sys.Clock.wall().ns
+                let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+                    target_id,
+                    move state,
+                    outcome.up,
+                    complete_wall_ns,
+                    outcome.duration_sec,
+                    outcome.stats,
+                    err_msg,
+                )
+                if removed_stale is .Some(stale_batch) {
+                    let stale_rows: u64 = stale_batch.total_rows()
+                    submit_stale_batch(target.job_name, move stale_batch, pool, ingest_sink, sm, pm, stale_rows)
+                }
+                let _ = done_sink.try_send(target_id)
             },
         }
     }
@@ -1215,15 +1495,10 @@ priv fn is_stopped(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with(stop_flag, |a| { a.load(std.sync.Ordering.Acquire) })
 }
 
-priv fn drain_completions(
-    done_ch: std.sync.Channel<u64>,
-    mut schedule: bs_scrape.ScrapeSchedule,
-) -> bool {
+priv fn drain_completions(done_ch: std.sync.Channel<u64>) -> bool {
     while true {
         match done_ch.recv_timeout(0u64) {
-            .Ok(done_idx) => {
-                schedule.mark_done(done_idx)
-            },
+            .Ok(_) => (),
             .Err(std.sync.RecvTimeoutError.Timeout) => {
                 return true
             },
@@ -1235,14 +1510,42 @@ priv fn drain_completions(
     true
 }
 
+priv fn effective_scrape_worker_count(max_concurrent: u64) -> u64 {
+    std.num.max<u64>(std.num.min<u64>(max_concurrent, MAX_SCRAPE_WORKERS), 1u64)
+}
+
+priv fn return_unsent_scrape(
+    move item: bs_scrape.DispatchedScrape,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+    reason: str,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let bs_scrape.DispatchedScrape { target_id, target, state, .. } = move item
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+        target_id,
+        move state,
+        false,
+        wall_ns,
+        0.0f64,
+        bs_scrape.ScrapeStats.empty(),
+        reason,
+    )
+    if removed_stale is .Some(stale_batch) {
+        let stale_rows: u64 = stale_batch.total_rows()
+        submit_stale_batch(target.job_name, move stale_batch, pool, ingest_sink, sm, pm, stale_rows)
+    }
+}
+
 priv fn run_scheduler(
-    targets: [bs_scrape.ScrapeTarget],
+    jobs: [bs_scrape.ScrapeJobConfig],
     ca_bundles: [CaBundleEntry],
     max_concurrent: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
-    target_states: TargetStateStore,
-    registry: bs_scrape.TargetRegistry,
+    pool: SharedPool,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs {
@@ -1256,20 +1559,17 @@ priv fn run_scheduler(
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let worker_count: u64 = std.num.min<u64>(
-        max_concurrent,
-        std.num.max<u64>(targets.len(), 1u64),
-    )
-    let chan_cap: u64 = std.num.max<u64>(max_concurrent, 1u64)
+    let worker_count: u64 = effective_scrape_worker_count(max_concurrent)
+    let chan_cap: u64 = worker_count
 
     let outer_allows_private: bool = false
-    let ti: u64 = 0u64
-    while ti < targets.len() {
-        if targets[ti].tls_config.ca_file.is_empty() && targets[ti].allow_private_ips {
+    let ji: u64 = 0u64
+    while ji < jobs.len() {
+        if jobs[ji].tls_config.ca_file.is_empty() && jobs[ji].allow_private_ips {
             outer_allows_private = true
             break
         }
-        ti += 1u64
+        ji += 1u64
     }
 
     let scrape_reactor_cfg: http.ClientReactorConfig = build_scrape_reactor_config(
@@ -1281,9 +1581,9 @@ priv fn run_scheduler(
         http.DnsLookup,
         http.Client.Reactor(scrape_reactor_cfg),
     } {
-        let job_ch: std.sync.Channel<bs_scrape.ScrapeJobToken> =
-            std.sync.Channel.new<bs_scrape.ScrapeJobToken>(chan_cap)
-        let job_sink: std.sync.Sink<bs_scrape.ScrapeJobToken> = job_ch.sink()
+        let job_ch: std.sync.Channel<bs_scrape.DispatchedScrape> =
+            std.sync.Channel.new<bs_scrape.DispatchedScrape>(chan_cap)
+        let job_sink: std.sync.Sink<bs_scrape.DispatchedScrape> = job_ch.sink()
 
         let done_ch: std.sync.Channel<u64> = std.sync.Channel.new<u64>(chan_cap)
         let done_sink: std.sync.Sink<u64> = done_ch.sink()
@@ -1294,28 +1594,28 @@ priv fn run_scheduler(
             let w: u64 = 0u64
             while w < worker_count {
                 let t = fork {
+                    let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
                     let w_done_sink: std.sync.Sink<u64> = done_sink.share()
                     let w_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
-                    let w_target_states: TargetStateStore = target_states.share()
-                    let w_registry: bs_scrape.TargetRegistry = registry.share()
+                    let w_pool: SharedPool = pool.share()
                     let w_sm: bs_scrape.ScraperMetrics = sm.share()
                     let w_pm: bs_pipeline.PipelineMetrics = pm.share()
                     run_scrape_worker(
-                        targets,
+                        jobs,
                         ca_bundles,
                         outer_allows_private,
+                        w_stop,
                         job_ch,
                         w_done_sink,
                         w_ingest_sink,
-                        w_target_states,
-                        w_registry,
+                        w_pool,
                         w_sm,
                         w_pm,
                     )
+                    std.sync.Shared.release_atomic<bool>(move w_stop)
                     w_done_sink.release()
                     w_ingest_sink.release()
-                    w_target_states.close()
-                    w_registry.close()
+                    w_pool.close()
                     w_sm.close()
                     w_pm.close()
                 }
@@ -1323,56 +1623,55 @@ priv fn run_scheduler(
                 w += 1u64
             }
 
-            let start_ns: u64 = std.sys.Clock.now()
-            let schedule: bs_scrape.ScrapeSchedule =
-                bs_scrape.ScrapeSchedule.new(targets, start_ns, max_concurrent)
-
             while !is_stopped(stop_flag) {
-                if !drain_completions(done_ch, mut schedule) {
+                if !drain_completions(done_ch) {
                     break
                 }
                 if is_stopped(stop_flag) {
                     break
                 }
+                // H5: Retry any dropped removal staleness batches before dispatching new scrapes.
+                drain_pending_stale_retries(pool, ingest_sink, pm)
                 let now_ns: u64 = std.sys.Clock.now()
-                let due: Vec<u64> = schedule.collect_due(now_ns)
-                let di: u64 = 0u64
-                while di < due.len() {
-                    let target_idx: u64 = due[di]
-                    let token: bs_scrape.ScrapeJobToken = bs_scrape.ScrapeJobToken {
-                        target_idx: target_idx
-                        scheduled_at_ns: now_ns
-                    }
-                    match job_sink.send(move token) {
-                        .Ok(_) => (),
-                        .Err(err) => match move err {
-                            .Full { item } => {
-                                schedule.mark_done(item.target_idx)
+                let due: Vec<bs_scrape.DispatchedScrape> = pool.dispatch_due(now_ns)
+                let closed_early: bool = false
+                std.Vec.drain_with<bs_scrape.DispatchedScrape>(
+                    move due,
+                    |move item| {
+                        if closed_early {
+                            return_unsent_scrape(move item, pool, ingest_sink, sm, pm, "scheduler shutting down")
+                            return
+                        }
+                        match job_sink.send(move item) {
+                            .Ok(_) => (),
+                            .Err(err) => match move err {
+                                .Full { item: back } => {
+                                    return_unsent_scrape(move back, pool, ingest_sink, sm, pm, "worker channel full")
+                                },
+                                .Closed { item: back } => {
+                                    return_unsent_scrape(move back, pool, ingest_sink, sm, pm, "worker channel closed")
+                                    closed_early = true
+                                },
                             },
-                            .Closed { item } => {
-                                schedule.mark_done(item.target_idx)
-                                break
-                            },
-                        },
-                    }
-                    di += 1u64
+                        }
+                    },
+                )
+                if closed_early {
+                    break
                 }
 
                 if is_stopped(stop_flag) {
                     break
                 }
 
-                let wait_ms: u64 = bs_scrape.next_sleep_ms(
-                    schedule,
+                let wait_ms: u64 = pool.next_sleep_ms(
                     std.sys.Clock.now(),
                     SCHEDULER_MAX_POLL_MS,
                 )
                 let sleep_ms: u64 = if wait_ms == 0u64 { 1u64 } else { wait_ms }
                 let wait_ns: u64 = std.u64.saturating_mul(sleep_ms, 1_000_000u64)
                 match done_ch.recv_timeout(wait_ns) {
-                    .Ok(done_idx) => {
-                        schedule.mark_done(done_idx)
-                    },
+                    .Ok(_) => (),
                     .Err(std.sync.RecvTimeoutError.Timeout) => (),
                     .Err(std.sync.RecvTimeoutError.Closed) => {
                         break
@@ -1387,16 +1686,787 @@ priv fn run_scheduler(
                     let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
                 },
             )
+            drain_pending_stale_retries(pool, ingest_sink, pm)
         }
 
         job_sink.release()
         done_sink.release()
-        std.sync.Channel.release<bs_scrape.ScrapeJobToken>(move job_ch)
+        std.sync.Channel.release<bs_scrape.DispatchedScrape>(move job_ch)
         std.sync.Channel.release<u64>(move done_ch)
     }
 }
 
+@derive(Copy)
+priv struct FileSdPollState {
+    job_idx: u64
+    file_idx: u64
+    last_fingerprint: u64
+    has_loaded: bool
+    next_poll_ns: u64
+}
+
+@derive(Copy)
+priv struct HttpSdPollState {
+    job_idx: u64
+    http_idx: u64
+    next_poll_ns: u64
+}
+
+priv struct K8sSdTaskSpec {
+    job_idx: u64
+    k8s_idx: u64
+    ns: str
+    source_key: str
+    env_host: str
+    env_port: str
+}
+
+priv fn static_configs_to_groups(job: bs_scrape.ScrapeJobConfig) -> Vec<bs_scrape.DiscoveredGroup> {
+    let groups: Vec<bs_scrape.DiscoveredGroup> = Vec.with_capacity(job.static_configs.len())
+    let gi: u64 = 0u64
+    while gi < job.static_configs.len() {
+        let sg: bs_scrape.StaticTargetGroup = job.static_configs[gi]
+        let targets: Vec<str> = Vec.with_capacity(sg.targets.len())
+        let ti: u64 = 0u64
+        while ti < sg.targets.len() {
+            targets.push(sg.targets[ti].clone())
+            ti += 1u64
+        }
+        let labels: Vec<(str, str)> = Vec.with_capacity(sg.labels.len())
+        let li: u64 = 0u64
+        while li < sg.labels.len() {
+            let (k, v): (str, str) = sg.labels[li]
+            labels.push((k.clone(), v.clone()))
+            li += 1u64
+        }
+        groups.push(bs_scrape.DiscoveredGroup {
+            source: "static"
+            targets: targets
+            labels: labels
+        })
+        gi += 1u64
+    }
+    groups
+}
+
+priv fn sleep_interruptible(
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    total_ms: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let remaining: u64 = total_ms
+    while remaining > 0u64 {
+        if is_stopped(stop_flag) {
+            return false
+        }
+        let step_ms: u64 = std.num.min<u64>(remaining, DISCOVERY_SLEEP_SLICE_MS)
+        let res: Result<(), std.tasks.Cancelled> = try {
+            std.tasks.sleep(std.time.Duration { ns: step_ms.to_i64() * 1_000_000i64 })?
+            .Ok(())
+        } catch {
+            std.tasks.Cancelled {} => .Err(std.tasks.Cancelled {}),
+        }
+        if res is .Err(_) {
+            return false
+        }
+        remaining = std.u64.saturating_sub(remaining, step_ms)
+    }
+    !is_stopped(stop_flag)
+}
+
+/// M2: Merges source groups briefly under the pool lock, builds & relabels targets
+/// outside the lock, and reconciles the active target pool briefly under the lock.
+/// Does not require `std.sys.Stdio` so it can be called inside `k8s_watch_once` callbacks.
+priv fn apply_source_groups_at(
+    pool: SharedPool,
+    job_idx: u64,
+    job: bs_scrape.ScrapeJobConfig,
+    source_key: str,
+    groups: [bs_scrape.DiscoveredGroup],
+    relabel_set: bs_scrape.CompiledRelabelSet,
+    now_ns: u64,
+    wall_ns: i64,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+    mut errs: Vec<str>,
+) -> bool {
+    let combined: Vec<bs_scrape.DiscoveredGroup> =
+        pool.merge_job_source_groups(job_idx, source_key, groups)
+    let built: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+        job,
+        combined.view_of(),
+        relabel_set,
+        bs_scrape.MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    let ei: u64 = 0u64
+    while ei < built.errors.len() {
+        errs.push(
+            "discovery target warning (job=${job.job_name}, source=$source_key): ${built.errors[ei]}",
+        )
+        ei += 1u64
+    }
+    if built.limit_exceeded {
+        errs.push(
+            "discovery target cap exceeded (job=${job.job_name}, source=$source_key); retaining last-known-good targets",
+        )
+        return false
+    }
+    let rec: bs_scrape.ReconcileResult = pool.reconcile_job_targets(
+        job_idx,
+        job.job_name,
+        built.targets.view_of(),
+        built.dropped,
+        now_ns,
+        wall_ns,
+    )
+    sm.set_targets_active(pool.active_target_count())
+    if rec.stale_markers > 0u64 {
+        sm.record_stale_markers(job.job_name, rec.stale_markers)
+    }
+    let stale_rows: u64 = rec.stale_batch.total_rows()
+    if stale_rows > 0u64 {
+        rec.stale_batch.freeze()
+        match ingest_sink.try_send(move rec.stale_batch) {
+            .Ok(()) => {
+                pm.inc_queue_size()
+                pm.record_request(200u16, stale_rows)
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    if pool.enqueue_stale_retry(move item) {
+                        errs.push(
+                            "queued stale batch for retry (queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                        )
+                    } else {
+                        pm.record_dropped(stale_rows)
+                        pm.record_request(503u16, 0u64)
+                        errs.push(
+                            "dropped stale batch (retry_queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                        )
+                    }
+                },
+                .Closed { .. } => {
+                    pm.record_dropped(stale_rows)
+                    pm.record_request(503u16, 0u64)
+                    errs.push(
+                        "dropped stale batch (closed, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                    )
+                },
+            },
+        }
+    }
+    true
+}
+
+priv fn apply_discovery_update(
+    pool: SharedPool,
+    job_idx: u64,
+    job: bs_scrape.ScrapeJobConfig,
+    source_key: str,
+    groups: [bs_scrape.DiscoveredGroup],
+    relabel_set: bs_scrape.CompiledRelabelSet,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let wall_ns: i64 = std.sys.Clock.wall().ns
+    let errs: Vec<str> = []
+    let ok: bool = apply_source_groups_at(
+        pool,
+        job_idx,
+        job,
+        source_key,
+        groups,
+        relabel_set,
+        now_ns,
+        wall_ns,
+        ingest_sink,
+        sm,
+        pm,
+        mut errs,
+    )
+    let ei: u64 = 0u64
+    while ei < errs.len() {
+        std.sys.Stdio.eprintln("bloodstream-scraper: ${errs[ei]}")
+        ei += 1u64
+    }
+    ok
+}
+
+priv fn log_file_sd_errors(job_name: str, file_idx: u64, errors: [str]) needs { std.sys.Stdio } {
+    let ei: u64 = 0u64
+    while ei < errors.len() {
+        std.sys.Stdio.eprintln(
+            "bloodstream-scraper: file_sd warning (job=$job_name, index=$file_idx): ${errors[ei]}",
+        )
+        ei += 1u64
+    }
+}
+
+priv fn run_file_sd_loop(
+    jobs: [bs_scrape.ScrapeJobConfig],
+    initial_states: [FileSdPollState],
+    move initial_caches: Vec<bs_scrape.FileSdCache>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let states: Vec<FileSdPollState> = Vec.with_capacity(initial_states.len())
+    let ci: u64 = 0u64
+    while ci < initial_states.len() {
+        states.push(initial_states[ci])
+        ci += 1u64
+    }
+    let caches: Vec<bs_scrape.FileSdCache> = move initial_caches
+    while caches.len() < states.len() {
+        caches.push(bs_scrape.FileSdCache.new())
+    }
+    let target_relabels: Vec<bs_scrape.CompiledRelabelSet> = match (try compile_target_relabels(jobs)) {
+        .Ok(sets) => move sets,
+        .Err(bs_scrape.ConfigError { msg }) => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: file_sd failed to compile relabel_configs: $msg")
+            return
+        },
+    }
+    while !is_stopped(stop_flag) {
+        let now_ns: u64 = std.sys.Clock.now()
+        let min_wait_ms: u64 = 1_000u64
+        let i: u64 = 0u64
+        while i < states.len() {
+            if is_stopped(stop_flag) {
+                return
+            }
+            let st: FileSdPollState = states[i]
+            let job: bs_scrape.ScrapeJobConfig = jobs[st.job_idx]
+            let fsd: bs_scrape.FileSdConfig = job.file_sd_configs[st.file_idx]
+            let refresh_ms: u64 = if fsd.refresh_interval_ms == 0u64 {
+                bs_scrape.DEFAULT_FILE_SD_REFRESH_MS
+            } else {
+                fsd.refresh_interval_ms
+            }
+            let next_ns: u64 = st.next_poll_ns
+            if now_ns >= next_ns {
+                let res: bs_scrape.FileSdResult =
+                    bs_scrape.discover_file_targets_cached(fsd, mut caches[i])
+                log_file_sd_errors(job.job_name, st.file_idx, res.errors.view_of())
+                let updated_next_ns: u64 = std.u64.saturating_add(
+                    std.sys.Clock.now(),
+                    std.u64.saturating_mul(refresh_ms, 1_000_000u64),
+                )
+                let changed: bool = !st.has_loaded || res.fingerprint != st.last_fingerprint
+                if changed {
+                    let ok: bool = apply_discovery_update(
+                        pool,
+                        st.job_idx,
+                        job,
+                        "file:${st.file_idx}",
+                        res.groups.view_of(),
+                        target_relabels[st.job_idx],
+                        ingest_sink,
+                        sm,
+                        pm,
+                    )
+                    if ok {
+                        states[i].last_fingerprint = res.fingerprint
+                        states[i].has_loaded = true
+                    }
+                }
+                states[i].next_poll_ns = updated_next_ns
+                next_ns = updated_next_ns
+            }
+            let after_ns: u64 = std.sys.Clock.now()
+            let wait_ms: u64 = if next_ns <= after_ns {
+                1u64
+            } else {
+                std.num.max<u64>(((next_ns - after_ns) / 1_000_000u64), 1u64)
+            }
+            if wait_ms < min_wait_ms {
+                min_wait_ms = wait_ms
+            }
+            i += 1u64
+        }
+        if !sleep_interruptible(stop_flag, min_wait_ms) {
+            return
+        }
+    }
+}
+
+priv fn discover_http_with_ca(
+    hsd: bs_scrape.HttpSdConfig,
+    ca_pem: Vec<u8>,
+) -> bs_scrape.HttpSdResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { bs_scrape.ScrapeError } {
+    let rc: http.ClientReactorConfig = build_scrape_reactor_config(hsd.allow_private_ips, 1u64)
+    provide {
+        bs_scrape.CaFileTlsRoots(ca_pem),
+        http.DnsLookup,
+        http.Client.Reactor(rc),
+    } {
+        bs_scrape.discover_http_targets(hsd)?
+    }
+}
+
+priv fn discover_http_public(
+    hsd: bs_scrape.HttpSdConfig,
+) -> bs_scrape.HttpSdResult needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { bs_scrape.ScrapeError } {
+    let rc: http.ClientReactorConfig = build_scrape_reactor_config(false, 1u64)
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(rc),
+    } {
+        bs_scrape.discover_http_targets(hsd)?
+    }
+}
+
+priv fn discover_http_isolated(
+    hsd: bs_scrape.HttpSdConfig,
+    ca_bundles: [CaBundleEntry],
+    outer_allows_private: bool,
+) -> bs_scrape.HttpSdResult needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { bs_scrape.ScrapeError } {
+    if !hsd.tls_config.ca_file.is_empty() {
+        match find_ca_bundle(ca_bundles, hsd.tls_config.ca_file) {
+            .Some(ca_pem) => return discover_http_with_ca(hsd, ca_pem)?,
+            .None => fail bs_scrape.ScrapeError {
+                kind: bs_scrape.ScrapeErrorKind.TlsConfig
+                msg: "missing preloaded CA bundle `${hsd.tls_config.ca_file}`"
+            },
+        }
+    }
+    if outer_allows_private && !hsd.allow_private_ips {
+        return discover_http_public(hsd)?
+    }
+    bs_scrape.discover_http_targets(hsd)?
+}
+
+priv fn clamp_http_sd_refresh_override(ov_ms: u64) -> u64 {
+    std.num.min<u64>(std.num.max<u64>(ov_ms, HTTP_SD_MIN_REFRESH_MS), HTTP_SD_MAX_REFRESH_MS)
+}
+
+priv fn run_http_sd_task(
+    st: HttpSdPollState,
+    job: bs_scrape.ScrapeJobConfig,
+    ca_bundles: [CaBundleEntry],
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let relabel_set: bs_scrape.CompiledRelabelSet = match (try bs_scrape.CompiledRelabelSet.compile(job.relabel_configs.view_of())) {
+        .Ok(s) => move s,
+        .Err(bs_scrape.ConfigError { msg }) => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: http_sd failed to compile relabel_configs (job=${job.job_name}): $msg")
+            return
+        },
+    }
+    let hsd: bs_scrape.HttpSdConfig = job.http_sd_configs[st.http_idx]
+    let eff_timeout_ms: u64 = if hsd.timeout_ms == 0u64 {
+        HTTP_SD_TIMEOUT_CAP_MS
+    } else {
+        std.num.min<u64>(hsd.timeout_ms, HTTP_SD_TIMEOUT_CAP_MS)
+    }
+    let poll_cfg: bs_scrape.HttpSdConfig = bs_scrape.HttpSdConfig {
+        timeout_ms: eff_timeout_ms
+        ..hsd.clone()
+    }
+    let default_refresh_ms: u64 = if hsd.refresh_interval_ms == 0u64 {
+        bs_scrape.DEFAULT_HTTP_SD_REFRESH_MS
+    } else {
+        hsd.refresh_interval_ms
+    }
+    let outer_allows_private: bool = poll_cfg.tls_config.ca_file.is_empty() && poll_cfg.allow_private_ips
+    let http_rc: http.ClientReactorConfig = build_scrape_reactor_config(outer_allows_private, 1u64)
+    let next_poll_ns: u64 = st.next_poll_ns
+
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(http_rc),
+    } {
+        while !is_stopped(stop_flag) {
+            let now_ns: u64 = std.sys.Clock.now()
+            if now_ns < next_poll_ns {
+                let wait_ms: u64 = std.num.max<u64>(((next_poll_ns - now_ns) / 1_000_000u64), 1u64)
+                if !sleep_interruptible(stop_flag, wait_ms) {
+                    return
+                }
+                continue
+            }
+            let fetch_res: Result<bs_scrape.HttpSdResult, bs_scrape.ScrapeError> = try {
+                discover_http_isolated(poll_cfg, ca_bundles, outer_allows_private)?
+            }
+            let refresh_ms: u64 = match move fetch_res {
+                .Ok(res) => {
+                    let _ = apply_discovery_update(
+                        pool,
+                        st.job_idx,
+                        job,
+                        "http:${st.http_idx}",
+                        res.groups.view_of(),
+                        relabel_set,
+                        ingest_sink,
+                        sm,
+                        pm,
+                    )
+                    match res.refresh_interval_override_ms {
+                        .Some(ov) => clamp_http_sd_refresh_override(ov),
+                        .None => default_refresh_ms,
+                    }
+                },
+                .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                    let redacted: str = bs_scrape.redact_url_for_display(poll_cfg.url)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: http_sd poll failed (job=${job.job_name}, url=$redacted): $msg",
+                    )
+                    default_refresh_ms
+                },
+            }
+            next_poll_ns = std.u64.saturating_add(
+                std.sys.Clock.now(),
+                std.u64.saturating_mul(refresh_ms, 1_000_000u64),
+            )
+            if !sleep_interruptible(stop_flag, refresh_ms) {
+                return
+            }
+        }
+    }
+}
+
+priv fn run_k8s_list_watch_inner(
+    initial_conn: bs_scrape.K8sResolvedConn,
+    job_idx: u64,
+    job: bs_scrape.ScrapeJobConfig,
+    ksd: bs_scrape.K8sSdConfig,
+    ns: str,
+    source_key: str,
+    relabel_set: bs_scrape.CompiledRelabelSet,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let conn: bs_scrape.K8sResolvedConn = initial_conn.clone()
+    let watch_timeout_secs: u64 = std.num.min<u64>(
+        std.num.max<u64>(ksd.watch_timeout_secs, 1u64),
+        K8S_WATCH_TIMEOUT_CAP_SECS,
+    )
+    let watch_cfg: bs_scrape.K8sSdConfig = bs_scrape.K8sSdConfig {
+        watch_timeout_secs: watch_timeout_secs
+        ..ksd.clone()
+    }
+    let resync_ms: u64 = if ksd.resync_interval_ms == 0u64 {
+        300_000u64
+    } else {
+        ksd.resync_interval_ms
+    }
+    let cache: bs_scrape.K8sDiscoveryCache = bs_scrape.K8sDiscoveryCache.new(ksd.role)
+    let backoff_ms: u64 = K8S_BACKOFF_INITIAL_MS
+
+    while !is_stopped(stop_flag) {
+        // H3: Refresh ServiceAccount / bearer token file before every list request.
+        match (try bs_scrape.k8s_refresh_token(ksd, conn)) {
+            .Ok(fresh) => {
+                conn = move fresh
+            },
+            .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: kubernetes_sd token refresh failed (job=${job.job_name}, source=$source_key): $msg",
+                )
+                if !sleep_interruptible(stop_flag, backoff_ms) {
+                    return
+                }
+                backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                continue
+            },
+        }
+        let list_res: Result<u64, bs_scrape.ScrapeError> = try {
+            bs_scrape.k8s_list_once(conn, ksd, ns, mut cache)?
+        }
+        match move list_res {
+            .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: kubernetes_sd list failed (job=${job.job_name}, source=$source_key): $msg",
+                )
+                if !sleep_interruptible(stop_flag, backoff_ms) {
+                    return
+                }
+                backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                continue
+            },
+            .Ok(_) => {
+                // Do NOT reset backoff_ms solely on list success (H7); wait for a healthy watch.
+                let snap: Vec<bs_scrape.DiscoveredGroup> = cache.snapshot_groups()
+                let _ = apply_discovery_update(
+                    pool,
+                    job_idx,
+                    job,
+                    source_key,
+                    snap.view_of(),
+                    relabel_set,
+                    ingest_sink,
+                    sm,
+                    pm,
+                )
+            },
+        }
+
+        let next_resync_ns: u64 = std.u64.saturating_add(
+            std.sys.Clock.now(),
+            std.u64.saturating_mul(resync_ms, 1_000_000u64),
+        )
+        while !is_stopped(stop_flag) {
+            // H3: Refresh ServiceAccount / bearer token file before every watch request.
+            match (try bs_scrape.k8s_refresh_token(ksd, conn)) {
+                .Ok(fresh) => {
+                    conn = move fresh
+                },
+                .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: kubernetes_sd token refresh failed (job=${job.job_name}, source=$source_key): $msg",
+                    )
+                    if !sleep_interruptible(stop_flag, backoff_ms) {
+                        return
+                    }
+                    backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    break
+                },
+            }
+            let pending_errs: Vec<str> = []
+            let watch_start_ns: u64 = std.sys.Clock.now()
+            let watch_res: Result<bs_scrape.K8sWatchOutcome, bs_scrape.ScrapeError> = try {
+                bs_scrape.k8s_watch_once(
+                    conn,
+                    watch_cfg,
+                    ns,
+                    mut cache,
+                    |snap: [bs_scrape.DiscoveredGroup], cb_now_ns: u64, cb_wall_ns: i64| {
+                        let _ = apply_source_groups_at(
+                            pool,
+                            job_idx,
+                            job,
+                            source_key,
+                            snap,
+                            relabel_set,
+                            cb_now_ns,
+                            cb_wall_ns,
+                            ingest_sink,
+                            sm,
+                            pm,
+                            mut pending_errs,
+                        )
+                    },
+                )?
+            }
+            let watch_elapsed_ms: u64 =
+                std.u64.saturating_sub(std.sys.Clock.now(), watch_start_ns) / 1_000_000u64
+            let pe: u64 = 0u64
+            while pe < pending_errs.len() {
+                std.sys.Stdio.eprintln("bloodstream-scraper: kubernetes_sd ${pending_errs[pe]}")
+                pe += 1u64
+            }
+            match move watch_res {
+                .Ok(bs_scrape.K8sWatchOutcome.Error { msg }) => {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: kubernetes_sd watch error event (job=${job.job_name}, source=$source_key): $msg",
+                    )
+                    if !sleep_interruptible(stop_flag, backoff_ms) {
+                        return
+                    }
+                    backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    break
+                },
+                .Ok(bs_scrape.K8sWatchOutcome.RelistRequired) => {
+                    if !sleep_interruptible(stop_flag, backoff_ms) {
+                        return
+                    }
+                    backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    break
+                },
+                .Ok(bs_scrape.K8sWatchOutcome.Eof { events, .. }) => {
+                    // H7: Only reset backoff after a healthy watch; back off on immediate empty EOFs.
+                    if watch_elapsed_ms >= 1_000u64 || events > 0u64 {
+                        backoff_ms = K8S_BACKOFF_INITIAL_MS
+                    } else if watch_elapsed_ms < 500u64 {
+                        if !sleep_interruptible(stop_flag, backoff_ms) {
+                            return
+                        }
+                        backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    }
+                    if std.sys.Clock.now() >= next_resync_ns {
+                        break
+                    }
+                },
+                .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: kubernetes_sd watch failed (job=${job.job_name}, source=$source_key): $msg",
+                    )
+                    if !sleep_interruptible(stop_flag, backoff_ms) {
+                        return
+                    }
+                    backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    break
+                },
+            }
+        }
+    }
+}
+
+priv fn run_k8s_sd_task(
+    spec: K8sSdTaskSpec,
+    job: bs_scrape.ScrapeJobConfig,
+    ca_bundles: [CaBundleEntry],
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    pool: SharedPool,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let relabel_set: bs_scrape.CompiledRelabelSet = match (try bs_scrape.CompiledRelabelSet.compile(job.relabel_configs.view_of())) {
+        .Ok(s) => move s,
+        .Err(bs_scrape.ConfigError { msg }) => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: kubernetes_sd failed to compile relabel_configs (job=${job.job_name}): $msg")
+            return
+        },
+    }
+    let ksd: bs_scrape.K8sSdConfig = job.kubernetes_sd_configs[spec.k8s_idx]
+    let k8s_rc: http.ClientReactorConfig = build_scrape_reactor_config(ksd.allow_private_ips, 2u64)
+    let backoff_ms: u64 = K8S_BACKOFF_INITIAL_MS
+
+    while !is_stopped(stop_flag) {
+        // H3: Resolve connection inside task retry loop so delayed token files recover automatically.
+        let conn: bs_scrape.K8sResolvedConn = match (try bs_scrape.k8s_resolve_connection_with_env(ksd, spec.env_host, spec.env_port)) {
+            .Ok(c) => move c,
+            .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: kubernetes_sd connection error (job=${job.job_name}, source=${spec.source_key}): $msg",
+                )
+                if !sleep_interruptible(stop_flag, backoff_ms) {
+                    return
+                }
+                backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                continue
+            },
+        }
+        if !conn.ca_file.is_empty() {
+            let ca_pem_opt: Option<Vec<u8>> = match find_ca_bundle(ca_bundles, conn.ca_file) {
+                .Some(pem) => .Some(pem),
+                .None => match (try bs_scrape.load_ca_bundle(conn.ca_file)) {
+                    .Ok(pem) => .Some(pem),
+                    .Err(bs_scrape.ScrapeError { msg, .. }) => {
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: kubernetes_sd CA bundle error (job=${job.job_name}, source=${spec.source_key}): $msg",
+                        )
+                        .None
+                    },
+                },
+            }
+            match ca_pem_opt {
+                .Some(ca_pem) => {
+                    provide {
+                        bs_scrape.CaFileTlsRoots(ca_pem),
+                        http.DnsLookup,
+                        http.Client.Reactor(k8s_rc),
+                    } {
+                        run_k8s_list_watch_inner(
+                            conn,
+                            spec.job_idx,
+                            job,
+                            ksd,
+                            spec.ns,
+                            spec.source_key,
+                            relabel_set,
+                            stop_flag,
+                            pool,
+                            ingest_sink,
+                            sm,
+                            pm,
+                        )
+                    }
+                    return
+                },
+                .None => {
+                    if !sleep_interruptible(stop_flag, backoff_ms) {
+                        return
+                    }
+                    backoff_ms = std.num.min<u64>(backoff_ms * 2u64, K8S_BACKOFF_MAX_MS)
+                    continue
+                },
+            }
+        }
+        provide {
+            http.DnsLookup,
+            http.Client.Reactor(k8s_rc),
+        } {
+            run_k8s_list_watch_inner(
+                conn,
+                spec.job_idx,
+                job,
+                ksd,
+                spec.ns,
+                spec.source_key,
+                relabel_set,
+                stop_flag,
+                pool,
+                ingest_sink,
+                sm,
+                pm,
+            )
+        }
+        return
+    }
+}
+
 priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
@@ -1408,10 +2478,27 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let RuntimeConfig { cfg, targets } = move runtime
+    let RuntimeConfig { cfg, .. } = move runtime
+
+    let target_relabels: Vec<bs_scrape.CompiledRelabelSet> = try {
+        compile_target_relabels(cfg.scrape_configs.view_of())?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: relabel config error: $msg")
+            return 2u8
+        },
+    }
+    let _metric_relabels_check: Vec<bs_scrape.CompiledRelabelSet> = try {
+        compile_metric_relabels(cfg.scrape_configs.view_of())?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: metric relabel config error: $msg")
+            return 2u8
+        },
+    }
 
     let ca_bundles: Vec<CaBundleEntry> = try {
-        preload_ca_bundles(targets.view_of())?
+        preload_ca_bundles_for_config(cfg)?
     } catch {
         bs_scrape.ConfigError { msg } => {
             std.sys.Stdio.eprintln("bloodstream-scraper: TLS CA bundle error: $msg")
@@ -1455,6 +2542,125 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         },
     }
 
+    let start_now_ns: u64 = std.sys.Clock.now()
+    let start_wall_ns: i64 = std.sys.Clock.wall().ns
+    let worker_count: u64 = effective_scrape_worker_count(cfg.max_concurrent_scrapes)
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(
+        cfg.scrape_configs.len(),
+        worker_count,
+    )
+    let k8s_env_host: str = std.sys.Env.var_non_empty("KUBERNETES_SERVICE_HOST") ?? ""
+    let k8s_env_port: str = std.sys.Env.var_non_empty("KUBERNETES_SERVICE_PORT") ?? ""
+    let file_sd_states: Vec<FileSdPollState> = []
+    let file_sd_caches: Vec<bs_scrape.FileSdCache> = []
+    let http_sd_states: Vec<HttpSdPollState> = []
+    let k8s_sd_specs: Vec<K8sSdTaskSpec> = []
+
+    let ji: u64 = 0u64
+    while ji < cfg.scrape_configs.len() {
+        let job: bs_scrape.ScrapeJobConfig = cfg.scrape_configs[ji]
+        let static_groups: Vec<bs_scrape.DiscoveredGroup> = static_configs_to_groups(job)
+        let static_res: bs_scrape.ReconcileResult = mgr.update_job_source(
+            ji,
+            job,
+            "static",
+            static_groups.view_of(),
+            target_relabels[ji],
+            start_now_ns,
+            start_wall_ns,
+        )
+        if static_res.invalid_targets > 0u64 || static_res.limit_exceeded {
+            let err_detail: str = if !static_res.errors.is_empty() {
+                static_res.errors[0u64]
+            } else {
+                "invalid static target configuration"
+            }
+            std.sys.Stdio.eprintln("bloodstream-scraper: static target config error (job=${job.job_name}): $err_detail")
+            return 2u8
+        }
+
+        let fi: u64 = 0u64
+        while fi < job.file_sd_configs.len() {
+            let fsd: bs_scrape.FileSdConfig = job.file_sd_configs[fi]
+            let refresh_ms: u64 = if fsd.refresh_interval_ms == 0u64 {
+                bs_scrape.DEFAULT_FILE_SD_REFRESH_MS
+            } else {
+                fsd.refresh_interval_ms
+            }
+            let fsd_cache: bs_scrape.FileSdCache = bs_scrape.FileSdCache.new()
+            let fres: bs_scrape.FileSdResult = bs_scrape.discover_file_targets_cached(fsd, mut fsd_cache)
+            log_file_sd_errors(job.job_name, fi, fres.errors.view_of())
+            let rec: bs_scrape.ReconcileResult = mgr.update_job_source(
+                ji,
+                job,
+                "file:$fi",
+                fres.groups.view_of(),
+                target_relabels[ji],
+                start_now_ns,
+                start_wall_ns,
+            )
+            let ei: u64 = 0u64
+            while ei < rec.errors.len() {
+                std.sys.Stdio.eprintln("bloodstream-scraper: initial file_sd reconcile warning (job=${job.job_name}, index=$fi): ${rec.errors[ei]}")
+                ei += 1u64
+            }
+            let loaded_ok: bool = !rec.limit_exceeded
+            file_sd_caches.push(move fsd_cache)
+            file_sd_states.push(FileSdPollState {
+                job_idx: ji
+                file_idx: fi
+                last_fingerprint: fres.fingerprint
+                has_loaded: loaded_ok
+                next_poll_ns: std.u64.saturating_add(
+                    start_now_ns,
+                    std.u64.saturating_mul(refresh_ms, 1_000_000u64),
+                )
+            })
+            fi += 1u64
+        }
+
+        let hi: u64 = 0u64
+        while hi < job.http_sd_configs.len() {
+            http_sd_states.push(HttpSdPollState {
+                job_idx: ji
+                http_idx: hi
+                next_poll_ns: start_now_ns
+            })
+            hi += 1u64
+        }
+
+        let ki: u64 = 0u64
+        while ki < job.kubernetes_sd_configs.len() {
+            let ksd: bs_scrape.K8sSdConfig = job.kubernetes_sd_configs[ki]
+            if ksd.namespaces.is_empty() {
+                k8s_sd_specs.push(K8sSdTaskSpec {
+                    job_idx: ji
+                    k8s_idx: ki
+                    ns: ""
+                    source_key: "k8s:$ki:all"
+                    env_host: k8s_env_host.clone()
+                    env_port: k8s_env_port.clone()
+                })
+            } else {
+                let ni: u64 = 0u64
+                while ni < ksd.namespaces.len() {
+                    let ns: str = ksd.namespaces[ni].clone()
+                    k8s_sd_specs.push(K8sSdTaskSpec {
+                        job_idx: ji
+                        k8s_idx: ki
+                        ns: ns.clone()
+                        source_key: "k8s:$ki:$ns"
+                        env_host: k8s_env_host.clone()
+                        env_port: k8s_env_port.clone()
+                    })
+                    ni += 1u64
+                }
+            }
+            ki += 1u64
+        }
+        ji += 1u64
+    }
+
     let listener: std.os.Fd = try {
         http.listen_on(listen_ip, cfg.listen_port)?
     } catch {
@@ -1475,11 +2681,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
     }
 
     let ch_reactor_cfg: http.ClientReactorConfig = build_ch_reactor_config(cfg)
-    let target_count: u64 = targets.len()
-    let worker_count: u64 = std.num.min<u64>(
-        cfg.max_concurrent_scrapes,
-        std.num.max<u64>(target_count, 1u64),
-    )
+    let target_count: u64 = mgr.active_target_count()
 
     std.sys.Stdio.eprintln(
         "bloodstream-scraper: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} targets=$target_count scrape_workers=$worker_count flush_workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size}",
@@ -1498,8 +2700,14 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
             std.sync.Channel.new<EncodedTypedBatch>(pipe_cfg.queue_size)
         let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
 
-        let target_states: TargetStateStore = TargetStateStore.new(targets.view_of())
-        let registry: bs_scrape.TargetRegistry = bs_scrape.TargetRegistry.new(targets.view_of())
+        let file_sd_caches_ch: std.sync.Channel<Vec<bs_scrape.FileSdCache>> =
+            std.sync.Channel.new<Vec<bs_scrape.FileSdCache>>(1u64)
+        let file_sd_caches_sink: std.sync.Sink<Vec<bs_scrape.FileSdCache>> =
+            file_sd_caches_ch.sink()
+        let _ = file_sd_caches_sink.try_send(move file_sd_caches)
+        file_sd_caches_sink.close()
+
+        let pool: SharedPool = SharedPool.new(move mgr)
         let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
         sm.set_targets_active(target_count)
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(pipe_cfg.queue_size)
@@ -1509,17 +2717,19 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
 
         let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
-        let handler_registry: bs_scrape.TargetRegistry = registry.share()
+        let handler_pool: SharedPool = pool.share()
         let handler_sm: bs_scrape.ScraperMetrics = sm.share()
         let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
         let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
 
-        let sched_target_states: TargetStateStore = target_states.share()
-        let sched_registry: bs_scrape.TargetRegistry = registry.share()
+        let sched_pool: SharedPool = pool.share()
         let sched_sm: bs_scrape.ScraperMetrics = sm.share()
         let sched_pm: bs_pipeline.PipelineMetrics = pm.share()
         let sched_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
         let sched_stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+
+        let jobs_view: [bs_scrape.ScrapeJobConfig] = cfg.scrape_configs.view_of()
+        let ca_view: [CaBundleEntry] = ca_bundles.view_of()
 
         let sink_name: str = pipe_cfg.sink_name.clone()
         let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
@@ -1552,20 +2762,106 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
 
             let sched_task = fork {
                 run_scheduler(
-                    targets.view_of(),
-                    ca_bundles.view_of(),
+                    jobs_view,
+                    ca_view,
                     cfg.max_concurrent_scrapes,
                     sched_stop_flag,
                     sched_ingest_sink,
-                    sched_target_states,
-                    sched_registry,
+                    sched_pool,
                     sched_sm,
                     sched_pm,
                 )
             }
 
+            let discovery_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            if !file_sd_states.is_empty() {
+                let dt = fork {
+                    let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                    let d_pool: SharedPool = pool.share()
+                    let d_ingest: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
+                    let d_sm: bs_scrape.ScraperMetrics = sm.share()
+                    let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    let initial_caches: Vec<bs_scrape.FileSdCache> = match (try file_sd_caches_ch.recv()) {
+                        .Ok(c) => move c,
+                        .Err(_) => [],
+                    }
+                    run_file_sd_loop(
+                        jobs_view,
+                        file_sd_states.view_of(),
+                        move initial_caches,
+                        d_stop,
+                        d_pool,
+                        d_ingest,
+                        d_sm,
+                        d_pm,
+                    )
+                    std.sync.Shared.release_atomic<bool>(move d_stop)
+                    d_pool.close()
+                    d_ingest.release()
+                    d_sm.close()
+                    d_pm.close()
+                }
+                discovery_tasks.push(move dt)
+            }
+
+            // M10: Spawn one independent task per HTTP SD endpoint.
+            let http_states_view: [HttpSdPollState] = http_sd_states.view_of()
+            let http_i: u64 = 0u64
+            while http_i < http_states_view.len() {
+                let st_idx: u64 = http_i
+                let dt = fork {
+                    let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                    let d_pool: SharedPool = pool.share()
+                    let d_ingest: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
+                    let d_sm: bs_scrape.ScraperMetrics = sm.share()
+                    let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    let st: HttpSdPollState = http_states_view[st_idx]
+                    let job: bs_scrape.ScrapeJobConfig = jobs_view[st.job_idx]
+                    run_http_sd_task(
+                        st,
+                        job,
+                        ca_view,
+                        d_stop,
+                        d_pool,
+                        d_ingest,
+                        d_sm,
+                        d_pm,
+                    )
+                    std.sync.Shared.release_atomic<bool>(move d_stop)
+                    d_pool.close()
+                    d_ingest.release()
+                    d_sm.close()
+                    d_pm.close()
+                }
+                discovery_tasks.push(move dt)
+                http_i += 1u64
+            }
+
+            let k8s_specs_view: [K8sSdTaskSpec] = k8s_sd_specs.view_of()
+            let k8s_i: u64 = 0u64
+            while k8s_i < k8s_specs_view.len() {
+                let spec_idx: u64 = k8s_i
+                let dt = fork {
+                    let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                    let d_pool: SharedPool = pool.share()
+                    let d_ingest: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
+                    let d_sm: bs_scrape.ScraperMetrics = sm.share()
+                    let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    let spec: K8sSdTaskSpec = k8s_specs_view[spec_idx]
+                    let job: bs_scrape.ScrapeJobConfig = jobs_view[spec.job_idx]
+                    run_k8s_sd_task(spec, job, ca_view, d_stop, d_pool, d_ingest, d_sm, d_pm)
+                    std.sync.Shared.release_atomic<bool>(move d_stop)
+                    d_pool.close()
+                    d_ingest.release()
+                    d_sm.close()
+                    d_pm.close()
+                }
+                discovery_tasks.push(move dt)
+                k8s_i += 1u64
+            }
+
             let handler: ScraperHttpHandler = ScraperHttpHandler.new(
-                move handler_registry,
+                move handler_pool,
                 move handler_sm,
                 move handler_pm,
                 move handler_ready_flag,
@@ -1586,20 +2882,30 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
             }
 
             std.sys.Stdio.eprintln("bloodstream-scraper: shutting down, draining scrapers and pipeline...")
-            let shutdown_start_ns: u64 = std.sys.Clock.now()
-            let deadline_ns: u64 = std.u64.saturating_add(
-                shutdown_start_ns,
-                std.u64.saturating_mul(cfg.drain_ms, 1_000_000u64),
-            )
-            // Store drain deadline before stop_flag so workers observing stop_flag == true
-            // always observe the initialized deadline via Acquire/Release ordering.
             handler.set_ready(false)
-            std.sync.Shared.with(drain_deadline_ns, |a| { a.store(deadline_ns, std.sync.Ordering.Release) })
             std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
             handler.close()
 
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
+            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move discovery_tasks,
+                |move dt| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move dt)
+                },
+            )
             ingest_sink.close()
+
+            // H8: Start drain deadline AFTER discovery tasks and scrape workers stop so
+            // flush workers receive the full `cfg.drain_ms` budget to flush remaining batches.
+            let drain_start_ns: u64 = std.sys.Clock.now()
+            let deadline_ns: u64 = std.num.max<u64>(
+                std.u64.saturating_add(
+                    drain_start_ns,
+                    std.u64.saturating_mul(cfg.drain_ms, 1_000_000u64),
+                ),
+                1u64,
+            )
+            std.sync.Shared.with(drain_deadline_ns, |a| { a.store(deadline_ns, std.sync.Ordering.Release) })
 
             let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
 
@@ -1611,8 +2917,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
             )
         }
 
-        sched_target_states.close()
-        sched_registry.close()
+        sched_pool.close()
         sched_sm.close()
         sched_pm.close()
         sched_ingest_sink.release()
@@ -1621,13 +2926,14 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         batcher_pm.close()
         ingest_sink.release()
         flush_sink.release()
+        file_sd_caches_sink.release()
         std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+        std.sync.Channel.release<Vec<bs_scrape.FileSdCache>>(move file_sd_caches_ch)
         std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
         std.sync.Shared.release_atomic<bool>(move stop_flag)
         std.sync.Shared.release_atomic<bool>(move ready_flag)
-        target_states.close()
-        registry.close()
+        pool.close()
         sm.close()
         pm.close()
     }

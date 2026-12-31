@@ -80,3 +80,76 @@ scrape_configs:
         labels:
           env: "prod"
           cluster: "primary"
+
+  # --- Dynamic service discovery & relabeling examples (uncomment to enable) ---
+  #
+  # - job_name: "file-sd-example"
+  #   scrape_interval: 15s
+  #   file_sd_configs:
+  #     - files:
+  #         - "/etc/bloodstream/targets/*.json"
+  #         - "/etc/bloodstream/targets/*.yaml"
+  #       refresh_interval: 30s
+  #   relabel_configs:
+  #     - source_labels: ["__meta_filepath"]
+  #       regex: ".*/([^/]+)\\.(json|ya?ml)"
+  #       target_label: "sd_file"
+  #       replacement: "$1"
+  #       action: replace
+  #   metric_relabel_configs:
+  #     - source_labels: ["__name__"]
+  #       regex: "go_memstats_.*"
+  #       action: drop
+  #
+  # - job_name: "http-sd-example"
+  #   scrape_interval: 30s
+  #   http_sd_configs:
+  #     - url: "https://sd.example.com/v1/targets"
+  #       refresh_interval: 60s
+  #       timeout: 15s
+  #       # bearer_token_file: "/etc/bloodstream/secrets/http-sd.token"
+  #       # tls_config:
+  #       #   ca_file: "/etc/bloodstream/certs/ca.pem"
+  #       allow_private_ips: false
+  #       max_response_bytes: 16MiB
+  #
+  # - job_name: "kubernetes-pods"
+  #   scrape_interval: 15s
+  #   kubernetes_sd_configs:
+  #     - role: pod
+  #       # Leave api_server empty for in-cluster discovery using serviceaccount token & CA.
+  #       # api_server: "https://kubernetes.default.svc:443"
+  #       namespaces:
+  #         names:
+  #           - "default"
+  #           - "monitoring"
+  #       # label_selector: "app.kubernetes.io/part-of=backend"
+  #       # field_selector: "status.phase=Running"
+  #       watch_timeout_secs: 300
+  #       resync_interval: 5m
+  #       allow_private_ips: true
+  #   relabel_configs:
+  #     - source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+  #       regex: "true"
+  #       action: keep
+  #     - source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_path"]
+  #       regex: "(.+)"
+  #       target_label: "__metrics_path__"
+  #       replacement: "$1"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_pod_ip", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
+  #       separator: ":"
+  #       regex: "([^:]+):(\\d+)"
+  #       target_label: "__address__"
+  #       replacement: "$1:$2"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_namespace"]
+  #       target_label: "namespace"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_pod_name"]
+  #       target_label: "pod"
+  #       action: replace
+  #   metric_relabel_configs:
+  #     - source_labels: ["__name__"]
+  #       regex: "debug_.*"
+  #       action: drop

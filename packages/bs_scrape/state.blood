@@ -527,6 +527,217 @@ pub fn TargetScrapeState.emit_stale_all(
     emitted
 }
 
+priv fn st_extract_row_meta(
+    kind: bs_core.MetricTableKind,
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    is_monotonic: bool,
+    temporality: i32,
+) -> (u64, TrackedSeriesMeta) {
+    let (a_start, a_end): (u64, u64) = c.attr_range(row)
+    let (r_start, r_end): (u64, u64) = c.res_attr_range(row)
+    let attr_keys_slice: [u32] = c.attr_key_ids.view_of()[a_start..a_end]
+    let attr_vals_slice: [u32] = c.attr_val_ids.view_of()[a_start..a_end]
+    let fp: u64 = compute_series_fingerprint_ids(
+        kind,
+        pool,
+        c.metric_name_ids[row],
+        c.service_name_ids[row],
+        c.instance_ids[row],
+        attr_keys_slice,
+        attr_vals_slice,
+    )
+    let attrs: Vec<(str, str)> = Vec.with_capacity(a_end - a_start)
+    let ai: u64 = a_start
+    while ai < a_end {
+        attrs.push((pool.get_str(c.attr_key_ids[ai]), pool.get_str(c.attr_val_ids[ai])))
+        ai += 1u64
+    }
+    let res_attrs: Vec<(str, str)> = Vec.with_capacity(r_end - r_start)
+    let ri: u64 = r_start
+    while ri < r_end {
+        res_attrs.push((pool.get_str(c.res_attr_key_ids[ri]), pool.get_str(c.res_attr_val_ids[ri])))
+        ri += 1u64
+    }
+    let meta: TrackedSeriesMeta = TrackedSeriesMeta {
+        kind: kind
+        metric_name: pool.get_str(c.metric_name_ids[row])
+        description: pool.get_str(c.description_ids[row])
+        unit: pool.get_str(c.unit_ids[row])
+        service_name: pool.get_str(c.service_name_ids[row])
+        instance: pool.get_str(c.instance_ids[row])
+        attrs: attrs
+        res_attrs: res_attrs
+        is_monotonic: is_monotonic
+        temporality: temporality
+    }
+    (fp, meta)
+}
+
+/// Returns whether `fp` has already been observed during the current scrape cycle.
+pub fn TargetScrapeState.is_seen_this_scrape(st: TargetScrapeState, fp: u64) -> bool {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].seen_this_scrape
+        },
+        .None => false,
+    }
+}
+
+/// Returns whether `fp` already has a tracked cumulative count (`has_last_count == true`).
+pub fn TargetScrapeState.has_tracked_count(st: TargetScrapeState, fp: u64) -> bool {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].has_last_count
+        },
+        .None => false,
+    }
+}
+
+priv fn TargetScrapeState.st_entry_start_time_ns(st: TargetScrapeState, fp: u64) -> i64 {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].start_time_ns
+        },
+        .None => 0i64,
+    }
+}
+
+/// Applies stateful counter-reset tracking, `StartTimeUnix` resolution, and staleness
+/// emission for disappeared series across all post-relabel rows in `batch`.
+///
+/// Within-scrape duplicate fingerprints (e.g. produced when `labeldrop` collapses two
+/// series into the same post-relabel identity) reuse the first row's resolved
+/// `start_time_ns` and are not treated as counter resets.
+///
+/// Returns `(counter_resets, stale_markers)`.
+pub fn TargetScrapeState.reconcile_batch(
+    mut st: TargetScrapeState,
+    mut batch: bs_core.MetricBatch,
+    scrape_time_ns: i64,
+) -> (u64, u64) {
+    st.begin_scrape()
+    let resets: u64 = 0u64
+
+    let gi: u64 = 0u64
+    while gi < batch.gauges.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Gauge,
+            batch.strings,
+            batch.gauges.common,
+            gi,
+            false,
+            bs_core.TEMPORALITY_UNSPECIFIED,
+        )
+        if !st.is_seen_this_scrape(fp) {
+            st.observe_gauge(fp, meta)
+        }
+        gi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < batch.sums.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Sum,
+            batch.strings,
+            batch.sums.common,
+            ci,
+            batch.sums.is_monotonic[ci],
+            batch.sums.aggregation_temporality[ci],
+        )
+        if st.is_seen_this_scrape(fp) {
+            batch.sums.common.start_time_ns[ci] = st.st_entry_start_time_ns(fp)
+        } else {
+            let explicit_start: i64 = batch.sums.common.start_time_ns[ci]
+            let sample_ts: i64 = batch.sums.common.time_ns[ci]
+            let (start_ns, was_reset): (i64, bool) = st.observe_counter(
+                fp,
+                meta,
+                batch.sums.values[ci],
+                explicit_start,
+                sample_ts,
+            )
+            batch.sums.common.start_time_ns[ci] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    let hi: u64 = 0u64
+    while hi < batch.histograms.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Histogram,
+            batch.strings,
+            batch.histograms.common,
+            hi,
+            false,
+            batch.histograms.aggregation_temporality[hi],
+        )
+        if st.is_seen_this_scrape(fp) {
+            batch.histograms.common.start_time_ns[hi] = st.st_entry_start_time_ns(fp)
+        } else {
+            let explicit_start: i64 = batch.histograms.common.start_time_ns[hi]
+            let sample_ts: i64 = batch.histograms.common.time_ns[hi]
+            let (start_ns, was_reset): (i64, bool) = st.observe_cumulative_count(
+                fp,
+                meta,
+                batch.histograms.counts[hi],
+                explicit_start,
+                sample_ts,
+            )
+            batch.histograms.common.start_time_ns[hi] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        }
+        hi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < batch.summaries.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Summary,
+            batch.strings,
+            batch.summaries.common,
+            si,
+            false,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        if st.is_seen_this_scrape(fp) {
+            let resolved: i64 = st.st_entry_start_time_ns(fp)
+            if resolved > 0i64 {
+                batch.summaries.common.start_time_ns[si] = resolved
+            }
+        } else if batch.summaries.counts[si] > 0u64 || st.has_tracked_count(fp) {
+            let explicit_start: i64 = batch.summaries.common.start_time_ns[si]
+            let sample_ts: i64 = batch.summaries.common.time_ns[si]
+            let (start_ns, was_reset): (i64, bool) = st.observe_cumulative_count(
+                fp,
+                meta,
+                batch.summaries.counts[si],
+                explicit_start,
+                sample_ts,
+            )
+            batch.summaries.common.start_time_ns[si] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        } else {
+            st.observe_gauge(fp, meta)
+        }
+        si += 1u64
+    }
+
+    let stale_n: u64 = st.emit_stale_unseen(scrape_time_ns, mut batch)
+    (resets, stale_n)
+}
+
 priv fn TargetScrapeState.st_update_entry_meta(
     mut st: TargetScrapeState,
     idx: u64,

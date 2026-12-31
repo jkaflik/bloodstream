@@ -1,0 +1,762 @@
+/// Offline deterministic tests for `bs_scrape` Kubernetes List/Watch service discovery.
+namespace bs_scrape
+
+priv fn k8s_test_label_val(g: DiscoveredGroup, key: str) -> Option<str> {
+    for i in 0u64..g.labels.len() {
+        let (lk, lv): (str, str) = g.labels[i]
+        if lk == key {
+            return .Some(lv.clone())
+        }
+    }
+    .None
+}
+
+priv fn k8s_test_stub_route(
+    move matcher: http.StubMatch,
+    status: u16,
+    move body: Vec<u8>,
+    chunk_size: u64,
+) -> http.ClientStubConfig {
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "application/json") ?? ()
+    http.ClientStubConfig.empty()
+        .with_chunk_size(chunk_size)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            move matcher,
+            status,
+            move hdrs,
+            move body,
+        ))
+}
+
+test "k8s_sanitize_label_name and URL builders cover roles, namespaces, and encoding" {
+    assert k8s_sanitize_label_name("app.kubernetes.io/name") == "app_kubernetes_io_name"
+    assert k8s_sanitize_label_name("foo-bar/baz:1_Z") == "foo_bar_baz_1_Z"
+    assert k8s_sanitize_label_name("") == ""
+
+    // All 5 role list paths (cluster-scoped and namespaced)
+    assert k8s_build_list_url("https://k8s.local:6443/", K8sRole.Pod, "", "", "")
+        == "https://k8s.local:6443/api/v1/pods"
+    assert k8s_build_list_url("https://k8s.local:6443", K8sRole.Pod, "prod", "", "")
+        == "https://k8s.local:6443/api/v1/namespaces/prod/pods"
+    assert k8s_build_list_url("https://k8s.local:6443", K8sRole.Service, "prod", "", "")
+        == "https://k8s.local:6443/api/v1/namespaces/prod/services"
+    assert k8s_build_list_url("https://k8s.local:6443", K8sRole.Endpoints, "", "", "")
+        == "https://k8s.local:6443/api/v1/endpoints"
+    assert k8s_build_list_url("https://k8s.local:6443", K8sRole.EndpointSlice, "obs", "", "")
+        == "https://k8s.local:6443/apis/discovery.k8s.io/v1/namespaces/obs/endpointslices"
+    assert k8s_build_list_url("https://k8s.local:6443", K8sRole.Node, "ignored", "", "")
+        == "https://k8s.local:6443/api/v1/nodes"
+
+    // Encoded selectors
+    let list_url: str = k8s_build_list_url(
+        "https://k8s.local:6443",
+        K8sRole.Pod,
+        "monitoring",
+        "app=web,env in (prod)",
+        "spec.nodeName=node-1",
+    )
+    assert list_url == "https://k8s.local:6443/api/v1/namespaces/monitoring/pods?labelSelector=app%3Dweb%2Cenv%20in%20%28prod%29&fieldSelector=spec.nodeName%3Dnode-1"
+
+    // Watch params
+    let watch_url: str = k8s_build_watch_url(
+        "https://k8s.local:6443/",
+        K8sRole.EndpointSlice,
+        "monitoring",
+        "tier=api",
+        "metadata.name=svc-abc",
+        "42/rev",
+        120u64,
+    )
+    assert watch_url == "https://k8s.local:6443/apis/discovery.k8s.io/v1/namespaces/monitoring/endpointslices?watch=true&allowWatchBookmarks=true&timeoutSeconds=120&resourceVersion=42%2Frev&labelSelector=tier%3Dapi&fieldSelector=metadata.name%3Dsvc-abc"
+}
+
+test "k8s Pod list extraction handles ports, no ports, IPv6 bracketing, pending skip, and annotations" {
+    let payload: str = """
+        {
+          "metadata": { "resourceVersion": "101" },
+          "items": [
+            {
+              "metadata": {
+                "namespace": "default",
+                "name": "pending-pod",
+                "uid": "u0"
+              },
+              "status": { "phase": "Pending" }
+            },
+            {
+              "metadata": {
+                "namespace": "prod",
+                "name": "api-1",
+                "uid": "u1",
+                "labels": { "app.kubernetes.io/name": "api" },
+                "annotations": {
+                  "prometheus.io/scrape": "true",
+                  "kubectl.kubernetes.io/last-applied-configuration": "{\\\"huge\\\":true}"
+                }
+              },
+              "spec": {
+                "nodeName": "worker-a",
+                "containers": [
+                  {
+                    "name": "server",
+                    "ports": [
+                      { "name": "metrics", "containerPort": 9090, "protocol": "TCP" }
+                    ]
+                  }
+                ]
+              },
+              "status": {
+                "podIP": "fd00::10",
+                "phase": "Running",
+                "conditions": [
+                  { "type": "Initialized", "status": "True" },
+                  { "type": "Ready", "status": "True" }
+                ]
+              }
+            },
+            {
+              "metadata": {
+                "namespace": "alpha",
+                "name": "sidecarless",
+                "uid": "u2"
+              },
+              "spec": {
+                "nodeName": "worker-b",
+                "containers": [ { "name": "worker" } ]
+              },
+              "status": {
+                "podIP": "10.0.0.7",
+                "phase": "Running",
+                "conditions": [
+                  { "type": "Ready", "status": "False" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+
+    let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+    let count: u64 = cache.apply_list_json(payload)?
+    assert count == 2u64
+    assert cache.object_count() == 2u64
+    assert cache.resource_version() == "101"
+
+    let groups: Vec<DiscoveredGroup> = cache.snapshot_groups()
+    assert groups.len() == 2u64
+
+    // Sorted by key: "alpha/sidecarless" before "prod/api-1"
+    let g0: DiscoveredGroup = groups[0u64]
+    assert g0.targets == ["10.0.0.7"]
+    assert k8s_test_label_val(g0, "__meta_kubernetes_namespace") == .Some("alpha")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_name") == .Some("sidecarless")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_uid") == .Some("u2")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_ip") == .Some("10.0.0.7")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_node_name") == .Some("worker-b")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_phase") == .Some("Running")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_ready") == .Some("false")
+    assert k8s_test_label_val(g0, "__meta_kubernetes_pod_container_name") == .Some("worker")
+
+    let g1: DiscoveredGroup = groups[1u64]
+    assert g1.targets == ["[fd00::10]:9090"]
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_ready") == .Some("true")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_container_name") == .Some("server")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_container_port_name") == .Some("metrics")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_container_port_number") == .Some("9090")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_container_port_protocol") == .Some("TCP")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_label_app_kubernetes_io_name") == .Some("api")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_annotation_prometheus_io_scrape") == .Some("true")
+    assert k8s_test_label_val(g1, "__meta_kubernetes_pod_annotation_kubectl_kubernetes_io_last_applied_configuration") == .None
+
+    // Malformed list JSON must fail with Parse and preserve existing cache atomically.
+    let bad_res: Result<u64, ScrapeError> = try {
+        .Ok(cache.apply_list_json("{\"metadata\":{\"resourceVersion\":\"999\"},\"items\":[{bad}]}")?)
+    } catch {
+        err => .Err(err),
+    }
+    match bad_res {
+        .Err(err) => assert err.kind == ScrapeErrorKind.Parse,
+        .Ok(_) => assert false,
+    }
+    assert cache.object_count() == 2u64
+    assert cache.resource_version() == "101"
+}
+
+test "k8s Service, Endpoints, EndpointSlice, and Node list extraction emit exact meta labels" {
+    // Service
+    let svc_json: str = """
+        {
+          "metadata": { "resourceVersion": "201" },
+          "items": [{
+            "metadata": {
+              "namespace": "obs",
+              "name": "metrics-svc",
+              "labels": { "tier": "backend" },
+              "annotations": { "owner/team": "platform" }
+            },
+            "spec": {
+              "type": "ClusterIP",
+              "clusterIP": "10.96.0.5",
+              "ports": [{ "name": "http", "port": 8080, "protocol": "TCP" }]
+            }
+          }]
+        }
+        """
+    let svc_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Service)
+    assert svc_cache.apply_list_json(svc_json)? == 1u64
+    let sg: DiscoveredGroup = svc_cache.snapshot_groups()[0u64]
+    assert sg.targets == ["metrics-svc.obs.svc:8080"]
+    assert k8s_test_label_val(sg, "__meta_kubernetes_namespace") == .Some("obs")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_name") == .Some("metrics-svc")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_type") == .Some("ClusterIP")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_cluster_ip") == .Some("10.96.0.5")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_port_name") == .Some("http")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_port_number") == .Some("8080")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_port_protocol") == .Some("TCP")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_label_tier") == .Some("backend")
+    assert k8s_test_label_val(sg, "__meta_kubernetes_service_annotation_owner_team") == .Some("platform")
+
+    // Endpoints
+    let ep_json: str = """
+        {
+          "metadata": { "resourceVersion": "301" },
+          "items": [{
+            "metadata": {
+              "namespace": "obs",
+              "name": "metrics-ep",
+              "labels": { "app": "prom" }
+            },
+            "subsets": [{
+              "addresses": [{
+                "ip": "10.1.0.2",
+                "nodeName": "node-1",
+                "targetRef": { "kind": "Pod", "name": "pod-ready" }
+              }],
+              "notReadyAddresses": [{
+                "ip": "fd00::2",
+                "nodeName": "node-2",
+                "targetRef": { "kind": "Pod", "name": "pod-unready" }
+              }],
+              "ports": [{ "name": "metrics", "port": 9100, "protocol": "TCP" }]
+            }]
+          }]
+        }
+        """
+    let ep_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Endpoints)
+    assert ep_cache.apply_list_json(ep_json)? == 1u64
+    let ep_groups: Vec<DiscoveredGroup> = ep_cache.snapshot_groups()
+    assert ep_groups.len() == 2u64
+    let eg0: DiscoveredGroup = ep_groups[0u64]
+    assert eg0.targets == ["10.1.0.2:9100"]
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoints_name") == .Some("metrics-ep")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_ready") == .Some("true")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_port_name") == .Some("metrics")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_port_protocol") == .Some("TCP")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_node_name") == .Some("node-1")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_address_target_kind") == .Some("Pod")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoint_address_target_name") == .Some("pod-ready")
+    assert k8s_test_label_val(eg0, "__meta_kubernetes_endpoints_label_app") == .Some("prom")
+
+    let eg1: DiscoveredGroup = ep_groups[1u64]
+    assert eg1.targets == ["[fd00::2]:9100"]
+    assert k8s_test_label_val(eg1, "__meta_kubernetes_endpoint_ready") == .Some("false")
+    assert k8s_test_label_val(eg1, "__meta_kubernetes_endpoint_address_target_name") == .Some("pod-unready")
+
+    // EndpointSlice
+    let es_json: str = """
+        {
+          "metadata": { "resourceVersion": "401" },
+          "items": [{
+            "metadata": {
+              "namespace": "obs",
+              "name": "metrics-slice-1",
+              "labels": { "kubernetes.io/service-name": "metrics-svc" }
+            },
+            "addressType": "IPv6",
+            "endpoints": [
+              {
+                "addresses": ["fd00::42"],
+                "conditions": { "ready": true }
+              }
+            ],
+            "ports": [{ "name": "web", "port": 8443, "protocol": "TCP" }]
+          }]
+        }
+        """
+    let es_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.EndpointSlice)
+    assert es_cache.apply_list_json(es_json)? == 1u64
+    let esg: DiscoveredGroup = es_cache.snapshot_groups()[0u64]
+    assert esg.targets == ["[fd00::42]:8443"]
+    assert k8s_test_label_val(esg, "__meta_kubernetes_namespace") == .Some("obs")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_name") == .Some("metrics-slice-1")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_address_type") == .Some("IPv6")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_endpoint_conditions_ready") == .Some("true")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_port_name") == .Some("web")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_port") == .Some("8443")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_port_protocol") == .Some("TCP")
+    assert k8s_test_label_val(esg, "__meta_kubernetes_endpointslice_label_kubernetes_io_service_name") == .Some("metrics-svc")
+
+    // Node (explicit port and default 10250)
+    let node_json: str = """
+        {
+          "metadata": { "resourceVersion": "501" },
+          "items": [
+            {
+              "metadata": {
+                "name": "node-a",
+                "labels": { "node-role.kubernetes.io/worker": "" }
+              },
+              "status": {
+                "addresses": [
+                  { "type": "InternalIP", "address": "10.0.1.10" },
+                  { "type": "ExternalIP", "address": "203.0.113.10" },
+                  { "type": "Hostname", "address": "node-a.internal" }
+                ],
+                "daemonEndpoints": {
+                  "kubeletEndpoint": { "Port": 10255 }
+                }
+              }
+            },
+            {
+              "metadata": { "name": "node-b" },
+              "status": {
+                "addresses": [
+                  { "type": "InternalIP", "address": "fd00::99" }
+                ]
+              }
+            }
+          ]
+        }
+        """
+    let node_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Node)
+    assert node_cache.apply_list_json(node_json)? == 2u64
+    let node_groups: Vec<DiscoveredGroup> = node_cache.snapshot_groups()
+    assert node_groups.len() == 2u64
+
+    let ng0: DiscoveredGroup = node_groups[0u64]
+    assert ng0.targets == ["10.0.1.10:10255"]
+    assert k8s_test_label_val(ng0, "__meta_kubernetes_node_name") == .Some("node-a")
+    assert k8s_test_label_val(ng0, "__meta_kubernetes_node_address_InternalIP") == .Some("10.0.1.10")
+    assert k8s_test_label_val(ng0, "__meta_kubernetes_node_address_ExternalIP") == .Some("203.0.113.10")
+    assert k8s_test_label_val(ng0, "__meta_kubernetes_node_address_Hostname") == .Some("node-a.internal")
+    assert k8s_test_label_val(ng0, "__meta_kubernetes_node_label_node_role_kubernetes_io_worker") == .Some("")
+
+    let ng1: DiscoveredGroup = node_groups[1u64]
+    assert ng1.targets == ["[fd00::99]:10250"]
+    assert k8s_test_label_val(ng1, "__meta_kubernetes_node_name") == .Some("node-b")
+}
+
+test "k8s_watch_once streams 19-byte chunks through ADDED, MODIFIED, BOOKMARK, DELETED" {
+    let ndjson: str = ""
+    ndjson.push("{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"namespace\":\"prod\",\"name\":\"p1\",\"uid\":\"u1\",\"resourceVersion\":\"11\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.1\",\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"False\"}]}}}\n")
+    ndjson.push("{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"namespace\":\"prod\",\"name\":\"p1\",\"uid\":\"u1\",\"resourceVersion\":\"12\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.1\",\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}}\n")
+    ndjson.push("{\"type\":\"BOOKMARK\",\"object\":{\"metadata\":{\"resourceVersion\":\"15\"}}}\n")
+    ndjson.push("{\"type\":\"DELETED\",\"object\":{\"metadata\":{\"namespace\":\"prod\",\"name\":\"p1\",\"resourceVersion\":\"16\"}}}\n")
+
+    let stub_cfg: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/namespaces/prod/pods" },
+        200u16,
+        std.bytes.of_str(ndjson),
+        19u64,
+    )
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok-watch"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig {
+            role: K8sRole.Pod
+            api_server: "https://k8s.local:6443"
+            watch_timeout_secs: 60u64
+        }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let callback_counts: Vec<u64> = []
+        let ready_states: Vec<str> = []
+        let seen_mono: Vec<u64> = []
+        let seen_wall: Vec<i64> = []
+
+        let outcome: K8sWatchOutcome = k8s_watch_once(
+            conn,
+            cfg,
+            "prod",
+            mut cache,
+            |snap: [DiscoveredGroup], mono_ns: u64, wall_ns: i64| {
+                callback_counts.push(snap.len)
+                seen_mono.push(mono_ns)
+                seen_wall.push(wall_ns)
+                if snap.len > 0u64 {
+                    match k8s_test_label_val(snap[0u64], "__meta_kubernetes_pod_ready") {
+                        .Some(r) => ready_states.push(r),
+                        .None => ready_states.push("missing"),
+                    }
+                }
+            },
+        )?
+
+        assert outcome == K8sWatchOutcome.Eof { events: 4u64, changes: 3u64 }
+        assert callback_counts == [1u64, 1u64, 0u64]
+        assert ready_states == ["false", "true"]
+        assert seen_mono.len() == 3u64
+        assert seen_mono[0u64] > 0u64
+        assert seen_wall[0u64] > 0i64
+        assert cache.object_count() == 0u64
+        assert cache.resource_version() == "16"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer tok-watch")
+        assert reqs[0u64].url.contains("watch=true")
+        assert reqs[0u64].url.contains("allowWatchBookmarks=true")
+        assert reqs[0u64].url.contains("timeoutSeconds=60")
+    }
+}
+
+test "k8s_watch_once returns RelistRequired on HTTP 410 and in-band ERROR 410" {
+    // 1. HTTP 410 status
+    let cfg_http_410: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        410u16,
+        std.bytes.of_str("{\"kind\":\"Status\",\"code\":410}"),
+        16u64,
+    )
+    provide { http.Client.Stub(move cfg_http_410), std.sys.Clock.Test } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let outcome: K8sWatchOutcome = k8s_watch_once(conn, cfg, "", mut cache, |_s: [DiscoveredGroup], _m: u64, _w: i64| {})?
+        assert outcome == K8sWatchOutcome.RelistRequired
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // 2. In-band ERROR code 410 event
+    let err_line: str = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"status\":\"Failure\",\"code\":410,\"reason\":\"Expired\"}}\n"
+    let cfg_inband_410: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        200u16,
+        std.bytes.of_str(err_line),
+        13u64,
+    )
+    provide { http.Client.Stub(move cfg_inband_410), std.sys.Clock.Test } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let outcome: K8sWatchOutcome = k8s_watch_once(conn, cfg, "", mut cache, |_s: [DiscoveredGroup], _m: u64, _w: i64| {})?
+        assert outcome == K8sWatchOutcome.RelistRequired
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "k8s_list_once fetches list with bearer auth and closes body handle on errors" {
+    let body_ok: str = """
+        {"metadata":{"resourceVersion":"77"},"items":[{"metadata":{"namespace":"default","name":"web","uid":"w1"},"spec":{"containers":[{"name":"web","ports":[{"containerPort":80,"protocol":"TCP"}]}]},"status":{"podIP":"10.2.0.5","phase":"Running"}}]}
+        """
+    let cfg_ok: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        200u16,
+        std.bytes.of_str(body_ok),
+        17u64,
+    )
+    provide { http.Client.Stub(move cfg_ok) } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "list-tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let n: u64 = k8s_list_once(conn, cfg, "", mut cache)?
+        assert n == 1u64
+        assert cache.resource_version() == "77"
+        assert cache.snapshot_groups()[0u64].targets == ["10.2.0.5:80"]
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer list-tok")
+    }
+
+    let cfg_err: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        403u16,
+        std.bytes.of_str("forbidden"),
+        8u64,
+    )
+    provide { http.Client.Stub(move cfg_err) } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: ""
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let res: Result<u64, ScrapeError> = try {
+            .Ok(k8s_list_once(conn, cfg, "", mut cache)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 403u16
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "k8s_resolve_connection resolves in-cluster SimFs token and explicit overrides" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/var/run/secrets/kubernetes.io/serviceaccount")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.Fs.write(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            std.bytes.of_str("  in-cluster-jwt\n"),
+        )?
+        std.sys.Fs.write(
+            "/etc/custom-token",
+            std.bytes.of_str("override-tok\n"),
+        )?
+
+        // 1. In-cluster with IPv6 host
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_HOST", "fd00::1")
+        std.sys.Env.Test.set("KUBERNETES_SERVICE_PORT", "6443")
+        let in_cluster: K8sResolvedConn = k8s_resolve_connection(K8sSdConfig {})?
+        assert in_cluster.api_server == "https://[fd00::1]:6443"
+        assert in_cluster.bearer_token == "in-cluster-jwt"
+        assert in_cluster.ca_file == "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+        // 2. Explicit API server + token file + custom CA
+        let explicit_file: K8sResolvedConn = k8s_resolve_connection(K8sSdConfig {
+            api_server: "https://api.example.com:6443/"
+            bearer_token_file: "/etc/custom-token"
+            tls_config: TlsClientConfig { ca_file: "/etc/ca.pem" }
+        })?
+        assert explicit_file.api_server == "https://api.example.com:6443"
+        assert explicit_file.bearer_token == "override-tok"
+        assert explicit_file.ca_file == "/etc/ca.pem"
+
+        // 3. Explicit API server + inline bearer token (no CA fallback)
+        let explicit_tok: K8sResolvedConn = k8s_resolve_connection(K8sSdConfig {
+            api_server: "http://127.0.0.1:8080"
+            bearer_token: "inline-tok"
+        })?
+        assert explicit_tok.api_server == "http://127.0.0.1:8080"
+        assert explicit_tok.bearer_token == "inline-tok"
+        assert explicit_tok.ca_file == ""
+    }
+}
+
+test "k8s m3 fixes: token refresh, non-410 watch ERROR, unchanged skip, pagination, svc meta, pod/es/node" {
+    // H3: k8s_resolve_connection_with_env + k8s_refresh_token
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/var/run/secrets/kubernetes.io/serviceaccount")?
+        std.sys.Fs.write(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            std.bytes.of_str("tok-v1\n"),
+        )?
+        let in_cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod }
+        let c1: K8sResolvedConn = k8s_resolve_connection_with_env(in_cfg, "10.96.0.1", "443")?
+        assert c1.api_server == "https://10.96.0.1:443"
+        assert c1.bearer_token == "tok-v1"
+        std.sys.Fs.write(
+            "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            std.bytes.of_str("tok-v2\n"),
+        )?
+        let c2: K8sResolvedConn = k8s_refresh_token(in_cfg, c1)?
+        assert c2.bearer_token == "tok-v2"
+    }
+
+    // H7: non-410 ERROR watch event returns K8sWatchOutcome.Error and closes BodyHandle
+    let err_500: str = "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"code\":500,\"reason\":\"InternalError\",\"message\":\"etcd timeout\"}}\n"
+    let cfg_500: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        200u16,
+        std.bytes.of_str(err_500),
+        16u64,
+    )
+    provide { http.Client.Stub(move cfg_500), std.sys.Clock.Test } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let outcome: K8sWatchOutcome = k8s_watch_once(conn, cfg, "", mut cache, |_s: [DiscoveredGroup], _m: u64, _w: i64| {})?
+        match outcome {
+            K8sWatchOutcome.Error { msg } => assert msg.contains("etcd timeout"),
+            _ => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // M2: unchanged MODIFIED watch event skips on_change while updating resourceVersion
+    let ndjson_unchanged: str = ""
+    ndjson_unchanged.push("{\"type\":\"ADDED\",\"object\":{\"metadata\":{\"namespace\":\"prod\",\"name\":\"p1\",\"uid\":\"u1\",\"resourceVersion\":\"10\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.1\",\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}}\n")
+    ndjson_unchanged.push("{\"type\":\"MODIFIED\",\"object\":{\"metadata\":{\"namespace\":\"prod\",\"name\":\"p1\",\"uid\":\"u1\",\"resourceVersion\":\"11\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.1\",\"phase\":\"Running\",\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\"}]}}}\n")
+    let cfg_unchanged: http.ClientStubConfig = k8s_test_stub_route(
+        http.StubMatch.Exact { path: "/api/v1/pods" },
+        200u16,
+        std.bytes.of_str(ndjson_unchanged),
+        32u64,
+    )
+    provide { http.Client.Stub(move cfg_unchanged), std.sys.Clock.Test } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        let calls: u64 = 0u64
+        let outcome: K8sWatchOutcome = k8s_watch_once(
+            conn,
+            cfg,
+            "",
+            mut cache,
+            |_s: [DiscoveredGroup], _m: u64, _w: i64| {
+                calls += 1u64
+            },
+        )?
+        assert outcome == K8sWatchOutcome.Eof { events: 2u64, changes: 1u64 }
+        assert calls == 1u64
+        assert cache.resource_version() == "11"
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // M3: multi-page continue list pagination
+    let h_page: http.ClientHeaders = http.ClientHeaders.new()
+    h_page.set("Content-Type", "application/json") ?? ()
+    let h_page2: http.ClientHeaders = http.ClientHeaders.new()
+    h_page2.set("Content-Type", "application/json") ?? ()
+    let page1: str = "{\"metadata\":{\"resourceVersion\":\"200\",\"continue\":\"tok/2\"},\"items\":[{\"metadata\":{\"namespace\":\"default\",\"name\":\"p1\",\"uid\":\"u1\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.1\",\"phase\":\"Running\"}}]}"
+    let page2: str = "{\"metadata\":{\"resourceVersion\":\"201\"},\"items\":[{\"metadata\":{\"namespace\":\"default\",\"name\":\"p2\",\"uid\":\"u2\"},\"spec\":{\"containers\":[{\"name\":\"app\",\"ports\":[{\"containerPort\":8080,\"protocol\":\"TCP\"}]}]},\"status\":{\"podIP\":\"10.0.0.2\",\"phase\":\"Running\"}}]}"
+    let cfg_paged: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(64u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Target { target: "/api/v1/pods?limit=500" },
+            200u16,
+            move h_page,
+            std.bytes.of_str(page1),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Target { target: "/api/v1/pods?limit=500&continue=tok%2F2" },
+            200u16,
+            move h_page2,
+            std.bytes.of_str(page2),
+        ))
+    provide { http.Client.Stub(move cfg_paged) } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let cfg: K8sSdConfig = K8sSdConfig { role: K8sRole.Pod, api_server: "https://k8s.local:6443" }
+        let cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+        assert k8s_list_once(conn, cfg, "", mut cache)? == 2u64
+        assert cache.resource_version() == "200"
+        assert http.ClientStubCtrl.requests().len() == 2u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // H9: Endpoints + EndpointSlice enriched with Service labels & annotations (and L3 missing ready -> "true")
+    let h_svc: http.ClientHeaders = http.ClientHeaders.new()
+    h_svc.set("Content-Type", "application/json") ?? ()
+    let h_ep: http.ClientHeaders = http.ClientHeaders.new()
+    h_ep.set("Content-Type", "application/json") ?? ()
+    let h_es: http.ClientHeaders = http.ClientHeaders.new()
+    h_es.set("Content-Type", "application/json") ?? ()
+    let svcs_json: str = "{\"metadata\":{\"resourceVersion\":\"10\"},\"items\":[{\"metadata\":{\"namespace\":\"obs\",\"name\":\"api-svc\",\"labels\":{\"team\":\"core\"},\"annotations\":{\"prometheus.io/scrape\":\"true\"}}}]}"
+    let eps_json: str = "{\"metadata\":{\"resourceVersion\":\"11\"},\"items\":[{\"metadata\":{\"namespace\":\"obs\",\"name\":\"api-svc\"},\"subsets\":[{\"addresses\":[{\"ip\":\"10.5.0.1\"}],\"ports\":[{\"name\":\"metrics\",\"port\":9100,\"protocol\":\"TCP\"}]}]}]}"
+    let es_json: str = "{\"metadata\":{\"resourceVersion\":\"12\"},\"items\":[{\"metadata\":{\"namespace\":\"obs\",\"name\":\"api-slice-1\",\"labels\":{\"kubernetes.io/service-name\":\"api-svc\"}},\"addressType\":\"IPv4\",\"endpoints\":[{\"addresses\":[\"10.5.0.2\"]},{\"addresses\":[\"10.5.0.3\"],\"conditions\":{\"ready\":null}}],\"ports\":[{\"name\":\"metrics\",\"port\":9100,\"protocol\":\"TCP\"}]}]}"
+    let cfg_join: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(64u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/v1/namespaces/obs/services" },
+            200u16,
+            move h_svc,
+            std.bytes.of_str(svcs_json),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/v1/namespaces/obs/endpoints" },
+            200u16,
+            move h_ep,
+            std.bytes.of_str(eps_json),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/apis/discovery.k8s.io/v1/namespaces/obs/endpointslices" },
+            200u16,
+            move h_es,
+            std.bytes.of_str(es_json),
+        ))
+    provide { http.Client.Stub(move cfg_join) } {
+        let conn: K8sResolvedConn = K8sResolvedConn {
+            api_server: "https://k8s.local:6443"
+            bearer_token: "tok"
+            ca_file: ""
+        }
+        let ep_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Endpoints)
+        assert k8s_list_once(
+            conn,
+            K8sSdConfig { role: K8sRole.Endpoints, api_server: "https://k8s.local:6443" },
+            "obs",
+            mut ep_cache,
+        )? == 1u64
+        let eg: DiscoveredGroup = ep_cache.snapshot_groups()[0u64]
+        assert k8s_test_label_val(eg, "__meta_kubernetes_service_name") == .Some("api-svc")
+        assert k8s_test_label_val(eg, "__meta_kubernetes_service_label_team") == .Some("core")
+        assert k8s_test_label_val(eg, "__meta_kubernetes_service_annotation_prometheus_io_scrape") == .Some("true")
+
+        let es_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.EndpointSlice)
+        assert k8s_list_once(
+            conn,
+            K8sSdConfig { role: K8sRole.EndpointSlice, api_server: "https://k8s.local:6443" },
+            "obs",
+            mut es_cache,
+        )? == 1u64
+        let es_groups: Vec<DiscoveredGroup> = es_cache.snapshot_groups()
+        assert es_groups.len() == 2u64
+        assert k8s_test_label_val(es_groups[0u64], "__meta_kubernetes_service_annotation_prometheus_io_scrape") == .Some("true")
+        assert k8s_test_label_val(es_groups[0u64], "__meta_kubernetes_endpointslice_endpoint_conditions_ready") == .Some("true")
+        assert k8s_test_label_val(es_groups[1u64], "__meta_kubernetes_endpointslice_endpoint_conditions_ready") == .Some("true")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    // M11: mixed port + portless pod containers emit both ip:port and bare ip with container names
+    let mixed_pod_json: str = "{\"metadata\":{\"resourceVersion\":\"50\"},\"items\":[{\"metadata\":{\"namespace\":\"ns\",\"name\":\"mixed\",\"uid\":\"u5\"},\"spec\":{\"containers\":[{\"name\":\"web\",\"ports\":[{\"name\":\"http\",\"containerPort\":8080,\"protocol\":\"TCP\"}]},{\"name\":\"helper\"}]},\"status\":{\"podIP\":\"10.8.0.1\",\"phase\":\"Running\"}}]}"
+    let pod_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Pod)
+    assert pod_cache.apply_list_json(mixed_pod_json)? == 1u64
+    let pod_groups: Vec<DiscoveredGroup> = pod_cache.snapshot_groups()
+    assert pod_groups.len() == 2u64
+    assert pod_groups[0u64].targets == ["10.8.0.1:8080"]
+    assert k8s_test_label_val(pod_groups[0u64], "__meta_kubernetes_pod_container_name") == .Some("web")
+    assert pod_groups[1u64].targets == ["10.8.0.1"]
+    assert k8s_test_label_val(pod_groups[1u64], "__meta_kubernetes_pod_container_name") == .Some("helper")
+
+    // L4: Node without InternalIP falls back ExternalIP -> Hostname and sets instance label
+    let node_fb_json: str = "{\"metadata\":{\"resourceVersion\":\"60\"},\"items\":[{\"metadata\":{\"name\":\"ext-node\"},\"status\":{\"addresses\":[{\"type\":\"ExternalIP\",\"address\":\"203.0.113.5\"},{\"type\":\"Hostname\",\"address\":\"ext.local\"}]}},{\"metadata\":{\"name\":\"host-node\"},\"status\":{\"addresses\":[{\"type\":\"Hostname\",\"address\":\"host.local\"}]}}]}"
+    let node_cache: K8sDiscoveryCache = K8sDiscoveryCache.new(K8sRole.Node)
+    assert node_cache.apply_list_json(node_fb_json)? == 2u64
+    let ngs: Vec<DiscoveredGroup> = node_cache.snapshot_groups()
+    assert ngs[0u64].targets == ["203.0.113.5:10250"]
+    assert k8s_test_label_val(ngs[0u64], "instance") == .Some("ext-node")
+    assert ngs[1u64].targets == ["host.local:10250"]
+    assert k8s_test_label_val(ngs[1u64], "instance") == .Some("host-node")
+}

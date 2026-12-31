@@ -193,17 +193,17 @@ priv fn yaml_opt_seq(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yam
 priv fn yaml_is_unsupported_prom_key(key: str) -> bool {
     key == "authorization"
         || key == "params"
-        || key == "relabel_configs"
-        || key == "metric_relabel_configs"
-        || key == "file_sd_configs"
-        || key == "http_sd_configs"
-        || key == "kubernetes_sd_configs"
         || key == "remote_write"
         || key == "oauth2"
         || key == "proxy_url"
         || key == "follow_redirects"
         || key == "scrape_protocols"
         || key == "external_labels"
+        || key == "consul_sd_configs"
+        || key == "dns_sd_configs"
+        || key == "ec2_sd_configs"
+        || key == "azure_sd_configs"
+        || key == "gce_sd_configs"
 }
 
 priv fn yaml_key_in_list(key: str, allowed: [str]) -> bool {
@@ -390,6 +390,166 @@ priv fn yaml_parse_static_group(doc: yaml.Doc, map_id: yaml.NodeId, section: str
     group
 }
 
+priv fn yaml_parse_str_seq(doc: yaml.Doc, seq_id: yaml.NodeId, ctx: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, ctx)?
+        out.push(yaml_scalar_as_str(doc, elem_id, ctx)?)
+        cur_opt = next_opt
+    }
+    out
+}
+
+/// Parses `regex` inside a relabel rule. Accepts plain YAML booleans (`"true"`/`"false"`) and
+/// integers converted to decimal strings so common Prometheus expressions like `regex: true`
+/// or `regex: 9090` do not fail type checking.
+priv fn yaml_relabel_regex(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> Option<str> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, "regex")? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid) {
+            fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+        }
+        if doc.as_bool(vid) is .Some(b) {
+            return .Some(if b { "true" } else { "false" })
+        }
+        if doc.as_u64(vid) is .Some(u) {
+            let s: str = ""
+            std.text.push_u64(mut s, u)
+            return .Some(s)
+        }
+        if doc.as_i64(vid) is .Some(n) {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            return .Some(s)
+        }
+        if doc.as_f64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => .Some(s),
+        .None => fail ConfigError { msg: "YAML option `$section.regex` must be a valid UTF-8 string" },
+    }
+}
+
+priv fn yaml_parse_relabel_rule(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> RelabelConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        ["source_labels", "separator", "target_label", "regex", "modulus", "replacement", "action"],
+    )?
+    let rule: RelabelConfig = RelabelConfig.default()
+    if yaml_opt_seq(doc, map_id, "source_labels")? is .Some(seq_id) {
+        rule.source_labels = yaml_parse_str_seq(doc, seq_id, "$section.source_labels[]")?
+    }
+    if yaml_str(doc, map_id, "separator")? is .Some(v) { rule.separator = v }
+    if yaml_str(doc, map_id, "target_label")? is .Some(v) { rule.target_label = v }
+    if yaml_relabel_regex(doc, map_id, section)? is .Some(v) { rule.regex = v }
+    if yaml_u64(doc, map_id, "modulus")? is .Some(v) { rule.modulus = v }
+    if yaml_str(doc, map_id, "replacement")? is .Some(v) { rule.replacement = v }
+    if yaml_str(doc, map_id, "action")? is .Some(v) { rule.action = parse_relabel_action(v)? }
+    rule
+}
+
+priv fn yaml_parse_file_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> FileSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(doc, map_id, section, ["files", "refresh_interval"])?
+    let fsd: FileSdConfig = FileSdConfig {}
+    if yaml_opt_seq(doc, map_id, "files")? is .Some(seq_id) {
+        fsd.files = yaml_parse_str_seq(doc, seq_id, "$section.files[]")?
+    }
+    if yaml_duration_ms(doc, map_id, "refresh_interval")? is .Some(v) { fsd.refresh_interval_ms = v }
+    fsd
+}
+
+priv fn yaml_parse_http_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> HttpSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        [
+            "url",
+            "refresh_interval",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "max_response_bytes",
+        ],
+    )?
+    let hsd: HttpSdConfig = HttpSdConfig {}
+    if yaml_str(doc, map_id, "url")? is .Some(v) { hsd.url = v }
+    if yaml_duration_ms(doc, map_id, "refresh_interval")? is .Some(v) { hsd.refresh_interval_ms = v }
+    if yaml_duration_ms(doc, map_id, "timeout")? is .Some(v) { hsd.timeout_ms = v }
+    if yaml_str(doc, map_id, "bearer_token")? is .Some(v) { hsd.bearer_token = v }
+    if yaml_str(doc, map_id, "bearer_token_file")? is .Some(v) { hsd.bearer_token_file = v }
+    if yaml_opt_map(doc, map_id, "basic_auth")? is .Some(ba_id) {
+        hsd.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "$section.basic_auth")?)
+    }
+    if yaml_opt_map(doc, map_id, "tls_config")? is .Some(tls_id) {
+        hsd.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_bool(doc, map_id, "allow_private_ips")? is .Some(v) { hsd.allow_private_ips = v }
+    if yaml_size_bytes(doc, map_id, "max_response_bytes")? is .Some(v) { hsd.max_response_bytes = v }
+    hsd
+}
+
+priv fn yaml_parse_k8s_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> K8sSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        [
+            "role",
+            "api_server",
+            "namespaces",
+            "label_selector",
+            "field_selector",
+            "bearer_token",
+            "bearer_token_file",
+            "tls_config",
+            "watch_timeout_secs",
+            "resync_interval",
+            "allow_private_ips",
+        ],
+    )?
+    let ksd: K8sSdConfig = K8sSdConfig {}
+    if yaml_str(doc, map_id, "role")? is .Some(v) { ksd.role = parse_k8s_role(v)? }
+    if yaml_str(doc, map_id, "api_server")? is .Some(v) { ksd.api_server = v }
+    if yaml_get_resolved(doc, map_id, "namespaces")? is .Some(ns_id) {
+        if !doc.is_null(ns_id) {
+            if doc.kind(ns_id) == .Seq {
+                ksd.namespaces = yaml_parse_str_seq(doc, ns_id, "$section.namespaces[]")?
+            } else if doc.kind(ns_id) == .Map {
+                yaml_check_allowed_keys(doc, ns_id, "$section.namespaces", ["names"])?
+                if yaml_opt_seq(doc, ns_id, "names")? is .Some(names_seq) {
+                    ksd.namespaces = yaml_parse_str_seq(doc, names_seq, "$section.namespaces.names[]")?
+                }
+            } else {
+                fail ConfigError { msg: "YAML option `$section.namespaces` must be a sequence or a mapping with `names`" }
+            }
+        }
+    }
+    if yaml_str(doc, map_id, "label_selector")? is .Some(v) { ksd.label_selector = v }
+    if yaml_str(doc, map_id, "field_selector")? is .Some(v) { ksd.field_selector = v }
+    if yaml_str(doc, map_id, "bearer_token")? is .Some(v) { ksd.bearer_token = v }
+    if yaml_str(doc, map_id, "bearer_token_file")? is .Some(v) { ksd.bearer_token_file = v }
+    if yaml_opt_map(doc, map_id, "tls_config")? is .Some(tls_id) {
+        ksd.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_u64(doc, map_id, "watch_timeout_secs")? is .Some(v) { ksd.watch_timeout_secs = v }
+    if yaml_duration_ms(doc, map_id, "resync_interval")? is .Some(v) { ksd.resync_interval_ms = v }
+    if yaml_bool(doc, map_id, "allow_private_ips")? is .Some(v) { ksd.allow_private_ips = v }
+    ksd
+}
+
 priv fn yaml_parse_job(
     doc: yaml.Doc,
     map_id: yaml.NodeId,
@@ -419,6 +579,11 @@ priv fn yaml_parse_job(
             "basic_auth",
             "tls_config",
             "static_configs",
+            "file_sd_configs",
+            "http_sd_configs",
+            "kubernetes_sd_configs",
+            "relabel_configs",
+            "metric_relabel_configs",
         ],
     )?
     let .Some(job_name) = yaml_str(doc, map_id, "job_name")? else {
@@ -466,6 +631,76 @@ priv fn yaml_parse_job(
             }
             job.static_configs.push(yaml_parse_static_group(doc, elem_id, "$section.static_configs[$si]")?)
             si += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "file_sd_configs")? is .Some(fsd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(fsd_seq)
+        let fi: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(fsd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.file_sd_configs[$fi]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.file_sd_configs[$fi]` must be a mapping" }
+            }
+            job.file_sd_configs.push(yaml_parse_file_sd(doc, elem_id, "$section.file_sd_configs[$fi]")?)
+            fi += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "http_sd_configs")? is .Some(hsd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(hsd_seq)
+        let hi: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(hsd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.http_sd_configs[$hi]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.http_sd_configs[$hi]` must be a mapping" }
+            }
+            job.http_sd_configs.push(yaml_parse_http_sd(doc, elem_id, "$section.http_sd_configs[$hi]")?)
+            hi += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "kubernetes_sd_configs")? is .Some(ksd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(ksd_seq)
+        let ki: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(ksd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.kubernetes_sd_configs[$ki]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.kubernetes_sd_configs[$ki]` must be a mapping" }
+            }
+            job.kubernetes_sd_configs.push(yaml_parse_k8s_sd(doc, elem_id, "$section.kubernetes_sd_configs[$ki]")?)
+            ki += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "relabel_configs")? is .Some(rc_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(rc_seq)
+        let ri: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(rc_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.relabel_configs[$ri]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.relabel_configs[$ri]` must be a mapping" }
+            }
+            job.relabel_configs.push(yaml_parse_relabel_rule(doc, elem_id, "$section.relabel_configs[$ri]")?)
+            ri += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "metric_relabel_configs")? is .Some(mrc_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(mrc_seq)
+        let mri: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(mrc_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.metric_relabel_configs[$mri]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.metric_relabel_configs[$mri]` must be a mapping" }
+            }
+            job.metric_relabel_configs.push(yaml_parse_relabel_rule(doc, elem_id, "$section.metric_relabel_configs[$mri]")?)
+            mri += 1u64
             cur_opt = next_opt
         }
     }

@@ -47,9 +47,18 @@ test "ScraperHttpHandler.dispatch serves healthz, readyz, metrics, targets, 404,
     let targets: Vec<bs_scrape.ScrapeTarget> = [
         make_test_target("node-exporter", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics"),
     ]
-    let registry: bs_scrape.TargetRegistry = bs_scrape.TargetRegistry.new(targets.view_of())
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let _ = mgr.reconcile_job_targets(
+        0u64,
+        "node-exporter",
+        targets.view_of(),
+        0u64,
+        0u64,
+        1_700_000_000_000_000_000i64,
+    )
+    let pool: SharedPool = SharedPool.new(move mgr)
     let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
-    sm.set_targets_active(targets.len())
+    sm.set_targets_active(pool.active_target_count())
     let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
 
     let stats: bs_scrape.ScrapeStats = bs_scrape.ScrapeStats {
@@ -59,13 +68,30 @@ test "ScraperHttpHandler.dispatch serves healthz, readyz, metrics, targets, 404,
         decoded_bytes: 1_024u64
         ..bs_scrape.ScrapeStats.empty()
     }
-    registry.record_success(0u64, 1_700_000_000_000_000_000i64, 0.025f64, stats)
+    let dispatched: Vec<bs_scrape.DispatchedScrape> = pool.dispatch_due(60_000_000_000u64)
+    assert dispatched.len() == 1u64
+    std.Vec.drain_with<bs_scrape.DispatchedScrape>(
+        move dispatched,
+        |move item| {
+            let bs_scrape.DispatchedScrape { target_id, state, .. } = move item
+            let removed = pool.complete_scrape(
+                target_id,
+                move state,
+                true,
+                1_700_000_000_000_000_000i64,
+                0.025f64,
+                stats,
+                "",
+            )
+            assert removed is .None
+        },
+    )
     sm.record_success("node-exporter", 0.025f64, stats)
 
     let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
     let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
     let handler: ScraperHttpHandler = ScraperHttpHandler.new(
-        move registry,
+        move pool,
         move sm,
         move pm,
         move handler_ready_flag,
@@ -446,19 +472,37 @@ test "run_encoded_batcher emits encoded items for all 5 typed metric tables" {
     }
 }
 
-test "run_encoded_batcher emits empty None-compressed items for noop sink and TargetStateStore swaps cleanly" {
+test "run_encoded_batcher emits empty None-compressed items for noop sink and SharedPool swaps cleanly" {
     let target_zero: bs_scrape.ScrapeTarget = bs_scrape.ScrapeTarget {
         sample_limit: 0u64
         ..make_test_target("api", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics")
     }
-    let targets: Vec<bs_scrape.ScrapeTarget> = [target_zero]
-    let states: TargetStateStore = TargetStateStore.new(targets.view_of())
-    let states_shared: TargetStateStore = states.share()
-    let st: bs_scrape.TargetScrapeState = states_shared.take(0u64)
-    assert st.active_count() == 0u64
-    states_shared.put(0u64, move st)
-    states_shared.close()
-    states.close()
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let _ = mgr.reconcile_job_targets(0u64, "api", [target_zero], 0u64, 0u64, 1_700_000_000_000_000_000i64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let pool_shared: SharedPool = pool.share()
+    assert pool_shared.active_target_count() == 1u64
+    let due: Vec<bs_scrape.DispatchedScrape> = pool_shared.dispatch_due(60_000_000_000u64)
+    assert due.len() == 1u64
+    std.Vec.drain_with<bs_scrape.DispatchedScrape>(
+        move due,
+        |move item| {
+            let bs_scrape.DispatchedScrape { target_id, state, .. } = move item
+            assert state.active_count() == 0u64
+            let stale_opt = pool_shared.complete_scrape(
+                target_id,
+                move state,
+                true,
+                1_700_000_000_000_000_000i64,
+                0.01f64,
+                bs_scrape.ScrapeStats.empty(),
+                "",
+            )
+            assert stale_opt is .None
+        },
+    )
+    pool_shared.close()
+    pool.close()
 
     let ch_cfg: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
         url: "https://ch.example.com:8443"
@@ -522,5 +566,113 @@ test "run_encoded_batcher emits empty None-compressed items for noop sink and Ta
         std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
         pm.close()
+    }
+}
+
+test "SharedPool dynamic /targets JSON reflects added and removed targets across reconciliation" {
+    let job: bs_scrape.ScrapeJobConfig = bs_scrape.ScrapeJobConfig.default("dynamic-svc")
+    let relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
+
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let handler_pool: SharedPool = pool.share()
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move handler_pool,
+        move sm,
+        move pm,
+        move ready_flag,
+    )
+
+    let empty_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert empty_body.contains("\"activeTargets\":[]")
+    assert empty_body.contains("\"droppedTargetsCount\":0")
+
+    let g_add: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "file:0"
+            targets: ["127.0.0.1:9101", "127.0.0.1:9102"]
+            labels: [("env", "staging")]
+        },
+    ]
+    let combined_add: Vec<bs_scrape.DiscoveredGroup> =
+        pool.merge_job_source_groups(0u64, "file:0", g_add.view_of())
+    let built_add: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+        job,
+        combined_add.view_of(),
+        relabel,
+        bs_scrape.MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    assert !built_add.limit_exceeded
+    assert built_add.invalid == 0u64
+    let rec_add: bs_scrape.ReconcileResult = pool.reconcile_job_targets(
+        0u64,
+        job.job_name,
+        built_add.targets.view_of(),
+        built_add.dropped,
+        1_000_000_000u64,
+        1_700_000_000_000_000_000i64,
+    )
+    assert rec_add.added == 2u64
+    assert rec_add.invalid_targets == 0u64
+    assert !rec_add.limit_exceeded
+    assert pool.active_target_count() == 2u64
+
+    let two_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert two_body.contains("127.0.0.1:9101")
+    assert two_body.contains("127.0.0.1:9102")
+
+    let g_shrink: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "file:0"
+            targets: ["127.0.0.1:9102"]
+            labels: [("env", "staging")]
+        },
+    ]
+    let combined_shrink: Vec<bs_scrape.DiscoveredGroup> =
+        pool.merge_job_source_groups(0u64, "file:0", g_shrink.view_of())
+    let built_shrink: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+        job,
+        combined_shrink.view_of(),
+        relabel,
+        bs_scrape.MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    assert !built_shrink.limit_exceeded
+    assert built_shrink.invalid == 0u64
+    let rec_shrink: bs_scrape.ReconcileResult = pool.reconcile_job_targets(
+        0u64,
+        job.job_name,
+        built_shrink.targets.view_of(),
+        built_shrink.dropped,
+        2_000_000_000u64,
+        1_700_000_001_000_000_000i64,
+    )
+    assert rec_shrink.kept == 1u64
+    assert rec_shrink.removed == 1u64
+    assert rec_shrink.invalid_targets == 0u64
+    assert !rec_shrink.limit_exceeded
+    assert pool.active_target_count() == 1u64
+
+    let one_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert !one_body.contains("127.0.0.1:9101")
+    assert one_body.contains("127.0.0.1:9102")
+
+    handler.close()
+    pool.close()
+}
+
+test "load_runtime_config fails fast on invalid regex in relabel_configs or metric_relabel_configs" {
+    let bad_relabel_yaml: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"bad-relabel\"\n    relabel_configs:\n      - source_labels: [\"__address__\"]\n        regex: \"[unclosed\"\n        action: keep\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_metric_relabel_yaml: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"bad-metric-relabel\"\n    metric_relabel_configs:\n      - source_labels: [\"__name__\"]\n        regex: \"(unclosed\"\n        action: drop\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/bad_relabel.yaml", std.bytes.of_str(bad_relabel_yaml))?
+        let msg1: str = load_error(["--config", "/bad_relabel.yaml"])
+        assert msg1.contains("invalid regex")
+
+        std.sys.Fs.write("/bad_metric_relabel.yaml", std.bytes.of_str(bad_metric_relabel_yaml))?
+        let msg2: str = load_error(["--config", "/bad_metric_relabel.yaml"])
+        assert msg2.contains("invalid regex")
     }
 }

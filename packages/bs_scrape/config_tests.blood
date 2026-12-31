@@ -409,7 +409,7 @@ test "H2 unknown keys and unsupported Prometheus options fail in YAML and TOML" 
         "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.static_configs]]\ntargets = [\"a:9100\"]\nbogus_sc = 1\n",
     ).msg.contains("unknown config key")
 
-    // Known Prometheus options planned for later milestones
+    // Known Prometheus options not supported yet
     assert expect_yaml_err(
         "scrape_configs:\n  - job_name: j\n    authorization:\n      type: Bearer\n",
     ).msg.contains("not supported yet")
@@ -418,31 +418,17 @@ test "H2 unknown keys and unsupported Prometheus options fail in YAML and TOML" 
     ).msg.contains("not supported yet")
 
     assert expect_yaml_err(
-        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n",
-    ).msg.contains("not supported yet")
-    assert expect_toml_err(
-        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.relabel_configs]]\naction = \"keep\"\n",
-    ).msg.contains("not supported yet")
-
-    assert expect_yaml_err(
-        "scrape_configs:\n  - job_name: j\n    metric_relabel_configs:\n      - action: drop\n",
-    ).msg.contains("not supported yet")
-    assert expect_toml_err(
-        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.metric_relabel_configs]]\naction = \"drop\"\n",
-    ).msg.contains("not supported yet")
-
-    assert expect_yaml_err(
-        "scrape_configs:\n  - job_name: j\n    file_sd_configs:\n      - files: [\"t.yml\"]\n",
-    ).msg.contains("not supported yet")
-    assert expect_toml_err(
-        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.file_sd_configs]]\nfiles = [\"t.yml\"]\n",
-    ).msg.contains("not supported yet")
-
-    assert expect_yaml_err(
         "scrape_configs:\n  - job_name: j\n    params:\n      module: [\"http_2xx\"]\n",
     ).msg.contains("not supported yet")
     assert expect_toml_err(
         "[[scrape_configs]]\njob_name = \"j\"\n[scrape_configs.params]\nmodule = [\"http_2xx\"]\n",
+    ).msg.contains("not supported yet")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    consul_sd_configs:\n      - server: localhost:8500\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.consul_sd_configs]]\nserver = \"localhost:8500\"\n",
     ).msg.contains("not supported yet")
 }
 
@@ -522,4 +508,300 @@ test "L1 tls_config.server_name mismatch fails at startup in expand_static_targe
 test "L7 max_concurrent_scrapes upper bound fails validation" {
     assert expect_yaml_err("global:\n  max_concurrent_scrapes: 99999\n").msg.contains("max_concurrent_scrapes")
     assert expect_toml_err("[global]\nmax_concurrent_scrapes = 99999\n").msg.contains("max_concurrent_scrapes")
+}
+
+priv fn m3_full_yaml_config() -> str {
+    let s: str = ""
+    s.push("scrape_configs:\n")
+    s.push("  - job_name: discovery-full\n")
+    s.push("    file_sd_configs:\n")
+    s.push("      - files:\n")
+    s.push("          - /etc/prom/targets/*.yml\n")
+    s.push("          - /etc/prom/extra.json\n")
+    s.push("        refresh_interval: 2m\n")
+    s.push("    http_sd_configs:\n")
+    s.push("      - url: https://sd.example.com/targets\n")
+    s.push("        refresh_interval: 45s\n")
+    s.push("        timeout: 10s\n")
+    s.push("        basic_auth:\n")
+    s.push("          username: sd-user\n")
+    s.push("          password: sd-password\n")
+    s.push("        tls_config:\n")
+    s.push("          ca_file: /etc/ssl/sd-ca.pem\n")
+    s.push("          server_name: sd.example.com\n")
+    s.push("        allow_private_ips: false\n")
+    s.push("        max_response_bytes: 8MiB\n")
+    s.push("    kubernetes_sd_configs:\n")
+    s.push("      - role: endpoints\n")
+    s.push("        api_server: https://k8s.example.com:6443\n")
+    s.push("        namespaces:\n")
+    s.push("          names:\n")
+    s.push("            - default\n")
+    s.push("            - monitoring\n")
+    s.push("        label_selector: app=metrics\n")
+    s.push("        field_selector: status.phase=Running\n")
+    s.push("        bearer_token_file: /var/run/secrets/token\n")
+    s.push("        tls_config:\n")
+    s.push("          ca_file: /var/run/secrets/ca.crt\n")
+    s.push("        watch_timeout_secs: 180\n")
+    s.push("        resync_interval: 10m\n")
+    s.push("        allow_private_ips: true\n")
+    s.push("      - role: pod\n")
+    s.push("        namespaces:\n")
+    s.push("          - prod\n")
+    s.push("          - staging\n")
+    s.push("    relabel_configs:\n")
+    s.push("      - source_labels: [\"__meta_kubernetes_pod_annotation_prometheus_io_scrape\"]\n")
+    s.push("        action: keep\n")
+    s.push("        regex: true\n")
+    s.push("      - source_labels: [\"__meta_kubernetes_pod_container_port_number\"]\n")
+    s.push("        action: keep\n")
+    s.push("        regex: 9090\n")
+    s.push("      - source_labels: [\"__address__\", \"__meta_kubernetes_pod_label_app\"]\n")
+    s.push("        separator: \"/\"\n")
+    s.push("        regex: \"(.*)/(.*)\"\n")
+    s.push("        target_label: instance_app\n")
+    s.push("        replacement: \"$1-$2\"\n")
+    s.push("        action: replace\n")
+    s.push("      - source_labels: [\"instance\"]\n")
+    s.push("        target_label: shard\n")
+    s.push("        modulus: 16\n")
+    s.push("        action: hashmod\n")
+    s.push("    metric_relabel_configs:\n")
+    s.push("      - source_labels: [\"__name__\"]\n")
+    s.push("        regex: \"go_.*\"\n")
+    s.push("        action: drop\n")
+    s.push("      - regex: \"__tmp_.*\"\n")
+    s.push("        action: labeldrop\n")
+    s
+}
+
+priv fn m3_full_toml_config() -> str {
+    let s: str = ""
+    s.push("[[scrape_configs]]\n")
+    s.push("job_name = \"discovery-full\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.file_sd_configs]]\n")
+    s.push("files = [\"/etc/prom/targets/*.yml\", \"/etc/prom/extra.json\"]\n")
+    s.push("refresh_interval = \"2m\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.http_sd_configs]]\n")
+    s.push("url = \"https://sd.example.com/targets\"\n")
+    s.push("refresh_interval = \"45s\"\n")
+    s.push("timeout = \"10s\"\n")
+    s.push("allow_private_ips = false\n")
+    s.push("max_response_bytes = \"8MiB\"\n")
+    s.push("[scrape_configs.http_sd_configs.basic_auth]\n")
+    s.push("username = \"sd-user\"\n")
+    s.push("password = \"sd-password\"\n")
+    s.push("[scrape_configs.http_sd_configs.tls_config]\n")
+    s.push("ca_file = \"/etc/ssl/sd-ca.pem\"\n")
+    s.push("server_name = \"sd.example.com\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.kubernetes_sd_configs]]\n")
+    s.push("role = \"endpoints\"\n")
+    s.push("api_server = \"https://k8s.example.com:6443\"\n")
+    s.push("label_selector = \"app=metrics\"\n")
+    s.push("field_selector = \"status.phase=Running\"\n")
+    s.push("bearer_token_file = \"/var/run/secrets/token\"\n")
+    s.push("watch_timeout_secs = 180\n")
+    s.push("resync_interval = \"10m\"\n")
+    s.push("allow_private_ips = true\n")
+    s.push("[scrape_configs.kubernetes_sd_configs.namespaces]\n")
+    s.push("names = [\"default\", \"monitoring\"]\n")
+    s.push("[scrape_configs.kubernetes_sd_configs.tls_config]\n")
+    s.push("ca_file = \"/var/run/secrets/ca.crt\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.kubernetes_sd_configs]]\n")
+    s.push("role = \"pod\"\n")
+    s.push("namespaces = [\"prod\", \"staging\"]\n")
+    s.push("\n")
+    s.push("[[scrape_configs.relabel_configs]]\n")
+    s.push("source_labels = [\"__meta_kubernetes_pod_annotation_prometheus_io_scrape\"]\n")
+    s.push("action = \"keep\"\n")
+    s.push("regex = \"true\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.relabel_configs]]\n")
+    s.push("source_labels = [\"__meta_kubernetes_pod_container_port_number\"]\n")
+    s.push("action = \"keep\"\n")
+    s.push("regex = \"9090\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.relabel_configs]]\n")
+    s.push("source_labels = [\"__address__\", \"__meta_kubernetes_pod_label_app\"]\n")
+    s.push("separator = \"/\"\n")
+    s.push("regex = \"(.*)/(.*)\"\n")
+    s.push("target_label = \"instance_app\"\n")
+    s.push("replacement = \"$1-$2\"\n")
+    s.push("action = \"replace\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.relabel_configs]]\n")
+    s.push("source_labels = [\"instance\"]\n")
+    s.push("target_label = \"shard\"\n")
+    s.push("modulus = 16\n")
+    s.push("action = \"hashmod\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.metric_relabel_configs]]\n")
+    s.push("source_labels = [\"__name__\"]\n")
+    s.push("regex = \"go_.*\"\n")
+    s.push("action = \"drop\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.metric_relabel_configs]]\n")
+    s.push("regex = \"__tmp_.*\"\n")
+    s.push("action = \"labeldrop\"\n")
+    s
+}
+
+test "M3 YAML and TOML parsers achieve full parity for SD and relabel configs" {
+    let yaml_cfg: ScraperConfig = parse_config_yaml(m3_full_yaml_config())?
+    let toml_cfg: ScraperConfig = parse_config_toml(m3_full_toml_config())?
+    assert yaml_cfg == toml_cfg
+
+    let job: ScrapeJobConfig = yaml_cfg.scrape_configs[0u64]
+    assert job.file_sd_configs.len() == 1u64
+    assert job.file_sd_configs[0u64].files == ["/etc/prom/targets/*.yml", "/etc/prom/extra.json"]
+    assert job.file_sd_configs[0u64].refresh_interval_ms == 120_000u64
+
+    assert job.http_sd_configs.len() == 1u64
+    assert job.http_sd_configs[0u64].url == "https://sd.example.com/targets"
+    assert job.http_sd_configs[0u64].refresh_interval_ms == 45_000u64
+    assert job.http_sd_configs[0u64].timeout_ms == 10_000u64
+    assert job.http_sd_configs[0u64].max_response_bytes == 8_388_608u64
+    assert job.http_sd_configs[0u64].allow_private_ips == false
+    assert job.http_sd_configs[0u64].tls_config.ca_file == "/etc/ssl/sd-ca.pem"
+    assert job.http_sd_configs[0u64].tls_config.server_name == "sd.example.com"
+    assert job.http_sd_configs[0u64].basic_auth is .Some(_)
+
+    assert job.kubernetes_sd_configs.len() == 2u64
+    assert job.kubernetes_sd_configs[0u64].role == K8sRole.Endpoints
+    assert job.kubernetes_sd_configs[0u64].namespaces == ["default", "monitoring"]
+    assert job.kubernetes_sd_configs[0u64].watch_timeout_secs == 180u64
+    assert job.kubernetes_sd_configs[0u64].resync_interval_ms == 600_000u64
+    assert job.kubernetes_sd_configs[1u64].role == K8sRole.Pod
+    assert job.kubernetes_sd_configs[1u64].namespaces == ["prod", "staging"]
+
+    assert job.relabel_configs.len() == 4u64
+    assert job.relabel_configs[0u64].regex == "true"
+    assert job.relabel_configs[0u64].action == RelabelAction.Keep
+    assert job.relabel_configs[1u64].regex == "9090"
+    assert job.relabel_configs[2u64].separator == "/"
+    assert job.relabel_configs[2u64].replacement == "$1-$2"
+    assert job.relabel_configs[3u64].action == RelabelAction.HashMod
+    assert job.relabel_configs[3u64].modulus == 16u64
+
+    assert job.metric_relabel_configs.len() == 2u64
+    assert job.metric_relabel_configs[0u64].action == RelabelAction.Drop
+    assert job.metric_relabel_configs[1u64].action == RelabelAction.LabelDrop
+}
+
+test "M3 strict allowlist rejects unknown keys in SD and relabel sections" {
+    // file_sd_configs
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    file_sd_configs:\n      - files: [\"a.yml\"]\n        bogus_fsd: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.file_sd_configs]]\nfiles = [\"a.yml\"]\nbogus_fsd = 1\n",
+    ).msg.contains("unknown config key")
+
+    // http_sd_configs
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    http_sd_configs:\n      - url: https://sd.example.com\n        bogus_hsd: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.http_sd_configs]]\nurl = \"https://sd.example.com\"\nbogus_hsd = 1\n",
+    ).msg.contains("unknown config key")
+
+    // kubernetes_sd_configs & namespaces sub-object
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    kubernetes_sd_configs:\n      - role: pod\n        bogus_ksd: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.kubernetes_sd_configs]]\nrole = \"pod\"\nbogus_ksd = 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    kubernetes_sd_configs:\n      - role: pod\n        namespaces:\n          own_namespace: true\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.kubernetes_sd_configs]]\nrole = \"pod\"\n[scrape_configs.kubernetes_sd_configs.namespaces]\nown_namespace = true\n",
+    ).msg.contains("unknown config key")
+
+    // relabel_configs & metric_relabel_configs
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n        bogus_rc: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.relabel_configs]]\naction = \"keep\"\nbogus_rc = 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    metric_relabel_configs:\n      - action: drop\n        bogus_mrc: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.metric_relabel_configs]]\naction = \"drop\"\nbogus_mrc = 1\n",
+    ).msg.contains("unknown config key")
+}
+
+test "M3 validation rejects invalid SD and relabel configurations" {
+    // hashmod with modulus 0
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: hashmod\n        target_label: shard\n        modulus: 0\n",
+    ).msg.contains("modulus")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.relabel_configs]]\naction = \"hashmod\"\ntarget_label = \"shard\"\nmodulus = 0\n",
+    ).msg.contains("modulus")
+
+    // unknown relabel action
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: explode\n",
+    ).msg.contains("unknown relabel action")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.relabel_configs]]\naction = \"explode\"\n",
+    ).msg.contains("unknown relabel action")
+
+    // unknown k8s role
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    kubernetes_sd_configs:\n      - role: ingress\n",
+    ).msg.contains("kubernetes_sd_configs role")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.kubernetes_sd_configs]]\nrole = \"ingress\"\n",
+    ).msg.contains("kubernetes_sd_configs role")
+
+    // http_sd_configs with embedded credentials
+    let e_cred_y: ConfigError = expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    http_sd_configs:\n      - url: https://user:topsecret@sd.example.com/targets\n",
+    )
+    assert e_cred_y.msg.contains("embedded credentials")
+    assert !e_cred_y.msg.contains("topsecret")
+    let e_cred_t: ConfigError = expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.http_sd_configs]]\nurl = \"https://user:topsecret@sd.example.com/targets\"\n",
+    )
+    assert e_cred_t.msg.contains("embedded credentials")
+    assert !e_cred_t.msg.contains("topsecret")
+
+    // http_sd_configs with insecure_skip_verify: true
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    http_sd_configs:\n      - url: https://sd.example.com/targets\n        tls_config:\n          insecure_skip_verify: true\n",
+    ).msg.contains("insecure_skip_verify")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.http_sd_configs]]\nurl = \"https://sd.example.com/targets\"\n[scrape_configs.http_sd_configs.tls_config]\ninsecure_skip_verify = true\n",
+    ).msg.contains("insecure_skip_verify")
+
+    // empty file_sd_configs.files
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    file_sd_configs:\n      - files: []\n",
+    ).msg.contains("files must not be empty")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.file_sd_configs]]\nfiles = []\n",
+    ).msg.contains("files must not be empty")
+}
+
+test "M3 YAML regex coercion rejects null and float scalars" {
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n        regex: null\n",
+    ).msg.contains("regex")
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n        regex: 1.5\n",
+    ).msg.contains("regex")
+    let cfg_neg: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n        regex: false\n",
+    )?
+    assert cfg_neg.scrape_configs[0u64].relabel_configs[0u64].regex == "false"
 }

@@ -256,6 +256,16 @@ pub fn TypedTextParser.finish(
     mut scratch: ScrapeScratch,
     mut state: TargetScrapeState,
 ) -> ScrapeStats fails { ScrapeError } {
+    p.tp_finish_internal(mut batch, mut scratch, mut state, true)?
+}
+
+priv fn TypedTextParser.tp_finish_internal(
+    mut p: TypedTextParser,
+    mut batch: bs_core.MetricBatch,
+    mut scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) -> ScrapeStats fails { ScrapeError } {
     if !p.labels_init {
         p.tp_init_labels(mut batch, mut scratch)
     }
@@ -274,38 +284,42 @@ pub fn TypedTextParser.finish(
     // Pre-validate max_expanded_bytes across buffered emissions before mutating `state`.
     p.tp_check_expanded_bytes_budget(batch)?
 
-    state.begin_scrape()
+    if use_state {
+        state.begin_scrape()
+    }
 
     let gi: u64 = 0u64
     let gn: u64 = p.gauges.len()
     while gi < gn {
-        p.tp_emit_gauge(p.gauges[gi], mut batch, mut state)?
+        p.tp_emit_gauge(p.gauges[gi], mut batch, mut state, use_state)?
         gi += 1u64
     }
 
     let ci: u64 = 0u64
     let cn: u64 = p.counters.len()
     while ci < cn {
-        p.tp_emit_counter(p.counters[ci], mut batch, mut state)?
+        p.tp_emit_counter(p.counters[ci], mut batch, mut state, use_state)?
         ci += 1u64
     }
 
     let hi: u64 = 0u64
     let hn: u64 = p.hist_entries.len()
     while hi < hn {
-        p.tp_emit_histogram(p.hist_entries[hi], mut batch, mut state)?
+        p.tp_emit_histogram(p.hist_entries[hi], mut batch, mut state, use_state)?
         hi += 1u64
     }
 
     let si: u64 = 0u64
     let sn: u64 = p.summary_entries.len()
     while si < sn {
-        p.tp_emit_summary(p.summary_entries[si], mut batch, mut state)?
+        p.tp_emit_summary(p.summary_entries[si], mut batch, mut state, use_state)?
         si += 1u64
     }
 
-    let stale_count: u64 = state.emit_stale_unseen(p.ctx.scrape_time_ns, mut batch)
-    p.stats.stale_markers += stale_count
+    if use_state {
+        let stale_count: u64 = state.emit_stale_unseen(p.ctx.scrape_time_ns, mut batch)
+        p.stats.stale_markers += stale_count
+    }
 
     p.stats
 }
@@ -318,6 +332,20 @@ pub fn TypedTextParser.finish_stateless(
 ) -> ScrapeStats fails { ScrapeError } {
     let temp_state: TargetScrapeState = TargetScrapeState.new(DEFAULT_SAMPLE_LIMIT)
     p.finish(mut batch, mut scratch, mut temp_state)?
+}
+
+/// Flushes any trailing line, verifies OpenMetrics `# EOF`, and emits typed rows
+/// without touching `TargetScrapeState` or synthesizing `start_time_ns` from `sample_time_ns`.
+///
+/// Intended to run before metric relabeling followed by `TargetScrapeState.reconcile_batch`,
+/// so rows without an explicit `_created` timestamp carry `start_time_ns == 0`.
+pub fn TypedTextParser.finish_for_relabel(
+    mut p: TypedTextParser,
+    mut batch: bs_core.MetricBatch,
+    mut scratch: ScrapeScratch,
+) -> ScrapeStats fails { ScrapeError } {
+    let unused_state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 0u64)
+    p.tp_finish_internal(mut batch, mut scratch, mut unused_state, false)?
 }
 
 /// Convenience helper that parses a complete Prometheus `0.0.4` or OpenMetrics `1.0`
@@ -2470,6 +2498,7 @@ priv fn TypedTextParser.tp_emit_gauge(
     g: TpScalarRow,
     mut batch: bs_core.MetricBatch,
     mut state: TargetScrapeState,
+    use_state: bool,
 ) fails { ScrapeError } {
     let rb: u64 = tp_calc_row_str_bytes(
         batch,
@@ -2487,31 +2516,33 @@ priv fn TypedTextParser.tp_emit_gauge(
         fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
     }
 
-    let fp: u64 = compute_series_fingerprint_ids(
-        bs_core.MetricTableKind.Gauge,
-        batch.strings,
-        g.metric_name_id,
-        g.eff_job_id,
-        g.eff_instance_id,
-        g.attr_keys.view_of(),
-        g.attr_vals.view_of(),
-    )
-    let meta: TrackedSeriesMeta = tp_build_meta(
-        batch.strings,
-        bs_core.MetricTableKind.Gauge,
-        g.metric_name_id,
-        g.desc_id,
-        g.unit_id,
-        g.eff_job_id,
-        g.eff_instance_id,
-        g.attr_keys.view_of(),
-        g.attr_vals.view_of(),
-        g.res_keys.view_of(),
-        g.res_vals.view_of(),
-        false,
-        bs_core.TEMPORALITY_UNSPECIFIED,
-    )
-    state.observe_gauge(fp, meta)
+    if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Gauge,
+            batch.strings,
+            g.metric_name_id,
+            g.eff_job_id,
+            g.eff_instance_id,
+            g.attr_keys.view_of(),
+            g.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Gauge,
+            g.metric_name_id,
+            g.desc_id,
+            g.unit_id,
+            g.eff_job_id,
+            g.eff_instance_id,
+            g.attr_keys.view_of(),
+            g.attr_vals.view_of(),
+            g.res_keys.view_of(),
+            g.res_vals.view_of(),
+            false,
+            bs_core.TEMPORALITY_UNSPECIFIED,
+        )
+        state.observe_gauge(fp, meta)
+    }
 
     let flags: u32 = if bs_core.is_stale_nan(g.value) {
         bs_core.FLAG_NO_RECORDED_VALUE
@@ -2545,6 +2576,7 @@ priv fn TypedTextParser.tp_emit_counter(
     c: TpScalarRow,
     mut batch: bs_core.MetricBatch,
     mut state: TargetScrapeState,
+    use_state: bool,
 ) fails { ScrapeError } {
     let rb: u64 = tp_calc_row_str_bytes(
         batch,
@@ -2569,39 +2601,46 @@ priv fn TypedTextParser.tp_emit_counter(
         c.attr_keys.view_of(),
         c.attr_vals.view_of(),
     )
-    let fp: u64 = compute_series_fingerprint_ids(
-        bs_core.MetricTableKind.Sum,
-        batch.strings,
-        c.metric_name_id,
-        c.eff_job_id,
-        c.eff_instance_id,
-        c.attr_keys.view_of(),
-        c.attr_vals.view_of(),
-    )
-    let meta: TrackedSeriesMeta = tp_build_meta(
-        batch.strings,
-        bs_core.MetricTableKind.Sum,
-        c.metric_name_id,
-        c.desc_id,
-        c.unit_id,
-        c.eff_job_id,
-        c.eff_instance_id,
-        c.attr_keys.view_of(),
-        c.attr_vals.view_of(),
-        c.res_keys.view_of(),
-        c.res_vals.view_of(),
-        true,
-        bs_core.TEMPORALITY_CUMULATIVE,
-    )
-    let (start_ns, was_reset): (i64, bool) = state.observe_counter(
-        fp,
-        meta,
-        c.value,
-        created_ns,
-        c.time_ns,
-    )
-    if was_reset {
-        p.stats.counter_resets += 1u64
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Sum,
+            batch.strings,
+            c.metric_name_id,
+            c.eff_job_id,
+            c.eff_instance_id,
+            c.attr_keys.view_of(),
+            c.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Sum,
+            c.metric_name_id,
+            c.desc_id,
+            c.unit_id,
+            c.eff_job_id,
+            c.eff_instance_id,
+            c.attr_keys.view_of(),
+            c.attr_vals.view_of(),
+            c.res_keys.view_of(),
+            c.res_vals.view_of(),
+            true,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        let (st_ns, was_reset): (i64, bool) = state.observe_counter(
+            fp,
+            meta,
+            c.value,
+            created_ns,
+            c.time_ns,
+        )
+        if was_reset {
+            p.stats.counter_resets += 1u64
+        }
+        st_ns
+    } else if created_ns > 0i64 {
+        created_ns
+    } else {
+        0i64
     }
 
     let flags: u32 = if bs_core.is_stale_nan(c.value) {
@@ -2638,6 +2677,7 @@ priv fn TypedTextParser.tp_emit_histogram(
     h: TpHistEntry,
     mut batch: bs_core.MetricBatch,
     mut state: TargetScrapeState,
+    use_state: bool,
 ) fails { ScrapeError } {
     if h.finite_bounds.is_empty() && !h.has_inf {
         p.stats.incomplete_families += 1u64
@@ -2728,45 +2768,51 @@ priv fn TypedTextParser.tp_emit_histogram(
         h.attr_keys.view_of(),
         h.attr_vals.view_of(),
     )
-    let fp: u64 = compute_series_fingerprint_ids(
-        bs_core.MetricTableKind.Histogram,
-        batch.strings,
-        h.family_name_id,
-        h.eff_job_id,
-        h.eff_instance_id,
-        h.attr_keys.view_of(),
-        h.attr_vals.view_of(),
-    )
-    let meta: TrackedSeriesMeta = tp_build_meta(
-        batch.strings,
-        bs_core.MetricTableKind.Histogram,
-        h.family_name_id,
-        h.desc_id,
-        h.unit_id,
-        h.eff_job_id,
-        h.eff_instance_id,
-        h.attr_keys.view_of(),
-        h.attr_vals.view_of(),
-        h.res_keys.view_of(),
-        h.res_vals.view_of(),
-        false,
-        temporality,
-    )
-    let start_ns: i64 = if h.mtype == MetricType.GaugeHistogram {
-        state.observe_gauge(fp, meta)
-        if created_ns > 0i64 { created_ns } else { 0i64 }
-    } else {
-        let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
-            fp,
-            meta,
-            eff_count,
-            created_ns,
-            h.time_ns,
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Histogram,
+            batch.strings,
+            h.family_name_id,
+            h.eff_job_id,
+            h.eff_instance_id,
+            h.attr_keys.view_of(),
+            h.attr_vals.view_of(),
         )
-        if was_reset {
-            p.stats.counter_resets += 1u64
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Histogram,
+            h.family_name_id,
+            h.desc_id,
+            h.unit_id,
+            h.eff_job_id,
+            h.eff_instance_id,
+            h.attr_keys.view_of(),
+            h.attr_vals.view_of(),
+            h.res_keys.view_of(),
+            h.res_vals.view_of(),
+            false,
+            temporality,
+        )
+        if h.mtype == MetricType.GaugeHistogram {
+            state.observe_gauge(fp, meta)
+            if created_ns > 0i64 { created_ns } else { 0i64 }
+        } else {
+            let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
+                fp,
+                meta,
+                eff_count,
+                created_ns,
+                h.time_ns,
+            )
+            if was_reset {
+                p.stats.counter_resets += 1u64
+            }
+            st_ns
         }
-        st_ns
+    } else if created_ns > 0i64 {
+        created_ns
+    } else {
+        0i64
     }
 
     let eff_sum: f64 = if h.has_sum { h.sum } else { 0.0f64 }
@@ -2803,6 +2849,7 @@ priv fn TypedTextParser.tp_emit_summary(
     s: TpSummaryEntry,
     mut batch: bs_core.MetricBatch,
     mut state: TargetScrapeState,
+    use_state: bool,
 ) fails { ScrapeError } {
     if !s.has_count && !s.has_sum && s.quantiles.is_empty() {
         p.stats.incomplete_families += 1u64
@@ -2862,45 +2909,51 @@ priv fn TypedTextParser.tp_emit_summary(
         s.attr_keys.view_of(),
         s.attr_vals.view_of(),
     )
-    let fp: u64 = compute_series_fingerprint_ids(
-        bs_core.MetricTableKind.Summary,
-        batch.strings,
-        s.family_name_id,
-        s.eff_job_id,
-        s.eff_instance_id,
-        s.attr_keys.view_of(),
-        s.attr_vals.view_of(),
-    )
-    let meta: TrackedSeriesMeta = tp_build_meta(
-        batch.strings,
-        bs_core.MetricTableKind.Summary,
-        s.family_name_id,
-        s.desc_id,
-        s.unit_id,
-        s.eff_job_id,
-        s.eff_instance_id,
-        s.attr_keys.view_of(),
-        s.attr_vals.view_of(),
-        s.res_keys.view_of(),
-        s.res_vals.view_of(),
-        false,
-        bs_core.TEMPORALITY_CUMULATIVE,
-    )
-    let start_ns: i64 = if s.has_count {
-        let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
-            fp,
-            meta,
-            eff_count,
-            created_ns,
-            s.time_ns,
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Summary,
+            batch.strings,
+            s.family_name_id,
+            s.eff_job_id,
+            s.eff_instance_id,
+            s.attr_keys.view_of(),
+            s.attr_vals.view_of(),
         )
-        if was_reset {
-            p.stats.counter_resets += 1u64
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Summary,
+            s.family_name_id,
+            s.desc_id,
+            s.unit_id,
+            s.eff_job_id,
+            s.eff_instance_id,
+            s.attr_keys.view_of(),
+            s.attr_vals.view_of(),
+            s.res_keys.view_of(),
+            s.res_vals.view_of(),
+            false,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        if s.has_count {
+            let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
+                fp,
+                meta,
+                eff_count,
+                created_ns,
+                s.time_ns,
+            )
+            if was_reset {
+                p.stats.counter_resets += 1u64
+            }
+            st_ns
+        } else {
+            state.observe_gauge(fp, meta)
+            if created_ns > 0i64 { created_ns } else { 0i64 }
         }
-        st_ns
+    } else if created_ns > 0i64 {
+        created_ns
     } else {
-        state.observe_gauge(fp, meta)
-        if created_ns > 0i64 { created_ns } else { 0i64 }
+        0i64
     }
 
     let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
