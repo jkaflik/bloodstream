@@ -3,8 +3,10 @@ namespace bs_scrape
 
 const ST_FP_SEED: u64 = 0x517cc1b727220a95u64
 
-/// Default maximum approximate in-memory state retained per target (16 MiB).
-pub const DEFAULT_MAX_STATE_BYTES: u64 = 16_777_216u64
+/// Default maximum approximate in-memory state retained per target (64 MiB),
+/// sized to match `DEFAULT_SAMPLE_LIMIT` (100k series) including high-cardinality
+/// targets such as `kube-state-metrics`.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 67_108_864u64
 
 const ST_STALE_RETENTION_CYCLES: u32 = 2u32
 const ST_ENTRY_OVERHEAD_BYTES: u64 = 128u64
@@ -66,6 +68,8 @@ pub struct TargetScrapeState {
     priv max_tracked_series: u64
     priv max_state_bytes: u64
     priv approx_state_bytes: u64
+    priv stale_count: u64
+    priv compactions: u64
     priv index: Map<u64, u64>
     priv entries: Vec<TrackedSeriesEntry>
     priv family_meta: Map<str, (str, str)>
@@ -81,6 +85,8 @@ pub fn TargetScrapeState.with_limits(
         max_tracked_series: max_tracked_series
         max_state_bytes: max_state_bytes
         approx_state_bytes: 0u64
+        stale_count: 0u64
+        compactions: 0u64
         index: Map.new()
         entries: []
         family_meta: Map.new()
@@ -101,16 +107,17 @@ pub fn TargetScrapeState.default() -> TargetScrapeState {
 
 /// Returns the number of currently active (non-stale) tracked series for this target.
 pub fn TargetScrapeState.active_count(st: TargetScrapeState) -> u64 {
-    let count: u64 = 0u64
-    let i: u64 = 0u64
-    let n: u64 = st.entries.len()
-    while i < n {
-        if !st.entries[i].stale_emitted {
-            count += 1u64
-        }
-        i += 1u64
-    }
-    count
+    std.u64.saturating_sub(st.entries.len(), st.stale_count)
+}
+
+/// Returns the number of retained stale tombstones currently held for this target.
+pub fn TargetScrapeState.stale_count(st: TargetScrapeState) -> u64 {
+    st.stale_count
+}
+
+/// Returns the total number of state compactions executed for this target.
+pub fn TargetScrapeState.compaction_count(st: TargetScrapeState) -> u64 {
+    st.compactions
 }
 
 /// Returns the approximate tracked memory footprint in bytes (entries + interned family metadata).
@@ -143,6 +150,9 @@ pub fn TargetScrapeState.rearm_last_stale(mut st: TargetScrapeState) {
     let n: u64 = st.entries.len()
     while i < n {
         if st.entries[i].marked_stale_last_cycle {
+            if st.entries[i].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+            }
             st.entries[i].stale_emitted = false
             st.entries[i].stale_age = 0u32
             st.entries[i].marked_stale_last_cycle = false
@@ -257,7 +267,10 @@ pub fn TargetScrapeState.observe_counter(
             st.entries[idx].last_value = value
             st.entries[idx].has_last = true
             st.entries[idx].seen_this_scrape = true
-            st.entries[idx].stale_emitted = false
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
             st.entries[idx].stale_age = 0u32
             st.entries[idx].marked_stale_last_cycle = false
             (start_ns, was_reset)
@@ -350,7 +363,10 @@ pub fn TargetScrapeState.observe_cumulative_count(
             st.entries[idx].has_last = true
             st.entries[idx].has_last_count = true
             st.entries[idx].seen_this_scrape = true
-            st.entries[idx].stale_emitted = false
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
             st.entries[idx].stale_age = 0u32
             st.entries[idx].marked_stale_last_cycle = false
             (start_ns, was_reset)
@@ -419,7 +435,10 @@ pub fn TargetScrapeState.observe_gauge(
             let idx: u64 = st.index.values_view()[slot]
             st.st_update_entry_meta(idx, meta)
             st.entries[idx].seen_this_scrape = true
-            st.entries[idx].stale_emitted = false
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
             st.entries[idx].stale_age = 0u32
             st.entries[idx].marked_stale_last_cycle = false
         },
@@ -488,6 +507,7 @@ pub fn TargetScrapeState.emit_stale_unseen(
                 let (desc, unit): (str, str) = st.st_lookup_family_meta(st.entries[i].metric_name)
                 st_emit_stale_entry(st.entries[i], desc, unit, scrape_time_ns, mut batch)
                 st.entries[i].stale_emitted = true
+                st.stale_count += 1u64
                 st.entries[i].stale_age = 1u32
                 st.entries[i].marked_stale_last_cycle = true
                 emitted += 1u64
@@ -526,6 +546,7 @@ pub fn TargetScrapeState.emit_stale_all(
             let (desc, unit): (str, str) = st.st_lookup_family_meta(st.entries[i].metric_name)
             st_emit_stale_entry(st.entries[i], desc, unit, scrape_time_ns, mut batch)
             st.entries[i].stale_emitted = true
+            st.stale_count += 1u64
             st.entries[i].stale_age = 1u32
             st.entries[i].marked_stale_last_cycle = true
             emitted += 1u64
@@ -758,12 +779,57 @@ pub fn TargetScrapeState.reconcile_batch(
     (resets, stale_n)
 }
 
+priv fn st_pairs_eq(a: [(str, str)], b: [(str, str)]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        let (ak, av): (str, str) = a[i]
+        let (bk, bv): (str, str) = b[i]
+        if ak != bk || av != bv {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_f64s_eq(a: [f64], b: [f64]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 priv fn TargetScrapeState.st_update_entry_meta(
     mut st: TargetScrapeState,
     idx: u64,
     meta: TrackedSeriesMeta,
 ) {
     st.st_record_family_meta(meta.metric_name, meta.description, meta.unit)
+    // Fast-path: in steady state an existing fingerprinted series has identical
+    // metadata across scrapes; skip redundant deep-clones and byte recounts.
+    if st.entries[idx].kind == meta.kind
+        && st.entries[idx].is_monotonic == meta.is_monotonic
+        && st.entries[idx].temporality == meta.temporality
+        && st.entries[idx].metric_name == meta.metric_name
+        && st.entries[idx].service_name == meta.service_name
+        && st.entries[idx].instance == meta.instance
+        && st_pairs_eq(st.entries[idx].attrs.view_of(), meta.attrs.view_of())
+        && st_pairs_eq(st.entries[idx].res_attrs.view_of(), meta.res_attrs.view_of())
+        && st_f64s_eq(st.entries[idx].last_bounds.view_of(), meta.bounds.view_of())
+        && st_f64s_eq(st.entries[idx].last_quantiles.view_of(), meta.quantiles.view_of())
+    {
+        return
+    }
     let new_bytes: u64 = st_entry_bytes(
         meta.metric_name,
         meta.service_name,
@@ -874,6 +940,11 @@ priv fn TargetScrapeState.st_can_insert(mut st: TargetScrapeState, add_bytes: u6
     if count_ok && bytes_ok {
         return true
     }
+    // Without retained stale tombstones, compaction cannot reclaim any entry or bytes;
+    // returning immediately prevents O(N^2) compaction storms on high-cardinality targets.
+    if st.stale_count == 0u64 {
+        return false
+    }
     st.st_compact(true)
     let count_ok2: bool = st.max_tracked_series == 0u64 || st.entries.len() < st.max_tracked_series
     let bytes_ok2: bool = st.max_state_bytes == 0u64
@@ -882,11 +953,16 @@ priv fn TargetScrapeState.st_can_insert(mut st: TargetScrapeState, add_bytes: u6
 }
 
 priv fn TargetScrapeState.st_compact(mut st: TargetScrapeState, evict_all_stale: bool) {
+    if st.stale_count == 0u64 {
+        return
+    }
+    st.compactions += 1u64
     let old_entries: Vec<TrackedSeriesEntry> = std.mem.replace(mut st.entries, [])
     st.index.clear()
 
     let new_family_meta: Map<str, (str, str)> = Map.new()
     let total_bytes: u64 = 0u64
+    let kept_stale: u64 = 0u64
 
     let j: u64 = 0u64
     let old_len: u64 = old_entries.len()
@@ -897,6 +973,9 @@ priv fn TargetScrapeState.st_compact(mut st: TargetScrapeState, evict_all_stale:
             old_entries[j].stale_emitted && old_entries[j].stale_age > ST_STALE_RETENTION_CYCLES
         }
         if !drop_it {
+            if old_entries[j].stale_emitted {
+                kept_stale += 1u64
+            }
             let new_idx: u64 = st.entries.len()
             let fp: u64 = old_entries[j].fp
             let mname: str = old_entries[j].metric_name.clone()
@@ -946,6 +1025,7 @@ priv fn TargetScrapeState.st_compact(mut st: TargetScrapeState, evict_all_stale:
 
     st.family_meta = move new_family_meta
     st.approx_state_bytes = total_bytes
+    st.stale_count = kept_stale
 }
 
 priv fn st_clone_pairs(src: [(str, str)]) -> Vec<(str, str)> {

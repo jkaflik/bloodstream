@@ -1031,3 +1031,103 @@ test "parser_typed L2 summary without _count does not cause false resets" {
     assert st4.counter_resets == 0u64
     assert b4.summaries.common.start_time_ns[0u64] == 2_000i64
 }
+
+test "TargetScrapeState avoids O(N^2) compaction storm when cap reached with zero stale entries" {
+    let state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 4_096u64)
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: 400 series far exceeding the 4 KiB state cap -> zero compactions because no stale entries exist.
+    let p1: str = "# TYPE ksm_m gauge\n"
+    let i: u64 = 0u64
+    while i < 400u64 {
+        p1.push("ksm_m{id=\"s_$i\"} $i\n")
+        i += 1u64
+    }
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 1_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.samples_emitted == 400u64
+    assert state.active_count() > 0u64
+    assert state.active_count() < 400u64
+    assert state.stale_count() == 0u64
+    assert state.compaction_count() == 0u64
+
+    // Scrape 2: only series 0 remains -> all other tracked entries become stale tombstones.
+    let tracked_before: u64 = state.active_count()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 2_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE ksm_m gauge\nksm_m{id=\"s_0\"} 1\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == tracked_before - 1u64
+    assert state.compaction_count() == 0u64
+
+    // Re-arming resets stale_count cleanly to 0; emitting stale_all marks every entry stale.
+    state.rearm_last_stale()
+    assert state.stale_count() == 0u64
+    assert state.active_count() == tracked_before
+    let b_down: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let stale_all_n: u64 = state.emit_stale_all(2_500i64, mut b_down)
+    assert stale_all_n == tracked_before
+    assert state.stale_count() == tracked_before
+    assert state.active_count() == 0u64
+
+    // Reviving one entry decrements stale_count by 1.
+    let b_revive: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c_rev: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 3_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE ksm_m gauge\nksm_m{id=\"s_0\"} 2\n", c_rev, ExpositionFormat.PrometheusText, mut b_revive, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == tracked_before - 1u64
+
+    // Scrape 3: 400 brand-new series exceed cap -> compacts ONCE to evict stale tombstones, then 0 more compactions!
+    let p3: str = "# TYPE ksm_m gauge\n"
+    let j: u64 = 0u64
+    while j < 400u64 {
+        p3.push("ksm_m{id=\"new_$j\"} $j\n")
+        j += 1u64
+    }
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 4_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed(p3, c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.samples_emitted == 400u64
+    assert state.compaction_count() == 1u64
+    assert state.stale_count() == 1u64 // only s_0 disappeared in scrape 3
+}
+
+test "TargetScrapeState stale_count tracks counter/histogram revives and mixed-age st_compact(false)" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: 1 gauge + 1 counter + 1 histogram -> 3 active, 0 stale
+    let p_all: str = ""
+    p_all.push("# TYPE g1 gauge\ng1 1\n")
+    p_all.push("# TYPE c1_total counter\nc1_total 10\n")
+    p_all.push("# TYPE h1 histogram\nh1_bucket{le=\"1\"} 2\nh1_bucket{le=\"+Inf\"} 3\nh1_sum 4\nh1_count 3\n")
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed(p_all, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 3u64
+    assert state.stale_count() == 0u64
+
+    // Scrape 2: counter and histogram disappear -> 1 active, 2 stale (age 1)
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 2_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE g1 gauge\ng1 2\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == 2u64
+
+    // Scrape 3: counter revives, histogram stays absent (age 2), gauge stays active
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 3_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE g1 gauge\ng1 3\n# TYPE c1_total counter\nc1_total 12\n", c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 2u64
+    assert state.stale_count() == 1u64
+    assert b3.sums.common.start_time_ns[0u64] == 1_000i64 // preserved across transient absence
+
+    // Scrape 4: gauge disappears (new stale age 1), histogram hits age 3 -> st_compact(false) evicts histogram, keeps gauge stale!
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 4_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE c1_total counter\nc1_total 15\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.compaction_count() == 1u64
+    assert state.active_count() == 1u64
+    assert state.stale_count() == 1u64 // gauge tombstone survived; histogram tombstone evicted
+}
