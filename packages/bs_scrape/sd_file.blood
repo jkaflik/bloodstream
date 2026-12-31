@@ -1,0 +1,809 @@
+/// Prometheus File Service Discovery (`file_sd_configs`) and shared SD JSON target-group parser.
+namespace bs_scrape
+
+/// Result of one `file_sd_configs` discovery pass across all matched files.
+@derive(Eq, Show)
+pub struct FileSdResult {
+    pub groups: Vec<DiscoveredGroup>
+    pub errors: Vec<str>
+    pub files_read: u64
+    pub fingerprint: u64
+}
+
+priv fn sdf_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len < bb.len
+}
+
+priv fn sdf_sort_strs(mut items: Vec<str>) {
+    let n: u64 = items.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: str = items[j - 1u64].clone()
+            let cur: str = items[j].clone()
+            if sdf_str_less(cur, prev) {
+                items[j - 1u64] = cur
+                items[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sdf_dedup_sorted_strs(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        let cur: str = items[i].clone()
+        if out.is_empty() || out[out.len() - 1u64] != cur {
+            out.push(cur)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn sdf_sort_labels(mut labels: Vec<(str, str)>) {
+    let n: u64 = labels.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let (pk_v, pv_v): (str, str) = labels[j - 1u64]
+            let (ck_v, cv_v): (str, str) = labels[j]
+            let pk: str = pk_v.clone()
+            let pv: str = pv_v.clone()
+            let ck: str = ck_v.clone()
+            let cv: str = cv_v.clone()
+            if sdf_str_less(ck, pk) {
+                labels[j - 1u64] = (ck, cv)
+                labels[j] = (pk, pv)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn sdf_upsert_label(mut labels: Vec<(str, str)>, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let (ek, _): (str, str) = labels[i]
+        if ek == key {
+            labels[i] = (key.clone(), val.clone())
+            return
+        }
+        i += 1u64
+    }
+    labels.push((key.clone(), val.clone()))
+}
+
+priv fn sdf_ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if sb.len < xb.len {
+        return false
+    }
+    let off: u64 = sb.len - xb.len
+    let i: u64 = 0u64
+    while i < xb.len {
+        let ca: u8 = sb[off + i]
+        let cb: u8 = xb[i]
+        if ca >= 65u8 && ca <= 90u8 { ca += 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb += 32u8 }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sdf_parse_err(source: str, detail: str) -> ScrapeError {
+    ScrapeError {
+        kind: ScrapeErrorKind.Parse,
+        msg: "service discovery parse error in `$source`: $detail",
+    }
+}
+
+priv fn sdf_bad_json(source: str, err: std.json.Bad) -> ScrapeError {
+    sdf_parse_err(source, err.format())
+}
+
+priv fn sdf_parse_json_targets(mut arr: std.json.Cursor, source: str, idx: u64) -> Vec<str> fails { ScrapeError } {
+    let kind: std.json.Kind = try { arr.kind()? } catch {
+        err => fail sdf_bad_json(source, err),
+    }
+    if kind != std.json.Kind.Array {
+        fail sdf_parse_err(source, "group[$idx].targets must be a JSON array")
+    }
+    let targets: Vec<str> = []
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { arr.next_elem()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        let .Some(elem) = elem_opt else { break }
+        let ek: std.json.Kind = try { elem.kind()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        if ek != std.json.Kind.Str {
+            fail sdf_parse_err(source, "group[$idx].targets[] must be a JSON string")
+        }
+        let target: str = try { elem.as_str()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        targets.push(target)
+    }
+    targets
+}
+
+priv fn sdf_parse_json_labels(mut obj: std.json.Cursor, source: str, idx: u64) -> Vec<(str, str)> fails { ScrapeError } {
+    let kind: std.json.Kind = try { obj.kind()? } catch {
+        err => fail sdf_bad_json(source, err),
+    }
+    if kind == std.json.Kind.Null {
+        return []
+    }
+    if kind != std.json.Kind.Object {
+        fail sdf_parse_err(source, "group[$idx].labels must be a JSON object")
+    }
+    let labels: Vec<(str, str)> = []
+    loop {
+        let field_opt: Option<std.json.Field> = try { obj.next_field()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        let .Some(field) = field_opt else { break }
+        let key: str = try { field.key_str()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        let vcur: std.json.Cursor = field.value
+        let vk: std.json.Kind = try { vcur.kind()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        if vk != std.json.Kind.Str {
+            fail sdf_parse_err(source, "group[$idx].labels.`$key` must be a JSON string")
+        }
+        let val: str = try { vcur.as_str()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        sdf_upsert_label(mut labels, key, val)
+    }
+    labels
+}
+
+/// Parses a Prometheus File/HTTP SD JSON array (`[{"targets": [...], "labels": {...}}, ...]`).
+///
+/// Validates top-level array, object elements, required `targets` array of strings (empty array
+/// allowed), and optional `labels` object of string values (or `null`). When `meta_key` is
+/// non-empty, `(meta_key, meta_val)` is inserted into each group's labels.
+pub fn parse_sd_json_groups(
+    bytes: [u8],
+    source: str,
+    meta_key: str,
+    meta_val: str,
+) -> Vec<DiscoveredGroup> fails { ScrapeError } {
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let root_kind: std.json.Kind = try { root.kind()? } catch {
+        err => fail sdf_bad_json(source, err),
+    }
+    if root_kind != std.json.Kind.Array {
+        fail sdf_parse_err(source, "top-level value must be a JSON array")
+    }
+
+    let groups: Vec<DiscoveredGroup> = []
+    let idx: u64 = 0u64
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { root.next_elem()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        let .Some(elem) = elem_opt else { break }
+        let ek: std.json.Kind = try { elem.kind()? } catch {
+            err => fail sdf_bad_json(source, err),
+        }
+        if ek != std.json.Kind.Object {
+            fail sdf_parse_err(source, "group[$idx] must be a JSON object")
+        }
+
+        let obj: std.json.Cursor = elem
+        let targets: Vec<str> = []
+        let labels: Vec<(str, str)> = []
+        let saw_targets: bool = false
+        loop {
+            let field_opt: Option<std.json.Field> = try { obj.next_field()? } catch {
+                err => fail sdf_bad_json(source, err),
+            }
+            let .Some(field) = field_opt else { break }
+            let vcur: std.json.Cursor = field.value
+            if field.key_eq("targets") {
+                targets = sdf_parse_json_targets(mut vcur, source, idx)?
+                saw_targets = true
+            } else if field.key_eq("labels") {
+                labels = sdf_parse_json_labels(mut vcur, source, idx)?
+            } else {
+                try { vcur.skip_value()? } catch {
+                    err => fail sdf_bad_json(source, err),
+                }
+            }
+        }
+        if !saw_targets {
+            fail sdf_parse_err(source, "group[$idx] is missing required `targets` field")
+        }
+        if !meta_key.is_empty() {
+            sdf_upsert_label(mut labels, meta_key, meta_val)
+        }
+        sdf_sort_labels(mut labels)
+        groups.push(DiscoveredGroup {
+            source: source.clone()
+            targets: targets
+            labels: labels
+        })
+        idx += 1u64
+    }
+
+    if !root.at_end() {
+        fail sdf_parse_err(source, "unexpected trailing content after JSON array")
+    }
+    groups
+}
+
+priv fn sdf_yaml_resolve(doc: yaml.Doc, id: yaml.NodeId, path: str, ctx: str) -> yaml.NodeId fails { ScrapeError } {
+    match doc.resolve(id) {
+        .Some(rid) => rid,
+        .None => fail sdf_parse_err(path, "YAML `$ctx` contains an unresolved alias"),
+    }
+}
+
+priv fn sdf_yaml_scalar_str(doc: yaml.Doc, vid: yaml.NodeId, path: str, ctx: str) -> str fails { ScrapeError } {
+    if doc.kind(vid) != .Scalar {
+        fail sdf_parse_err(path, "YAML `$ctx` must be a string")
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid)
+            || doc.as_bool(vid) is .Some(_)
+            || doc.as_i64(vid) is .Some(_)
+            || doc.as_u64(vid) is .Some(_)
+            || doc.as_f64(vid) is .Some(_)
+        {
+            fail sdf_parse_err(path, "YAML `$ctx` must be a string")
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => s,
+        .None => fail sdf_parse_err(path, "YAML `$ctx` must be a valid UTF-8 string"),
+    }
+}
+
+priv fn sdf_yaml_label_value_str(doc: yaml.Doc, vid: yaml.NodeId, path: str, ctx: str) -> str fails { ScrapeError } {
+    if doc.kind(vid) != .Scalar {
+        fail sdf_parse_err(path, "YAML `$ctx` must be a scalar")
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid) {
+            return ""
+        }
+        match doc.as_bool(vid) {
+            .Some(b) => return if b { "true" } else { "false" },
+            .None => (),
+        }
+        match doc.as_u64(vid) {
+            .Some(n) => {
+                let s: str = ""
+                std.text.push_u64(mut s, n)
+                return s
+            },
+            .None => (),
+        }
+        match doc.as_i64(vid) {
+            .Some(n) => {
+                let s: str = ""
+                std.text.push_i64(mut s, n)
+                return s
+            },
+            .None => (),
+        }
+        match doc.as_f64(vid) {
+            .Some(f) => {
+                let s: str = ""
+                std.text.push_f64_shortest(mut s, f)
+                return s
+            },
+            .None => (),
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => s,
+        .None => fail sdf_parse_err(path, "YAML `$ctx` must be a valid UTF-8 scalar"),
+    }
+}
+
+priv fn sdf_parse_yaml_targets(doc: yaml.Doc, seq_id: yaml.NodeId, path: str, idx: u64) -> Vec<str> fails { ScrapeError } {
+    if doc.kind(seq_id) != .Seq {
+        fail sdf_parse_err(path, "YAML group[$idx].targets must be a sequence")
+    }
+    let targets: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let elem_id: yaml.NodeId = sdf_yaml_resolve(doc, elem_raw, path, "group[$idx].targets[]")?
+        targets.push(sdf_yaml_scalar_str(doc, elem_id, path, "group[$idx].targets[]")?)
+        cur_opt = next_opt
+    }
+    targets
+}
+
+priv fn sdf_parse_yaml_labels(doc: yaml.Doc, map_id: yaml.NodeId, path: str, idx: u64) -> Vec<(str, str)> fails { ScrapeError } {
+    if doc.is_null(map_id) {
+        return []
+    }
+    if doc.kind(map_id) != .Map {
+        fail sdf_parse_err(path, "YAML group[$idx].labels must be a mapping")
+    }
+    let labels: Vec<(str, str)> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(map_id)
+    while cur_opt is .Some(key_raw) {
+        let .Some(val_raw) = doc.next_child(map_id, key_raw) else {
+            fail sdf_parse_err(path, "YAML group[$idx].labels mapping is missing a value")
+        }
+        let next_opt: Option<yaml.NodeId> = doc.next_child(map_id, val_raw)
+        let key_id: yaml.NodeId = sdf_yaml_resolve(doc, key_raw, path, "group[$idx].labels key")?
+        let val_id: yaml.NodeId = sdf_yaml_resolve(doc, val_raw, path, "group[$idx].labels value")?
+        let k: str = sdf_yaml_scalar_str(doc, key_id, path, "group[$idx].labels key")?
+        let v: str = sdf_yaml_label_value_str(doc, val_id, path, "group[$idx].labels.$k")?
+        sdf_upsert_label(mut labels, k, v)
+        cur_opt = next_opt
+    }
+    labels
+}
+
+/// Parses a Prometheus File SD YAML sequence of target-group mappings, resolving YAML aliases
+/// and adding `("__meta_filepath", path)` to each group's labels.
+pub fn parse_file_sd_yaml_groups(text: str, path: str) -> Vec<DiscoveredGroup> fails { ScrapeError } {
+    let doc: yaml.Doc = try { yaml.parse(text)? } catch {
+        yaml.Error { kind: _, line, col, offset: _, msg } => fail sdf_parse_err(
+            path,
+            "invalid YAML at line $line, column $col: $msg",
+        ),
+    }
+    let .Some(root_raw) = doc.root_id() else { return [] }
+    let root: yaml.NodeId = sdf_yaml_resolve(doc, root_raw, path, "root")?
+    if doc.is_null(root) {
+        return []
+    }
+    if doc.kind(root) != .Seq {
+        fail sdf_parse_err(path, "top-level YAML value must be a sequence")
+    }
+
+    let groups: Vec<DiscoveredGroup> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(root)
+    let idx: u64 = 0u64
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(root, elem_raw)
+        let elem_id: yaml.NodeId = sdf_yaml_resolve(doc, elem_raw, path, "group[$idx]")?
+        if doc.kind(elem_id) != .Map {
+            fail sdf_parse_err(path, "YAML group[$idx] must be a mapping")
+        }
+
+        let targets: Vec<str> = []
+        let labels: Vec<(str, str)> = []
+        let saw_targets: bool = false
+        let mcur_opt: Option<yaml.NodeId> = doc.first_child(elem_id)
+        while mcur_opt is .Some(key_raw) {
+            let .Some(val_raw) = doc.next_child(elem_id, key_raw) else {
+                fail sdf_parse_err(path, "YAML group[$idx] mapping is missing a value")
+            }
+            let mnext_opt: Option<yaml.NodeId> = doc.next_child(elem_id, val_raw)
+            let key_id: yaml.NodeId = sdf_yaml_resolve(doc, key_raw, path, "group[$idx] key")?
+            let val_id: yaml.NodeId = sdf_yaml_resolve(doc, val_raw, path, "group[$idx] value")?
+            let key: str = sdf_yaml_scalar_str(doc, key_id, path, "group[$idx] key")?
+            if key == "targets" {
+                targets = sdf_parse_yaml_targets(doc, val_id, path, idx)?
+                saw_targets = true
+            } else if key == "labels" {
+                labels = sdf_parse_yaml_labels(doc, val_id, path, idx)?
+            }
+            mcur_opt = mnext_opt
+        }
+        if !saw_targets {
+            fail sdf_parse_err(path, "YAML group[$idx] is missing required `targets` field")
+        }
+        sdf_upsert_label(mut labels, "__meta_filepath", path)
+        sdf_sort_labels(mut labels)
+        groups.push(DiscoveredGroup {
+            source: path.clone()
+            targets: targets
+            labels: labels
+        })
+        idx += 1u64
+        cur_opt = next_opt
+    }
+    groups
+}
+
+priv fn sdf_collect_chars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for ch: u32 in std.text.chars(s) {
+        out.push(ch)
+    }
+    out
+}
+
+/// Matches `name` against a glob `pattern` supporting `*` (0+ chars) and `?` (any 1 char).
+///
+/// Iterative two-pointer matching with no recursion and no backtracking blowup.
+pub fn match_glob_pattern(pattern: str, name: str) -> bool {
+    let pat: Vec<u32> = sdf_collect_chars(pattern)
+    let txt: Vec<u32> = sdf_collect_chars(name)
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0u64
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == 63u32 || pat[pi] == txt[ti]) {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < pat.len() && pat[pi] == 42u32 {
+            star_pi = .Some(pi)
+            star_ti = ti
+            pi += 1u64
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1u64
+            star_ti += 1u64
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == 42u32 {
+        pi += 1u64
+    }
+    pi == pat.len()
+}
+
+priv fn sdf_has_glob_meta(pattern: str) -> bool {
+    let pb: [u8] = pattern
+    let i: u64 = 0u64
+    while i < pb.len {
+        if pb[i] == 42u8 || pb[i] == 63u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sdf_split_dir_base(pattern: str) -> (str, str) {
+    let pb: [u8] = pattern
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < pb.len {
+        if pb[i] == 47u8 {
+            last_slash = .Some(i)
+        }
+        i += 1u64
+    }
+    match last_slash {
+        .None => (".", pattern.clone()),
+        .Some(pos) => {
+            if pos == 0u64 {
+                ("/", pattern[1u64..pb.len].clone())
+            } else {
+                (pattern[0u64..pos].clone(), pattern[pos + 1u64..pb.len].clone())
+            }
+        },
+    }
+}
+
+priv fn sdf_join_dir_name(dir: str, name: str) -> str {
+    if dir == "/" {
+        "/$name"
+    } else {
+        "$dir/$name"
+    }
+}
+
+/// Expands File SD path patterns (exact paths and single-directory `*`/`?` globs) into a
+/// deterministically sorted, deduplicated list of paths plus any directory-listing errors.
+pub fn expand_file_sd_paths(patterns: [str]) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let collected: Vec<str> = []
+    let errors: Vec<str> = []
+
+    let pi: u64 = 0u64
+    while pi < patterns.len {
+        let pat: str = patterns[pi]
+        if !sdf_has_glob_meta(pat) {
+            collected.push(pat.clone())
+        } else {
+            let (dir, base_pat): (str, str) = sdf_split_dir_base(pat)
+            let listing_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.list(dir)?)
+            } catch {
+                err => .Err(err),
+            }
+            match listing_res {
+                .Err(err) => errors.push("file_sd glob `$pat`: failed to list directory `$dir`: $err"),
+                .Ok(entries) => {
+                    let matched: Vec<str> = []
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let entry: std.sys.DirEntry = entries[ei]
+                        if entry.kind != std.sys.FileKind.Dir && match_glob_pattern(base_pat, entry.name) {
+                            matched.push(sdf_join_dir_name(dir, entry.name))
+                        }
+                        ei += 1u64
+                    }
+                    sdf_sort_strs(mut matched)
+                    let mi: u64 = 0u64
+                    while mi < matched.len() {
+                        collected.push(matched[mi].clone())
+                        mi += 1u64
+                    }
+                },
+            }
+        }
+        pi += 1u64
+    }
+
+    sdf_sort_strs(mut collected)
+    (sdf_dedup_sorted_strs(collected), errors)
+}
+
+priv fn sdf_hash_len_prefixed(mut hasher: std.hash.Xxh64, data: [u8]) {
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    hdr.push_u64_le(data.len)
+    hasher.update(hdr.view_of())
+    hasher.update(data)
+}
+
+priv fn sdf_parse_file_bytes(bytes: [u8], path: str) -> Vec<DiscoveredGroup> fails { ScrapeError } {
+    if sdf_ends_with_ascii_ci(path, ".json") {
+        return parse_sd_json_groups(bytes, path, "__meta_filepath", path)?
+    }
+    if sdf_ends_with_ascii_ci(path, ".yaml") || sdf_ends_with_ascii_ci(path, ".yml") {
+        let text: str = try { std.text.from_utf8_slice(bytes)? } catch {
+            std.Malformed { at: _ } => fail sdf_parse_err(path, "file is not valid UTF-8"),
+        }
+        return parse_file_sd_yaml_groups(text, path)?
+    }
+    let json_res: Result<Vec<DiscoveredGroup>, ScrapeError> = try {
+        .Ok(parse_sd_json_groups(bytes, path, "__meta_filepath", path)?)
+    } catch {
+        err => .Err(err),
+    }
+    if json_res is .Ok(groups) {
+        return groups
+    }
+    let text: str = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { at: _ } => fail sdf_parse_err(path, "file is not valid JSON or UTF-8 YAML"),
+    }
+    parse_file_sd_yaml_groups(text, path)?
+}
+
+/// Per-path and per-pattern cache retaining last-known-good target groups across transient errors.
+pub struct FileSdCache {
+    priv by_path: Map<str, Vec<DiscoveredGroup>>
+    priv pattern_paths: Map<str, Vec<str>>
+}
+
+/// Creates an empty `FileSdCache`.
+pub fn FileSdCache.new() -> FileSdCache {
+    FileSdCache {
+        by_path: Map.new<str, Vec<DiscoveredGroup>>()
+        pattern_paths: Map.new<str, Vec<str>>()
+    }
+}
+
+priv fn sdf_hash_groups(mut hasher: std.hash.Xxh64, path: str, groups: [DiscoveredGroup]) {
+    sdf_hash_len_prefixed(mut hasher, path)
+    let gh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    gh.push_u64_le(groups.len)
+    hasher.update(gh.view_of())
+    let gi: u64 = 0u64
+    while gi < groups.len {
+        let g: DiscoveredGroup = groups[gi]
+        sdf_hash_len_prefixed(mut hasher, g.source)
+        let th: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        th.push_u64_le(g.targets.len())
+        hasher.update(th.view_of())
+        let ti: u64 = 0u64
+        while ti < g.targets.len() {
+            sdf_hash_len_prefixed(mut hasher, g.targets[ti])
+            ti += 1u64
+        }
+        let lh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        lh.push_u64_le(g.labels.len())
+        hasher.update(lh.view_of())
+        let li: u64 = 0u64
+        while li < g.labels.len() {
+            let (lk, lv): (str, str) = g.labels[li]
+            sdf_hash_len_prefixed(mut hasher, lk)
+            sdf_hash_len_prefixed(mut hasher, lv)
+            li += 1u64
+        }
+        gi += 1u64
+    }
+}
+
+priv fn sdf_emit_cached_groups(
+    cache: FileSdCache,
+    path: str,
+    mut groups: Vec<DiscoveredGroup>,
+    mut hasher: std.hash.Xxh64,
+) {
+    match cache.by_path.get_cloned_str(path) {
+        .Some(prev_groups) => {
+            sdf_hash_groups(mut hasher, path, prev_groups.view_of())
+            let gi: u64 = 0u64
+            while gi < prev_groups.len() {
+                groups.push(prev_groups[gi].clone())
+                gi += 1u64
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Discovers target groups from all files matched by `cfg.files`, retaining last-known-good
+/// groups per path in `cache` when directory listings fail transiently or existing files are
+/// temporarily unreadable or malformed. Confirmed deleted files are evicted from `cache`.
+pub fn discover_file_targets_cached(cfg: FileSdConfig, mut cache: FileSdCache) -> FileSdResult needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    let collected: Vec<str> = []
+    let next_pattern_paths: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+
+    let pi: u64 = 0u64
+    while pi < cfg.files.len() {
+        let pat: str = cfg.files[pi]
+        if !sdf_has_glob_meta(pat) {
+            collected.push(pat.clone())
+        } else {
+            let (dir, base_pat): (str, str) = sdf_split_dir_base(pat)
+            let listing_res: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+                .Ok(std.sys.Fs.list(dir)?)
+            } catch {
+                err => .Err(err),
+            }
+            match listing_res {
+                .Err(err) => {
+                    errors.push("file_sd glob `$pat`: failed to list directory `$dir`: $err")
+                    match cache.pattern_paths.get_cloned_str(pat) {
+                        .Some(prev_paths) => {
+                            next_pattern_paths.insert(pat.clone(), prev_paths.clone())
+                            let ppi: u64 = 0u64
+                            while ppi < prev_paths.len() {
+                                collected.push(prev_paths[ppi].clone())
+                                ppi += 1u64
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .Ok(entries) => {
+                    let matched: Vec<str> = []
+                    let ei: u64 = 0u64
+                    while ei < entries.len() {
+                        let entry: std.sys.DirEntry = entries[ei]
+                        if entry.kind != std.sys.FileKind.Dir && match_glob_pattern(base_pat, entry.name) {
+                            matched.push(sdf_join_dir_name(dir, entry.name))
+                        }
+                        ei += 1u64
+                    }
+                    sdf_sort_strs(mut matched)
+                    next_pattern_paths.insert(pat.clone(), matched.clone())
+                    let mi: u64 = 0u64
+                    while mi < matched.len() {
+                        collected.push(matched[mi].clone())
+                        mi += 1u64
+                    }
+                },
+            }
+        }
+        pi += 1u64
+    }
+    cache.pattern_paths = move next_pattern_paths
+
+    sdf_sort_strs(mut collected)
+    let paths: Vec<str> = sdf_dedup_sorted_strs(collected)
+
+    // Evict cached files that are no longer matched by any active pattern/listing.
+    let active_set: Map<str, bool> = Map.new<str, bool>()
+    let ai: u64 = 0u64
+    while ai < paths.len() {
+        active_set.insert(paths[ai].clone(), true)
+        ai += 1u64
+    }
+    let cached_keys: Vec<str> = cache.by_path.keys()
+    let ci: u64 = 0u64
+    while ci < cached_keys.len() {
+        let ck: str = cached_keys[ci]
+        if active_set.get_cloned_str(ck) is .None {
+            let _ = cache.by_path.remove(ck)
+        }
+        ci += 1u64
+    }
+
+    let groups: Vec<DiscoveredGroup> = []
+    let hasher: std.hash.Xxh64 = std.hash.Xxh64.new(0u64)
+    let files_read: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let path: str = paths[i].clone()
+        let read_res: Result<std.bytes.Bytes, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.read_regular_bounded(path, DEFAULT_BODY_SIZE_LIMIT)?)
+        } catch {
+            err => .Err(err),
+        }
+        match read_res {
+            .Err(err) => {
+                errors.push("file_sd `$path`: failed to read file: $err")
+                let confirmed_absent: bool = match (try std.sys.Fs.exists(path)) {
+                    .Ok(ex) => !ex,
+                    .Err(_) => false,
+                }
+                if confirmed_absent {
+                    let _ = cache.by_path.remove(path)
+                } else {
+                    sdf_emit_cached_groups(cache, path, mut groups, mut hasher)
+                }
+            },
+            .Ok(content) => {
+                let data: [u8] = content.view_of()
+                files_read += 1u64
+                let parse_res: Result<Vec<DiscoveredGroup>, ScrapeError> = try {
+                    .Ok(sdf_parse_file_bytes(data, path)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match parse_res {
+                    .Err(err) => {
+                        errors.push(err.msg)
+                        sdf_emit_cached_groups(cache, path, mut groups, mut hasher)
+                    },
+                    .Ok(file_groups) => {
+                        sdf_hash_groups(mut hasher, path, file_groups.view_of())
+                        let gi: u64 = 0u64
+                        while gi < file_groups.len() {
+                            groups.push(file_groups[gi].clone())
+                            gi += 1u64
+                        }
+                        cache.by_path.insert(path, move file_groups)
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    FileSdResult {
+        groups: groups
+        errors: errors
+        files_read: files_read
+        fingerprint: hasher.finish()
+    }
+}
+
+/// Discovers target groups from all files matched by `cfg.files`.
+///
+/// One-shot convenience wrapper around `discover_file_targets_cached` with an empty cache.
+pub fn discover_file_targets(cfg: FileSdConfig) -> FileSdResult needs { std.sys.Fs } {
+    let cache: FileSdCache = FileSdCache.new()
+    discover_file_targets_cached(cfg, mut cache)
+}

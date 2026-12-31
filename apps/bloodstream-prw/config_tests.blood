@@ -467,3 +467,37 @@ test "load_config rejects non utf8 config file" {
         assert msg.len() > 0 && msg.contains("UTF-8")
     }
 }
+
+test "gauge_only defaults false and supports TOML, env, and CLI flags with precedence" {
+    assert !AppConfig.default().gauge_only
+    let from_toml = parse_toml_config("gauge_only = true\n", AppConfig.default())?
+    assert from_toml.gauge_only
+    let from_toml_false = parse_toml_config("gauge_only = false\n", from_toml)?
+    assert !from_toml_false.gauge_only
+    assert config_test_parse_error("gauge_only = \"yes\"\n").len() > 0
+
+    assert parse_gauge_only_arg([]).is_none()
+    assert parse_gauge_only_arg(["--gauge-only"]) == .Some(true)
+    assert parse_gauge_only_arg(["--no-gauge-only"]) == .Some(false)
+    assert parse_gauge_only_arg(["--gauge-only", "--no-gauge-only"]) == .Some(false)
+    assert parse_gauge_only_arg(["--no-gauge-only", "--gauge-only"]) == .Some(true)
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write(
+            "/gauge.toml",
+            std.bytes.of_str("gauge_only = false\n[clickhouse]\nallow_private_ips = true\n"),
+        )?
+        std.sys.Env.Test.set("BLOODSTREAM_GAUGE_ONLY", "1")
+        let env_cfg = load_config(["--config", "/gauge.toml"])?
+        assert env_cfg.gauge_only
+
+        let cli_off = load_config(["--config", "/gauge.toml", "--no-gauge-only"])?
+        assert !cli_off.gauge_only
+
+        std.sys.Env.Test.set("BLOODSTREAM_GAUGE_ONLY", "0")
+        let cli_on = load_config(["--config", "/gauge.toml", "--gauge-only"])?
+        assert cli_on.gauge_only
+
+        assert config_test_env_error("BLOODSTREAM_GAUGE_ONLY", "maybe").len() > 0
+    }
+}

@@ -1,0 +1,643 @@
+/// Horizontal scaling and HA support: deterministic Rendezvous (HRW) target sharding,
+/// external Target Allocator HTTP SD client, and replica identity / external labels attachment.
+namespace bs_scrape
+
+priv const SH_HRW_SALT: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const SH_HRW_MUL: u64 = 0xbf58_476d_1ce4_e5b9u64
+
+@derive(Copy, Eq, Show)
+priv struct ShLabelRule {
+    key_id: u32
+    val_id: u32
+    byte_len: u64
+    override_existing: bool
+}
+
+priv fn sh_cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n: u64 = std.num.min<u64>(a.len(), b.len())
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return Ordering.Less
+        }
+        if a[i] > b[i] {
+            return Ordering.Greater
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() {
+        Ordering.Less
+    } else if a.len() > b.len() {
+        Ordering.Greater
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv fn sh_cmp_str(a: str, b: str) -> Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    sh_cmp_bytes(ab, bb)
+}
+
+priv fn sh_upsert_pair(mut pairs: Vec<(str, str)>, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        if pairs[i].0 == key {
+            pairs[i] = (key.clone(), val.clone())
+            return
+        }
+        i += 1u64
+    }
+    pairs.push((key.clone(), val.clone()))
+}
+
+priv fn sh_sort_pairs_by_key(mut pairs: Vec<(str, str)>) {
+    pairs.sort_by { a, b =>
+        let kc: Ordering = sh_cmp_str(a.0, b.0)
+        if kc == Ordering.Equal {
+            sh_cmp_str(a.1, b.1)
+        } else {
+            kc
+        }
+    }
+}
+
+priv fn sh_clone_basic_auth(src: Option<BasicAuthConfig>) -> Option<BasicAuthConfig> {
+    match src {
+        .Some(ba) => .Some(BasicAuthConfig {
+            username: ba.username.clone()
+            password: ba.password.clone()
+            password_file: ba.password_file.clone()
+        }),
+        .None => .None,
+    }
+}
+
+priv fn sh_clone_tls_config(src: TlsClientConfig) -> TlsClientConfig {
+    TlsClientConfig {
+        ca_file: src.ca_file.clone()
+        cert_file: src.cert_file.clone()
+        key_file: src.key_file.clone()
+        server_name: src.server_name.clone()
+        insecure_skip_verify: src.insecure_skip_verify
+    }
+}
+
+priv fn sh_clone_pairs(pairs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (k, v): (str, str) = pairs[i]
+        out.push((k.clone(), v.clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn sh_clone_target(t: ScrapeTarget) -> ScrapeTarget {
+    let mrc: Vec<RelabelConfig> = Vec.with_capacity(t.metric_relabel_configs.len())
+    let i: u64 = 0u64
+    while i < t.metric_relabel_configs.len() {
+        let r: RelabelConfig = t.metric_relabel_configs[i]
+        let src: Vec<str> = Vec.with_capacity(r.source_labels.len())
+        let si: u64 = 0u64
+        while si < r.source_labels.len() {
+            src.push(r.source_labels[si].clone())
+            si += 1u64
+        }
+        mrc.push(RelabelConfig {
+            source_labels: src
+            separator: r.separator.clone()
+            target_label: r.target_label.clone()
+            regex: r.regex.clone()
+            modulus: r.modulus
+            replacement: r.replacement.clone()
+            action: r.action
+        })
+        i += 1u64
+    }
+    ScrapeTarget {
+        job_name: t.job_name.clone()
+        instance: t.instance.clone()
+        url: t.url.clone()
+        labels: sh_clone_pairs(t.labels.view_of())
+        scrape_interval_ms: t.scrape_interval_ms
+        scrape_timeout_ms: t.scrape_timeout_ms
+        honor_labels: t.honor_labels
+        honor_timestamps: t.honor_timestamps
+        body_size_limit: t.body_size_limit
+        sample_limit: t.sample_limit
+        include_untyped_as_gauge: t.include_untyped_as_gauge
+        compression: t.compression
+        bearer_token: t.bearer_token.clone()
+        bearer_token_file: t.bearer_token_file.clone()
+        basic_auth: sh_clone_basic_auth(t.basic_auth)
+        tls_config: sh_clone_tls_config(t.tls_config)
+        allow_private_ips: t.allow_private_ips
+        metric_relabel_configs: mrc
+    }
+}
+
+priv fn sh_row_header(c: bs_core.CommonMetricCols, row: u64) -> bs_core.RowHeaderIds {
+    bs_core.RowHeaderIds {
+        metric_name_id: c.metric_name_ids[row]
+        service_name_id: c.service_name_ids[row]
+        instance_id: c.instance_ids[row]
+        description_id: c.description_ids[row]
+        unit_id: c.unit_ids[row]
+        start_time_ns: c.start_time_ns[row]
+        time_ns: c.time_ns[row]
+        flags: c.flags[row]
+    }
+}
+
+priv fn sh_sort_id_pairs(pool: bs_core.StringPool, mut keys: Vec<u32>, mut vals: Vec<u32>) {
+    let n: u64 = keys.len()
+    let i: u64 = 1u64
+    while i < n {
+        let ck: u32 = keys[i]
+        let cv: u32 = vals[i]
+        let ck_bytes: [u8] = pool.get_bytes(ck)
+        let j: u64 = i
+        while j > 0u64 {
+            let pk: u32 = keys[j - 1u64]
+            if sh_cmp_bytes(pool.get_bytes(pk), ck_bytes) == Ordering.Greater {
+                keys[j] = pk
+                vals[j] = vals[j - 1u64]
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        keys[j] = ck
+        vals[j] = cv
+        i += 1u64
+    }
+}
+
+priv fn sh_merge_attr_ids(
+    pool: bs_core.StringPool,
+    src_keys: [u32],
+    src_vals: [u32],
+    rules: [ShLabelRule],
+    mut out_keys: Vec<u32>,
+    mut out_vals: Vec<u32>,
+) -> u64 {
+    out_keys.clear()
+    out_vals.clear()
+    let n: u64 = std.num.min<u64>(src_keys.len(), src_vals.len())
+    let i: u64 = 0u64
+    while i < n {
+        out_keys.push(src_keys[i])
+        out_vals.push(src_vals[i])
+        i += 1u64
+    }
+
+    let added_bytes: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < rules.len() {
+        let rule: ShLabelRule = rules[ri]
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < out_keys.len() {
+            if out_keys[j] == rule.key_id {
+                found = true
+                if rule.override_existing {
+                    out_vals[j] = rule.val_id
+                }
+            }
+            j += 1u64
+        }
+        if !found {
+            out_keys.push(rule.key_id)
+            out_vals.push(rule.val_id)
+            added_bytes = std.u64.saturating_add(added_bytes, rule.byte_len)
+        }
+        ri += 1u64
+    }
+
+    sh_sort_id_pairs(pool, mut out_keys, mut out_vals)
+    added_bytes
+}
+
+/// Computes the deterministic shard index in `0..total_shards` for `target` using
+/// Rendezvous / Highest Random Weight (HRW) hashing over `target_canonical_key(target)`.
+///
+/// Strictly independent of `replica_id`, `cluster`, and `external_labels`, guaranteeing
+/// exact partitioning, uniform balance, and minimal target movement (`~1/(N+1)`) on scale-up.
+pub fn compute_target_shard(target: ScrapeTarget, total_shards: u64) -> u64 {
+    if total_shards <= 1u64 {
+        return 0u64
+    }
+    let key: str = target_canonical_key(target)
+    let key_bytes: [u8] = key
+    let best_shard: u64 = 0u64
+    let best_weight: u64 = std.hash.xxh64(
+        key_bytes,
+        SH_HRW_SALT ^ std.u64.wrapping_mul(1u64, SH_HRW_MUL),
+    )
+    let s: u64 = 1u64
+    while s < total_shards {
+        let seed: u64 = SH_HRW_SALT ^ std.u64.wrapping_mul(s + 1u64, SH_HRW_MUL)
+        let weight: u64 = std.hash.xxh64(key_bytes, seed)
+        if weight > best_weight {
+            best_weight = weight
+            best_shard = s
+        }
+        s += 1u64
+    }
+    best_shard
+}
+
+/// Filters `targets` down to those owned by `cfg.shard_id` when `cfg.mode == ShardingMode.Hash`
+/// and `cfg.total_shards > 1`. Returns `(owned_targets, skipped_other_shards)`.
+pub fn filter_targets_for_shard(targets: [ScrapeTarget], cfg: ShardingConfig) -> (Vec<ScrapeTarget>, u64) {
+    if cfg.mode != ShardingMode.Hash || cfg.total_shards <= 1u64 {
+        let all: Vec<ScrapeTarget> = Vec.with_capacity(targets.len())
+        let i: u64 = 0u64
+        while i < targets.len() {
+            all.push(sh_clone_target(targets[i]))
+            i += 1u64
+        }
+        return (all, 0u64)
+    }
+
+    let owned: Vec<ScrapeTarget> = []
+    let skipped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: ScrapeTarget = targets[i]
+        if compute_target_shard(t, cfg.total_shards) == cfg.shard_id {
+            owned.push(sh_clone_target(t))
+        } else {
+            skipped += 1u64
+        }
+        i += 1u64
+    }
+    (owned, skipped)
+}
+
+/// Returns the effective collector identifier sent to an external Target Allocator:
+/// `cfg.collector_id` if non-empty, otherwise `cfg.replica_id`.
+pub fn effective_collector_id(cfg: ShardingConfig) -> str {
+    if !cfg.collector_id.is_empty() {
+        cfg.collector_id.clone()
+    } else {
+        cfg.replica_id.clone()
+    }
+}
+
+/// Builds the OTel Operator Target Allocator HTTP SD URL:
+/// `"${trimmed_base}/jobs/${enc_job}/targets?collector_id=${enc_cid}"`.
+pub fn build_target_allocator_url(base_url: str, job_name: str, collector_id: str) -> str {
+    let trimmed_raw: str = base_url.trim()
+    let end: u64 = trimmed_raw.len()
+    while end > 0u64 && trimmed_raw.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let trimmed_base: str = trimmed_raw[0u64..end].clone()
+    let enc_job: str = ""
+    std.url.encode_component(mut enc_job, job_name)
+    let enc_cid: str = ""
+    std.url.encode_component(mut enc_cid, collector_id)
+    "${trimmed_base}/jobs/${enc_job}/targets?collector_id=${enc_cid}"
+}
+
+/// Fetches assigned targets for `job_name` from an external Target Allocator using the
+/// OTel Operator HTTP SD protocol, delegating transport, TLS, auth, JSON validation, bounded
+/// body reading, and `BodyHandle` cleanup to `discover_http_targets`.
+pub fn discover_target_allocator_job_targets(
+    cfg: ShardingConfig,
+    job_name: str,
+) -> HttpSdResult needs { http.Client, std.sys.Fs } fails { ScrapeError } {
+    let cid: str = effective_collector_id(cfg)
+    if cfg.target_allocator_url.trim().is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "target allocator url must not be empty",
+        }
+    }
+    if cid.trim().is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "target allocator collector_id (or replica_id) must not be empty",
+        }
+    }
+    let url: str = build_target_allocator_url(cfg.target_allocator_url, job_name, cid)
+    let http_cfg: HttpSdConfig = HttpSdConfig {
+        url: url
+        refresh_interval_ms: cfg.refresh_interval_ms
+        timeout_ms: cfg.timeout_ms
+        bearer_token: cfg.bearer_token.clone()
+        bearer_token_file: cfg.bearer_token_file.clone()
+        basic_auth: sh_clone_basic_auth(cfg.basic_auth)
+        tls_config: sh_clone_tls_config(cfg.tls_config)
+        allow_private_ips: cfg.allow_private_ips
+        max_response_bytes: DEFAULT_BODY_SIZE_LIMIT
+    }
+    let res: HttpSdResult = discover_http_targets(http_cfg)?
+    let gi: u64 = 0u64
+    while gi < res.groups.len() {
+        let normalized: Vec<(str, str)> = []
+        let li: u64 = 0u64
+        while li < res.groups[gi].labels.len() {
+            let (k, v): (str, str) = res.groups[gi].labels[li]
+            sh_upsert_pair(mut normalized, k, v)
+            li += 1u64
+        }
+        sh_upsert_pair(mut normalized, "__meta_target_allocator_job", job_name)
+        sh_upsert_pair(mut normalized, "__meta_target_allocator_collector_id", cid)
+        sh_sort_pairs_by_key(mut normalized)
+        res.groups[gi].labels = normalized
+        gi += 1u64
+    }
+    res
+}
+
+/// Builds the sorted, deduplicated effective external label set from `cfg`:
+/// `cfg.external_labels`, then `(cfg.cluster_label, cfg.cluster)` if non-empty,
+/// then `(cfg.replica_label, cfg.replica_id)` if non-empty.
+/// `cluster` and `replica` take precedence over colliding keys in `external_labels`.
+pub fn build_effective_external_labels(cfg: ShardingConfig) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0u64
+    while i < cfg.external_labels.len() {
+        let (k, v): (str, str) = cfg.external_labels[i]
+        sh_upsert_pair(mut out, k, v)
+        i += 1u64
+    }
+    if !cfg.cluster.is_empty() && !cfg.cluster_label.is_empty() {
+        sh_upsert_pair(mut out, cfg.cluster_label, cfg.cluster)
+    }
+    if !cfg.replica_id.is_empty() && !cfg.replica_label.is_empty() {
+        sh_upsert_pair(mut out, cfg.replica_label, cfg.replica_id)
+    }
+    sh_sort_pairs_by_key(mut out)
+    out
+}
+
+/// Stamps `external_labels`, `cluster_label`, and `replica_label` onto every row's `Attributes`
+/// across all 5 metric tables in `batch`, and attaches `bloodstream.cluster` / `bloodstream.replica`
+/// into `ResourceAttributes` when absent.
+///
+/// `replica_label` (when `cfg.replica_id` is non-empty) always overrides any existing label of the
+/// same name so HA deduplication identity cannot be spoofed by scraped targets. Other external
+/// labels follow standard Prometheus semantics (added only when absent).
+pub fn apply_external_labels_to_batch(
+    move batch: bs_core.TypedMetricBatch,
+    cfg: ShardingConfig,
+) -> bs_core.TypedMetricBatch {
+    let ext: Vec<(str, str)> = build_effective_external_labels(cfg)
+    let res_ext: Vec<(str, str)> = []
+    if !cfg.cluster.is_empty() {
+        sh_upsert_pair(mut res_ext, "bloodstream.cluster", cfg.cluster)
+    }
+    if !cfg.replica_id.is_empty() {
+        sh_upsert_pair(mut res_ext, "bloodstream.replica", cfg.replica_id)
+    }
+    sh_sort_pairs_by_key(mut res_ext)
+
+    if (ext.is_empty() && res_ext.is_empty()) || batch.is_empty() {
+        return move batch
+    }
+
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    out.strings = std.mem.replace(mut batch.strings, bs_core.StringPool.new())
+    out.expanded_str_bytes = batch.expanded_str_bytes
+    out.incompatible_native_histograms = batch.incompatible_native_histograms
+    out.incomplete_families = batch.incomplete_families
+    out.exemplars_count = batch.exemplars_count
+
+    let has_replica: bool = !cfg.replica_id.is_empty() && !cfg.replica_label.is_empty()
+    let attr_rules: Vec<ShLabelRule> = Vec.with_capacity(ext.len())
+    let ei: u64 = 0u64
+    while ei < ext.len() {
+        let (k, v): (str, str) = ext[ei]
+        let kid: u32 = out.strings.intern(k)
+        let vid: u32 = out.strings.intern(v)
+        attr_rules.push(ShLabelRule {
+            key_id: kid
+            val_id: vid
+            byte_len: std.u64.saturating_add(k.len(), v.len())
+            override_existing: has_replica && k == cfg.replica_label
+        })
+        ei += 1u64
+    }
+
+    let res_rules: Vec<ShLabelRule> = Vec.with_capacity(res_ext.len())
+    let rei: u64 = 0u64
+    while rei < res_ext.len() {
+        let (k, v): (str, str) = res_ext[rei]
+        let kid: u32 = out.strings.intern(k)
+        let vid: u32 = out.strings.intern(v)
+        res_rules.push(ShLabelRule {
+            key_id: kid
+            val_id: vid
+            byte_len: std.u64.saturating_add(k.len(), v.len())
+            override_existing: false
+        })
+        rei += 1u64
+    }
+
+    let ak: Vec<u32> = Vec.with_capacity(16u64)
+    let av: Vec<u32> = Vec.with_capacity(16u64)
+    let rk: Vec<u32> = Vec.with_capacity(8u64)
+    let rv: Vec<u32> = Vec.with_capacity(8u64)
+    let attr_rules_view: [ShLabelRule] = attr_rules.view_of()
+    let res_rules_view: [ShLabelRule] = res_rules.view_of()
+
+    // 1. Gauges
+    let gi: u64 = 0u64
+    while gi < batch.gauges.common.rows {
+        let (as_, ae): (u64, u64) = batch.gauges.common.attr_range(gi)
+        let (rs, re): (u64, u64) = batch.gauges.common.res_attr_range(gi)
+        let add_a: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.gauges.common.attr_key_ids.view_of()[as_..ae],
+            batch.gauges.common.attr_val_ids.view_of()[as_..ae],
+            attr_rules_view,
+            mut ak,
+            mut av,
+        )
+        let add_r: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.gauges.common.res_attr_key_ids.view_of()[rs..re],
+            batch.gauges.common.res_attr_val_ids.view_of()[rs..re],
+            res_rules_view,
+            mut rk,
+            mut rv,
+        )
+        out.push_gauge_ids(
+            sh_row_header(batch.gauges.common, gi),
+            batch.gauges.values[gi],
+            ak.view_of(),
+            av.view_of(),
+            rk.view_of(),
+            rv.view_of(),
+            std.u64.saturating_add(add_a, add_r),
+        )
+        gi += 1u64
+    }
+
+    // 2. Sums
+    let si: u64 = 0u64
+    while si < batch.sums.common.rows {
+        let (as_, ae): (u64, u64) = batch.sums.common.attr_range(si)
+        let (rs, re): (u64, u64) = batch.sums.common.res_attr_range(si)
+        let add_a: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.sums.common.attr_key_ids.view_of()[as_..ae],
+            batch.sums.common.attr_val_ids.view_of()[as_..ae],
+            attr_rules_view,
+            mut ak,
+            mut av,
+        )
+        let add_r: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.sums.common.res_attr_key_ids.view_of()[rs..re],
+            batch.sums.common.res_attr_val_ids.view_of()[rs..re],
+            res_rules_view,
+            mut rk,
+            mut rv,
+        )
+        out.push_sum_ids(
+            sh_row_header(batch.sums.common, si),
+            batch.sums.values[si],
+            batch.sums.aggregation_temporality[si],
+            batch.sums.is_monotonic[si],
+            ak.view_of(),
+            av.view_of(),
+            rk.view_of(),
+            rv.view_of(),
+            std.u64.saturating_add(add_a, add_r),
+        )
+        si += 1u64
+    }
+
+    // 3. Classic Histograms
+    let hi: u64 = 0u64
+    while hi < batch.histograms.common.rows {
+        let (as_, ae): (u64, u64) = batch.histograms.common.attr_range(hi)
+        let (rs, re): (u64, u64) = batch.histograms.common.res_attr_range(hi)
+        let (bs, be): (u64, u64) = batch.histograms.bucket_range(hi)
+        let (es, ee): (u64, u64) = batch.histograms.bounds_range(hi)
+        let add_a: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.histograms.common.attr_key_ids.view_of()[as_..ae],
+            batch.histograms.common.attr_val_ids.view_of()[as_..ae],
+            attr_rules_view,
+            mut ak,
+            mut av,
+        )
+        let add_r: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.histograms.common.res_attr_key_ids.view_of()[rs..re],
+            batch.histograms.common.res_attr_val_ids.view_of()[rs..re],
+            res_rules_view,
+            mut rk,
+            mut rv,
+        )
+        out.push_histogram_ids(
+            sh_row_header(batch.histograms.common, hi),
+            batch.histograms.counts[hi],
+            batch.histograms.sums[hi],
+            batch.histograms.bucket_counts.view_of()[bs..be],
+            batch.histograms.explicit_bounds.view_of()[es..ee],
+            batch.histograms.mins[hi],
+            batch.histograms.maxs[hi],
+            batch.histograms.aggregation_temporality[hi],
+            ak.view_of(),
+            av.view_of(),
+            rk.view_of(),
+            rv.view_of(),
+            std.u64.saturating_add(add_a, add_r),
+        )
+        hi += 1u64
+    }
+
+    // 4. Exponential / Native Histograms
+    let xhi: u64 = 0u64
+    while xhi < batch.exp_histograms.common.rows {
+        let (as_, ae): (u64, u64) = batch.exp_histograms.common.attr_range(xhi)
+        let (rs, re): (u64, u64) = batch.exp_histograms.common.res_attr_range(xhi)
+        let (ps, pe): (u64, u64) = batch.exp_histograms.pos_range(xhi)
+        let (ns, ne): (u64, u64) = batch.exp_histograms.neg_range(xhi)
+        let add_a: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.exp_histograms.common.attr_key_ids.view_of()[as_..ae],
+            batch.exp_histograms.common.attr_val_ids.view_of()[as_..ae],
+            attr_rules_view,
+            mut ak,
+            mut av,
+        )
+        let add_r: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.exp_histograms.common.res_attr_key_ids.view_of()[rs..re],
+            batch.exp_histograms.common.res_attr_val_ids.view_of()[rs..re],
+            res_rules_view,
+            mut rk,
+            mut rv,
+        )
+        out.push_exp_histogram_ids(
+            sh_row_header(batch.exp_histograms.common, xhi),
+            batch.exp_histograms.counts[xhi],
+            batch.exp_histograms.sums[xhi],
+            batch.exp_histograms.scales[xhi],
+            batch.exp_histograms.zero_counts[xhi],
+            batch.exp_histograms.positive_offsets[xhi],
+            batch.exp_histograms.pos_bucket_counts.view_of()[ps..pe],
+            batch.exp_histograms.negative_offsets[xhi],
+            batch.exp_histograms.neg_bucket_counts.view_of()[ns..ne],
+            batch.exp_histograms.mins[xhi],
+            batch.exp_histograms.maxs[xhi],
+            batch.exp_histograms.aggregation_temporality[xhi],
+            ak.view_of(),
+            av.view_of(),
+            rk.view_of(),
+            rv.view_of(),
+            std.u64.saturating_add(add_a, add_r),
+        )
+        xhi += 1u64
+    }
+
+    // 5. Summaries
+    let sui: u64 = 0u64
+    while sui < batch.summaries.common.rows {
+        let (as_, ae): (u64, u64) = batch.summaries.common.attr_range(sui)
+        let (rs, re): (u64, u64) = batch.summaries.common.res_attr_range(sui)
+        let (qs, qe): (u64, u64) = batch.summaries.quantile_range(sui)
+        let add_a: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.summaries.common.attr_key_ids.view_of()[as_..ae],
+            batch.summaries.common.attr_val_ids.view_of()[as_..ae],
+            attr_rules_view,
+            mut ak,
+            mut av,
+        )
+        let add_r: u64 = sh_merge_attr_ids(
+            out.strings,
+            batch.summaries.common.res_attr_key_ids.view_of()[rs..re],
+            batch.summaries.common.res_attr_val_ids.view_of()[rs..re],
+            res_rules_view,
+            mut rk,
+            mut rv,
+        )
+        out.push_summary_ids(
+            sh_row_header(batch.summaries.common, sui),
+            batch.summaries.counts[sui],
+            batch.summaries.sums[sui],
+            batch.summaries.quantiles.view_of()[qs..qe],
+            batch.summaries.quantile_values.view_of()[qs..qe],
+            ak.view_of(),
+            av.view_of(),
+            rk.view_of(),
+            rv.view_of(),
+            std.u64.saturating_add(add_a, add_r),
+        )
+        sui += 1u64
+    }
+
+    out.freeze()
+    out
+}

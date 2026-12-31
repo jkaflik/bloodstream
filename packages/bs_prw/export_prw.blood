@@ -1,0 +1,864 @@
+/// Prometheus Remote Write 2.0 (`io.prometheus.write.v2.Request`) encoder (Protobuf + Snappy).
+namespace bs_prw
+
+/// Summary counters produced by PRW 2.0 encoding.
+@derive(Copy, Eq, Show)
+pub struct PrwEncodeStats {
+    pub series: u64
+    pub samples: u64
+    pub histograms: u64
+    pub wire_bytes: u64
+}
+
+// Official io.prometheus.write.v2.Metadata.MetricType enum values.
+const EP_TYPE_COUNTER: i32 = 1i32
+const EP_TYPE_GAUGE: i32 = 2i32
+const EP_TYPE_HISTOGRAM: i32 = 3i32
+const EP_TYPE_GAUGEHISTOGRAM: i32 = 4i32
+const EP_TYPE_SUMMARY: i32 = 5i32
+
+// Official io.prometheus.write.v2.Histogram.ResetHint enum value for gauge histograms.
+const EP_RESET_HINT_GAUGE: i32 = 3i32
+
+priv struct EpEncoderState {
+    symbols: Vec<str>
+    sym_index: Map<str, u32>
+    series_blobs: Vec<Vec<u8>>
+    stats: PrwEncodeStats
+}
+
+priv fn ep_new_state() -> EpEncoderState {
+    let symbols: Vec<str> = [""]
+    let sym_index: Map<str, u32> = Map.new<str, u32>()
+    sym_index.insert("", 0u32)
+    EpEncoderState {
+        symbols: symbols
+        sym_index: sym_index
+        series_blobs: []
+        stats: PrwEncodeStats {
+            series: 0u64
+            samples: 0u64
+            histograms: 0u64
+            wire_bytes: 0u64
+        }
+    }
+}
+
+priv fn ep_intern(mut st: EpEncoderState, s: str) -> u32 {
+    if s.is_empty() {
+        return 0u32
+    }
+    match st.sym_index.lookup(s) {
+        .Some(idx) => idx,
+        .None => {
+            let idx: u32 = st.symbols.len().to_u32()
+            st.symbols.push(s.clone())
+            st.sym_index.insert(s.clone(), idx)
+            idx
+        },
+    }
+}
+
+priv fn ep_ns_to_ms(time_ns: i64) -> i64 {
+    time_ns / 1_000_000i64
+}
+
+priv fn ep_start_ns_to_ms(start_time_ns: i64) -> i64 {
+    if start_time_ns > 0i64 {
+        start_time_ns / 1_000_000i64
+    } else {
+        0i64
+    }
+}
+
+priv fn ep_bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let min_n: u64 = std.num.min<u64>(a.len, b.len)
+    let i: u64 = 0u64
+    while i < min_n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if a.len < b.len {
+        -1i32
+    } else if a.len > b.len {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn ep_pair_gt(keys: [str], vals: [str], ai: u64, bi: u64) -> bool {
+    let ak: [u8] = keys[ai]
+    let bk: [u8] = keys[bi]
+    let kc: i32 = ep_bytes_cmp(ak, bk)
+    if kc != 0i32 {
+        kc > 0i32
+    } else {
+        let av: [u8] = vals[ai]
+        let bv: [u8] = vals[bi]
+        ep_bytes_cmp(av, bv) > 0i32
+    }
+}
+
+priv fn ep_sift_down_order(
+    keys: [str],
+    vals: [str],
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap: u64 = root
+        if ep_pair_gt(keys, vals, order[left], order[swap]) {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && ep_pair_gt(keys, vals, order[right], order[swap]) {
+            swap = right
+        }
+        if swap == root {
+            return
+        }
+        let tmp: u64 = order[root]
+        order[root] = order[swap]
+        order[swap] = tmp
+        root = swap
+    }
+}
+
+priv fn ep_sort_order(keys: [str], vals: [str], mut order: Vec<u64>) {
+    let n: u64 = order.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        ep_sift_down_order(keys, vals, mut order, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: u64 = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        ep_sift_down_order(keys, vals, mut order, 0u64, end)
+    }
+}
+
+priv fn ep_build_label_refs(
+    mut st: EpEncoderState,
+    pool: bs_core.StringPool,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    metric_name: str,
+    extra_key: str,
+    extra_val: str,
+) -> Vec<u32> {
+    let svc: str = pool.get_str(common.service_name_ids[row])
+    let inst: str = pool.get_str(common.instance_ids[row])
+    let (a_start, a_end): (u64, u64) = common.attr_range(row)
+    let has_extra: bool = !extra_key.is_empty()
+    let cap: u64 = (a_end - a_start) + 4u64
+    let keys: Vec<str> = Vec.with_capacity(cap)
+    let vals: Vec<str> = Vec.with_capacity(cap)
+
+    let ai: u64 = a_start
+    while ai < a_end {
+        let ak: str = pool.get_str(common.attr_key_ids[ai])
+        let av: str = pool.get_str(common.attr_val_ids[ai])
+        let skip: bool = ak.is_empty()
+            || av.is_empty()
+            || ak == "__name__"
+            || (!svc.is_empty() && ak == "job")
+            || (!inst.is_empty() && ak == "instance")
+            || (has_extra && ak == extra_key)
+        if !skip {
+            keys.push(ak)
+            vals.push(av)
+        }
+        ai += 1u64
+    }
+
+    keys.push("__name__")
+    vals.push(metric_name.clone())
+    if !svc.is_empty() {
+        keys.push("job")
+        vals.push(svc)
+    }
+    if !inst.is_empty() {
+        keys.push("instance")
+        vals.push(inst)
+    }
+    if has_extra {
+        keys.push(extra_key.clone())
+        vals.push(extra_val.clone())
+    }
+
+    let n: u64 = keys.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        order.push(oi)
+        oi += 1u64
+    }
+    ep_sort_order(keys.view_of(), vals.view_of(), mut order)
+
+    let refs: Vec<u32> = Vec.with_capacity(n * 2u64)
+    let idx: u64 = 0u64
+    while idx < n {
+        let cur: u64 = order[idx]
+        let is_last_for_key: bool = if idx + 1u64 >= n {
+            true
+        } else {
+            keys[cur] != keys[order[idx + 1u64]]
+        }
+        if is_last_for_key && !vals[cur].is_empty() {
+            let kr: u32 = ep_intern(mut st, keys[cur])
+            let vr: u32 = ep_intern(mut st, vals[cur])
+            refs.push(kr)
+            refs.push(vr)
+        }
+        idx += 1u64
+    }
+    refs
+}
+
+priv fn ep_format_f64(v: f64) -> str {
+    if std.f64.is_nan(v) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(v) {
+        return if v > 0.0f64 { "+Inf" } else { "-Inf" }
+    }
+    if v == 0.0f64 {
+        return "0"
+    }
+    let raw: str = "${v}"
+    let bytes: [u8] = raw
+    let has_dot: bool = false
+    let has_exp: bool = false
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == 46u8 {
+            has_dot = true
+        } else if b == 101u8 || b == 69u8 {
+            has_exp = true
+        }
+        i += 1u64
+    }
+    if !has_dot || has_exp {
+        return raw
+    }
+    let end: u64 = bytes.len
+    while end > 0u64 && bytes[end - 1u64] == 48u8 {
+        end -= 1u64
+    }
+    if end > 0u64 && bytes[end - 1u64] == 46u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return "0"
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(end)
+    out.push_bytes(bytes[0u64..end])
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ep_encode_sample_msg(value: f64, ts_ms: i64, start_ms: i64) -> Vec<u8> {
+    let sw = proto.Writer.new()
+    sw.double(1u32, value)
+    sw.int64(2u32, ts_ms)
+    if start_ms > 0i64 {
+        sw.int64(3u32, start_ms)
+    }
+    sw.finish()
+}
+
+priv fn ep_write_metadata(mut w: proto.Writer, meta_type: i32, help_ref: u32, unit_ref: u32) {
+    if meta_type == 0i32 && help_ref == 0u32 && unit_ref == 0u32 {
+        return
+    }
+    let mw = proto.Writer.new()
+    if meta_type != 0i32 {
+        mw.enum_i32(1u32, meta_type)
+    }
+    if help_ref != 0u32 {
+        mw.uint32(3u32, help_ref)
+    }
+    if unit_ref != 0u32 {
+        mw.uint32(4u32, unit_ref)
+    }
+    w.message(5u32, mw.finish())
+}
+
+priv fn ep_emit_sample_series(
+    mut st: EpEncoderState,
+    pool: bs_core.StringPool,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    metric_name: str,
+    extra_key: str,
+    extra_val: str,
+    meta_type: i32,
+    value: f64,
+    ts_ms: i64,
+    start_ms: i64,
+) {
+    let label_refs: Vec<u32> = ep_build_label_refs(
+        mut st,
+        pool,
+        common,
+        row,
+        metric_name,
+        extra_key,
+        extra_val,
+    )
+    let help_ref: u32 = ep_intern(mut st, pool.get_str(common.description_ids[row]))
+    let unit_ref: u32 = ep_intern(mut st, pool.get_str(common.unit_ids[row]))
+    let sample_msg: Vec<u8> = ep_encode_sample_msg(value, ts_ms, start_ms)
+
+    let tw = proto.Writer.new()
+    tw.packed_uint32(1u32, label_refs.view_of())
+    tw.message(2u32, sample_msg.view_of())
+    ep_write_metadata(mut tw, meta_type, help_ref, unit_ref)
+    st.series_blobs.push(tw.finish())
+    st.stats.series += 1u64
+    st.stats.samples += 1u64
+}
+
+priv fn ep_encode_span_msg(offset: i32, length: u32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_sint32(1u32, offset)
+    w.present_uint32(2u32, length)
+    w.finish()
+}
+
+priv fn ep_encode_spans(
+    counts: [u64],
+    otel_offset: i32,
+    mut offs: Vec<i32>,
+    mut lens: Vec<u32>,
+    mut deltas: Vec<i64>,
+) {
+    let n: u64 = counts.len
+    if n == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < n && counts[i] == 0u64 {
+        i += 1u64
+    }
+    if i >= n {
+        return
+    }
+    let prev: i64 = 0i64
+    let first_span: bool = true
+    let gap: u64 = 0u64
+    while i < n {
+        if counts[i] == 0u64 {
+            gap += 1u64
+            i += 1u64
+            continue
+        }
+        let run_start: u64 = i
+        while i < n && counts[i] != 0u64 {
+            let v: i64 = counts[i].to_i64()
+            deltas.push(v - prev)
+            prev = v
+            i += 1u64
+        }
+        let run_len: u32 = (i - run_start).to_u32()
+        let span_off: i32 = if first_span {
+            first_span = false
+            otel_offset + run_start.to_i32() + 1i32
+        } else {
+            gap.to_i32()
+        }
+        offs.push(span_off)
+        lens.push(run_len)
+        gap = 0u64
+    }
+}
+
+priv fn ep_encode_gauges(mut st: EpEncoderState, pool: bs_core.StringPool, g: bs_core.GaugeRows) {
+    let r: u64 = 0u64
+    while r < g.common.rows {
+        let name: str = pool.get_str(g.common.metric_name_ids[r])
+        let ts_ms: i64 = ep_ns_to_ms(g.common.time_ns[r])
+        let start_ms: i64 = ep_start_ns_to_ms(g.common.start_time_ns[r])
+        let stale: bool = (g.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        let val: f64 = if stale { bs_core.stale_nan() } else { g.values[r] }
+        ep_emit_sample_series(mut st, pool, g.common, r, name, "", "", EP_TYPE_GAUGE, val, ts_ms, start_ms)
+        r += 1u64
+    }
+}
+
+priv fn ep_encode_sums(mut st: EpEncoderState, pool: bs_core.StringPool, s: bs_core.SumRows) {
+    let r: u64 = 0u64
+    while r < s.common.rows {
+        let name: str = pool.get_str(s.common.metric_name_ids[r])
+        let ts_ms: i64 = ep_ns_to_ms(s.common.time_ns[r])
+        let start_ms: i64 = ep_start_ns_to_ms(s.common.start_time_ns[r])
+        let stale: bool = (s.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        let val: f64 = if stale { bs_core.stale_nan() } else { s.values[r] }
+        let meta_type: i32 = if s.is_monotonic[r] { EP_TYPE_COUNTER } else { EP_TYPE_GAUGE }
+        ep_emit_sample_series(mut st, pool, s.common, r, name, "", "", meta_type, val, ts_ms, start_ms)
+        r += 1u64
+    }
+}
+
+priv fn ep_encode_histograms(
+    mut st: EpEncoderState,
+    pool: bs_core.StringPool,
+    h: bs_core.HistogramRows,
+) {
+    let r: u64 = 0u64
+    while r < h.common.rows {
+        let name: str = pool.get_str(h.common.metric_name_ids[r])
+        let ts_ms: i64 = ep_ns_to_ms(h.common.time_ns[r])
+        let start_ms: i64 = ep_start_ns_to_ms(h.common.start_time_ns[r])
+        let temp: i32 = h.aggregation_temporality[r]
+        let meta_type: i32 = if temp == bs_core.TEMPORALITY_UNSPECIFIED {
+            EP_TYPE_GAUGEHISTOGRAM
+        } else {
+            EP_TYPE_HISTOGRAM
+        }
+        let sum_suffix: str = if meta_type == EP_TYPE_GAUGEHISTOGRAM { "_gsum" } else { "_sum" }
+        let cnt_suffix: str = if meta_type == EP_TYPE_GAUGEHISTOGRAM { "_gcount" } else { "_count" }
+        let stale: bool = (h.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+
+        if stale {
+            let bucket_name: str = "${name}_bucket"
+            let (e_start, e_end): (u64, u64) = h.bounds_range(r)
+            let bounds_len: u64 = e_end - e_start
+            let bi: u64 = 0u64
+            while bi < bounds_len {
+                let le_str: str = ep_format_f64(h.explicit_bounds[e_start + bi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    h.common,
+                    r,
+                    bucket_name,
+                    "le",
+                    le_str,
+                    meta_type,
+                    bs_core.stale_nan(),
+                    ts_ms,
+                    start_ms,
+                )
+                bi += 1u64
+            }
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                bucket_name,
+                "le",
+                "+Inf",
+                meta_type,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+            let sum_name: str = "${name}${sum_suffix}"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                sum_name,
+                "",
+                "",
+                meta_type,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+            let cnt_name: str = "${name}${cnt_suffix}"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                cnt_name,
+                "",
+                "",
+                meta_type,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+        } else {
+            let bucket_name: str = "${name}_bucket"
+            let (b_start, b_end): (u64, u64) = h.bucket_range(r)
+            let (e_start, e_end): (u64, u64) = h.bounds_range(r)
+            let bounds_len: u64 = e_end - e_start
+            let buckets_len: u64 = b_end - b_start
+            let cum: u64 = 0u64
+            let bi: u64 = 0u64
+            while bi < bounds_len {
+                if bi < buckets_len {
+                    cum = std.u64.saturating_add(cum, h.bucket_counts[b_start + bi])
+                }
+                let le_str: str = ep_format_f64(h.explicit_bounds[e_start + bi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    h.common,
+                    r,
+                    bucket_name,
+                    "le",
+                    le_str,
+                    meta_type,
+                    cum.to_f64(),
+                    ts_ms,
+                    start_ms,
+                )
+                bi += 1u64
+            }
+            let inf_total: u64 = if buckets_len > 0u64 {
+                let tail: u64 = bounds_len
+                while tail < buckets_len {
+                    cum = std.u64.saturating_add(cum, h.bucket_counts[b_start + tail])
+                    tail += 1u64
+                }
+                cum
+            } else {
+                h.counts[r]
+            }
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                bucket_name,
+                "le",
+                "+Inf",
+                meta_type,
+                inf_total.to_f64(),
+                ts_ms,
+                start_ms,
+            )
+            let sum_name: str = "${name}${sum_suffix}"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                sum_name,
+                "",
+                "",
+                meta_type,
+                h.sums[r],
+                ts_ms,
+                start_ms,
+            )
+            let cnt_name: str = "${name}${cnt_suffix}"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                cnt_name,
+                "",
+                "",
+                meta_type,
+                h.counts[r].to_f64(),
+                ts_ms,
+                start_ms,
+            )
+        }
+        r += 1u64
+    }
+}
+
+priv fn ep_encode_exp_histograms(
+    mut st: EpEncoderState,
+    pool: bs_core.StringPool,
+    eh: bs_core.ExpHistogramRows,
+) {
+    let r: u64 = 0u64
+    while r < eh.common.rows {
+        let name: str = pool.get_str(eh.common.metric_name_ids[r])
+        let ts_ms: i64 = ep_ns_to_ms(eh.common.time_ns[r])
+        let start_ms: i64 = ep_start_ns_to_ms(eh.common.start_time_ns[r])
+        let temp: i32 = eh.aggregation_temporality[r]
+        let meta_type: i32 = if temp == bs_core.TEMPORALITY_UNSPECIFIED {
+            EP_TYPE_GAUGEHISTOGRAM
+        } else {
+            EP_TYPE_HISTOGRAM
+        }
+        let reset_hint: i32 = if meta_type == EP_TYPE_GAUGEHISTOGRAM {
+            EP_RESET_HINT_GAUGE
+        } else {
+            0i32
+        }
+        let stale: bool = (eh.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+
+        let hw = proto.Writer.new()
+        if stale {
+            hw.double(3u32, bs_core.stale_nan())
+            hw.present_sint32(4u32, eh.scales[r])
+        } else {
+            let count_val: u64 = eh.counts[r]
+            if count_val != 0u64 {
+                hw.uint64(1u32, count_val)
+            }
+            hw.double(3u32, eh.sums[r])
+            hw.present_sint32(4u32, eh.scales[r])
+            let zero_val: u64 = eh.zero_counts[r]
+            if zero_val != 0u64 {
+                hw.uint64(6u32, zero_val)
+            }
+
+            let (n_start, n_end): (u64, u64) = eh.neg_range(r)
+            let neg_offs: Vec<i32> = []
+            let neg_lens: Vec<u32> = []
+            let neg_deltas: Vec<i64> = []
+            ep_encode_spans(
+                eh.neg_bucket_counts.view_of()[n_start..n_end],
+                eh.negative_offsets[r],
+                mut neg_offs,
+                mut neg_lens,
+                mut neg_deltas,
+            )
+            let ni: u64 = 0u64
+            while ni < neg_offs.len() {
+                let sm = ep_encode_span_msg(neg_offs[ni], neg_lens[ni])
+                hw.message(8u32, sm.view_of())
+                ni += 1u64
+            }
+            if !neg_deltas.is_empty() {
+                hw.packed_sint64(9u32, neg_deltas.view_of())
+            }
+
+            let (p_start, p_end): (u64, u64) = eh.pos_range(r)
+            let pos_offs: Vec<i32> = []
+            let pos_lens: Vec<u32> = []
+            let pos_deltas: Vec<i64> = []
+            ep_encode_spans(
+                eh.pos_bucket_counts.view_of()[p_start..p_end],
+                eh.positive_offsets[r],
+                mut pos_offs,
+                mut pos_lens,
+                mut pos_deltas,
+            )
+            let pi: u64 = 0u64
+            while pi < pos_offs.len() {
+                let sm = ep_encode_span_msg(pos_offs[pi], pos_lens[pi])
+                hw.message(11u32, sm.view_of())
+                pi += 1u64
+            }
+            if !pos_deltas.is_empty() {
+                hw.packed_sint64(12u32, pos_deltas.view_of())
+            }
+        }
+        if reset_hint != 0i32 {
+            hw.enum_i32(14u32, reset_hint)
+        }
+        hw.int64(15u32, ts_ms)
+        if start_ms > 0i64 {
+            hw.int64(17u32, start_ms)
+        }
+        let hist_msg: Vec<u8> = hw.finish()
+
+        let label_refs: Vec<u32> = ep_build_label_refs(mut st, pool, eh.common, r, name, "", "")
+        let help_ref: u32 = ep_intern(mut st, pool.get_str(eh.common.description_ids[r]))
+        let unit_ref: u32 = ep_intern(mut st, pool.get_str(eh.common.unit_ids[r]))
+
+        let tw = proto.Writer.new()
+        tw.packed_uint32(1u32, label_refs.view_of())
+        tw.message(3u32, hist_msg.view_of())
+        ep_write_metadata(mut tw, meta_type, help_ref, unit_ref)
+        st.series_blobs.push(tw.finish())
+        st.stats.series += 1u64
+        st.stats.histograms += 1u64
+        r += 1u64
+    }
+}
+
+priv fn ep_encode_summaries(
+    mut st: EpEncoderState,
+    pool: bs_core.StringPool,
+    s: bs_core.SummaryRows,
+) {
+    let r: u64 = 0u64
+    while r < s.common.rows {
+        let name: str = pool.get_str(s.common.metric_name_ids[r])
+        let ts_ms: i64 = ep_ns_to_ms(s.common.time_ns[r])
+        let start_ms: i64 = ep_start_ns_to_ms(s.common.start_time_ns[r])
+        let stale: bool = (s.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        let cnt_name: str = "${name}_count"
+
+        if stale {
+            let (q_start, q_end): (u64, u64) = s.quantile_range(r)
+            let qi: u64 = q_start
+            while qi < q_end {
+                let q_str: str = ep_format_f64(s.quantiles[qi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    s.common,
+                    r,
+                    name,
+                    "quantile",
+                    q_str,
+                    EP_TYPE_SUMMARY,
+                    bs_core.stale_nan(),
+                    ts_ms,
+                    start_ms,
+                )
+                qi += 1u64
+            }
+            let sum_name: str = "${name}_sum"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                s.common,
+                r,
+                sum_name,
+                "",
+                "",
+                EP_TYPE_SUMMARY,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                s.common,
+                r,
+                cnt_name,
+                "",
+                "",
+                EP_TYPE_SUMMARY,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+        } else {
+            let (q_start, q_end): (u64, u64) = s.quantile_range(r)
+            let qi: u64 = q_start
+            while qi < q_end {
+                let q_str: str = ep_format_f64(s.quantiles[qi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    s.common,
+                    r,
+                    name,
+                    "quantile",
+                    q_str,
+                    EP_TYPE_SUMMARY,
+                    s.quantile_values[qi],
+                    ts_ms,
+                    start_ms,
+                )
+                qi += 1u64
+            }
+            let sum_name: str = "${name}_sum"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                s.common,
+                r,
+                sum_name,
+                "",
+                "",
+                EP_TYPE_SUMMARY,
+                s.sums[r],
+                ts_ms,
+                start_ms,
+            )
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                s.common,
+                r,
+                cnt_name,
+                "",
+                "",
+                EP_TYPE_SUMMARY,
+                s.counts[r].to_f64(),
+                ts_ms,
+                start_ms,
+            )
+        }
+        r += 1u64
+    }
+}
+
+/// Encodes a typed `bs_core.TypedMetricBatch` into an uncompressed `io.prometheus.write.v2.Request` protobuf.
+pub fn encode_protobuf_v2(batch: bs_core.TypedMetricBatch) -> (Vec<u8>, PrwEncodeStats) {
+    if batch.is_empty() {
+        let zero = PrwEncodeStats {
+            series: 0u64
+            samples: 0u64
+            histograms: 0u64
+            wire_bytes: 0u64
+        }
+        return ([], zero)
+    }
+
+    let st: EpEncoderState = ep_new_state()
+    ep_encode_gauges(mut st, batch.strings, batch.gauges)
+    ep_encode_sums(mut st, batch.strings, batch.sums)
+    ep_encode_histograms(mut st, batch.strings, batch.histograms)
+    ep_encode_exp_histograms(mut st, batch.strings, batch.exp_histograms)
+    ep_encode_summaries(mut st, batch.strings, batch.summaries)
+
+    let rw = proto.Writer.new()
+    let si: u64 = 0u64
+    while si < st.symbols.len() {
+        rw.present_string(4u32, st.symbols[si])
+        si += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < st.series_blobs.len() {
+        rw.message(5u32, st.series_blobs[ti].view_of())
+        ti += 1u64
+    }
+    let wire: Vec<u8> = rw.finish()
+    st.stats.wire_bytes = wire.len()
+    (wire, st.stats)
+}
+
+/// Encodes a typed `bs_core.TypedMetricBatch` into a Snappy-compressed PRW 2.0 payload.
+pub fn encode_snappy_v2(batch: bs_core.TypedMetricBatch) -> (Vec<u8>, PrwEncodeStats) {
+    let (wire, stats): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(batch)
+    if wire.is_empty() {
+        return ([], stats)
+    }
+    let compressed: Vec<u8> = snappy.compress(wire.view_of()) catch {
+        snappy.Error.OutputTooLarge
+        | snappy.Error.Truncated
+        | snappy.Error.Corrupt
+        | snappy.Error.BadMagic
+        | snappy.Error.UnsupportedChunk
+        | snappy.Error.ChecksumMismatch => {
+            let zero = PrwEncodeStats {
+                series: 0u64
+                samples: 0u64
+                histograms: 0u64
+                wire_bytes: 0u64
+            }
+            return ([], zero)
+        },
+    }
+    (compressed, stats)
+}

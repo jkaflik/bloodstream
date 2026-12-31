@@ -1,0 +1,2994 @@
+/// Streaming typed Prometheus `0.0.4` and OpenMetrics `1.0` exposition parser into `bs_core.TypedMetricBatch`.
+namespace bs_scrape
+
+const TP_NANOS_PER_MILLI: i64 = 1_000_000i64
+const TP_NANOS_PER_SEC: i64 = 1_000_000_000i64
+const TP_GROUP_HASH_SEED: u64 = 0x9e3779b97f4a7c15u64
+const TP_MAX_I64_NS_F64: f64 = 9.223372036854774e18f64
+const TP_MIN_I64_NS_F64: f64 = -9.223372036854775e18f64
+const TP_MAX_COUNT_F64: f64 = 9.223372036854774e18f64
+pub const TP_MAX_BUCKETS_PER_GROUP: u64 = 1_024u64
+
+const TP_BYTE_TAB: u8 = 9u8
+const TP_BYTE_LF: u8 = 10u8
+const TP_BYTE_CR: u8 = 13u8
+const TP_BYTE_SPACE: u8 = 32u8
+const TP_BYTE_QUOTE: u8 = 34u8
+const TP_BYTE_HASH: u8 = 35u8
+const TP_BYTE_PLUS: u8 = 43u8
+const TP_BYTE_COMMA: u8 = 44u8
+const TP_BYTE_MINUS: u8 = 45u8
+const TP_BYTE_DOT: u8 = 46u8
+const TP_BYTE_0: u8 = 48u8
+const TP_BYTE_9: u8 = 57u8
+const TP_BYTE_COLON: u8 = 58u8
+const TP_BYTE_EQ: u8 = 61u8
+const TP_BYTE_UPPER_A: u8 = 65u8
+const TP_BYTE_UPPER_E: u8 = 69u8
+const TP_BYTE_UPPER_Z: u8 = 90u8
+const TP_BYTE_BACKSLASH: u8 = 92u8
+const TP_BYTE_UNDERSCORE: u8 = 95u8
+const TP_BYTE_LOWER_A: u8 = 97u8
+const TP_BYTE_LOWER_E: u8 = 101u8
+const TP_BYTE_LOWER_N: u8 = 110u8
+const TP_BYTE_LOWER_Z: u8 = 122u8
+const TP_BYTE_LBRACE: u8 = 123u8
+const TP_BYTE_RBRACE: u8 = 125u8
+
+@derive(Copy, Eq, Show)
+priv struct TpFamilyMeta {
+    mtype: MetricType = MetricType.Untyped
+    has_type: bool = false
+    desc_id: u32 = 0u32
+    has_help: bool = false
+    unit_id: u32 = 0u32
+    has_unit: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum TpSampleRole {
+    Plain
+    CounterTotal
+    Created
+    HistBucket
+    HistSum
+    HistCount
+    SummaryQuantile
+    SummarySum
+    SummaryCount
+}
+
+priv struct TpScalarRow {
+    metric_name_id: u32
+    family_name_id: u32
+    eff_job_id: u32
+    eff_instance_id: u32
+    desc_id: u32
+    unit_id: u32
+    time_ns: i64
+    value: f64
+    attr_keys: Vec<u32>
+    attr_vals: Vec<u32>
+    res_keys: Vec<u32>
+    res_vals: Vec<u32>
+}
+
+priv struct TpCreatedEntry {
+    family_name_id: u32
+    eff_job_id: u32
+    eff_instance_id: u32
+    attr_keys: Vec<u32>
+    attr_vals: Vec<u32>
+    created_ns: i64
+}
+
+priv struct TpHistEntry {
+    family_name_id: u32
+    mtype: MetricType
+    eff_job_id: u32
+    eff_instance_id: u32
+    desc_id: u32
+    unit_id: u32
+    time_ns: i64
+    attr_keys: Vec<u32>
+    attr_vals: Vec<u32>
+    res_keys: Vec<u32>
+    res_vals: Vec<u32>
+    finite_bounds: Vec<f64>
+    finite_counts: Vec<u64>
+    has_inf: bool
+    inf_count: u64
+    has_sum: bool
+    sum: f64
+    has_count: bool
+    count: u64
+}
+
+priv struct TpSummaryEntry {
+    family_name_id: u32
+    eff_job_id: u32
+    eff_instance_id: u32
+    desc_id: u32
+    unit_id: u32
+    time_ns: i64
+    attr_keys: Vec<u32>
+    attr_vals: Vec<u32>
+    res_keys: Vec<u32>
+    res_vals: Vec<u32>
+    quantiles: Vec<f64>
+    quantile_values: Vec<f64>
+    has_sum: bool
+    sum: f64
+    has_count: bool
+    count: u64
+}
+
+/// Streaming typed Prometheus `0.0.4` and OpenMetrics `1.0` exposition parser.
+///
+/// Accepts arbitrary byte chunk boundaries via `feed()`, buffers family points so
+/// out-of-order `_created`, `_bucket`, `_sum`, `_count`, and `quantile` series are
+/// reconstructed deterministically in `finish()`, updates `TargetScrapeState` atomically
+/// only when parsing succeeds, and emits typed rows into `bs_core.TypedMetricBatch`.
+pub struct TypedTextParser {
+    priv ctx: ParseTargetContext
+    priv format: ExpositionFormat
+    priv stats: ScrapeStats
+    priv families: Map<str, TpFamilyMeta>
+    priv saw_eof: bool
+    priv labels_init: bool
+    priv job_key_id: u32
+    priv instance_key_id: u32
+    priv default_job_id: u32
+    priv default_instance_id: u32
+    priv res_service_name_key_id: u32
+    priv res_service_instance_key_id: u32
+    priv le_key_id: u32
+    priv quantile_key_id: u32
+    priv out_attr_keys: Vec<u32>
+    priv out_attr_vals: Vec<u32>
+    priv gauges: Vec<TpScalarRow>
+    priv counters: Vec<TpScalarRow>
+    priv created_entries: Vec<TpCreatedEntry>
+    priv created_index: Map<u64, Vec<u64>>
+    priv hist_entries: Vec<TpHistEntry>
+    priv hist_index: Map<u64, Vec<u64>>
+    priv summary_entries: Vec<TpSummaryEntry>
+    priv summary_index: Map<u64, Vec<u64>>
+}
+
+/// Creates a new streaming typed parser for one target scrape and exposition format.
+pub fn TypedTextParser.new(ctx: ParseTargetContext, format: ExpositionFormat) -> TypedTextParser {
+    TypedTextParser {
+        ctx: ctx.clone()
+        format: format
+        stats: ScrapeStats.empty()
+        families: Map.new()
+        saw_eof: false
+        labels_init: false
+        job_key_id: 0u32
+        instance_key_id: 0u32
+        default_job_id: 0u32
+        default_instance_id: 0u32
+        res_service_name_key_id: 0u32
+        res_service_instance_key_id: 0u32
+        le_key_id: 0u32
+        quantile_key_id: 0u32
+        out_attr_keys: Vec.with_capacity(16u64)
+        out_attr_vals: Vec.with_capacity(16u64)
+        gauges: []
+        counters: []
+        created_entries: []
+        created_index: Map.new()
+        hist_entries: []
+        hist_index: Map.new()
+        summary_entries: []
+        summary_index: Map.new()
+    }
+}
+
+/// Updates the parser's negotiated exposition format before feeding response chunks.
+pub fn TypedTextParser.set_format(mut p: TypedTextParser, format: ExpositionFormat) {
+    p.format = format
+}
+
+/// Returns a snapshot of scrape stats accumulated so far.
+pub fn TypedTextParser.current_stats(p: TypedTextParser) -> ScrapeStats {
+    p.stats.clone()
+}
+
+/// Feeds an arbitrary chunk of UTF-8 exposition bytes into the parser.
+pub fn TypedTextParser.feed(
+    mut p: TypedTextParser,
+    chunk: [u8],
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    if !p.labels_init {
+        p.tp_init_labels(mut batch, mut scratch)
+    }
+    let n: u64 = chunk.len
+    if n == 0u64 {
+        return
+    }
+    p.stats.decoded_bytes = std.u64.saturating_add(p.stats.decoded_bytes, n)
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, n, TP_BYTE_LF)
+        if nl < n {
+            let seg: [u8] = chunk[pos..nl]
+            if scratch.line_buf.is_empty() {
+                if seg.len > DEFAULT_MAX_LINE_BYTES {
+                    fail tp_body_too_large_err("scrape line exceeds max_line_bytes limit")
+                }
+                let line: [u8] = tp_strip_trailing_cr(seg)
+                p.tp_process_line(line, mut batch, mut scratch)?
+            } else {
+                if std.u64.saturating_add(scratch.line_buf.len(), seg.len) > DEFAULT_MAX_LINE_BYTES {
+                    fail tp_body_too_large_err("scrape line exceeds max_line_bytes limit")
+                }
+                scratch.line_buf.push_bytes(seg)
+                let pending: Vec<u8> = std.mem.replace(mut scratch.line_buf, [])
+                let line: [u8] = tp_strip_trailing_cr(pending.view_of())
+                let res: Result<(), ScrapeError> = try p.tp_process_line(line, mut batch, mut scratch)
+                pending.clear()
+                scratch.line_buf = pending
+                res?
+            }
+            pos = nl + 1u64
+        } else {
+            let rem: [u8] = chunk[pos..n]
+            if std.u64.saturating_add(scratch.line_buf.len(), rem.len) > DEFAULT_MAX_LINE_BYTES {
+                fail tp_body_too_large_err("scrape line exceeds max_line_bytes limit")
+            }
+            scratch.line_buf.push_bytes(rem)
+            pos = n
+        }
+    }
+}
+
+/// Flushes any trailing line, verifies OpenMetrics `# EOF`, reconstructs typed
+/// families (counters, classic histograms, summaries), updates `state` for counter
+/// resets and staleness, emits markers for unseen series, and returns final stats.
+pub fn TypedTextParser.finish(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+) -> ScrapeStats fails { ScrapeError } {
+    p.tp_finish_internal(mut batch, mut scratch, mut state, true)?
+}
+
+priv fn TypedTextParser.tp_finish_internal(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) -> ScrapeStats fails { ScrapeError } {
+    if !p.labels_init {
+        p.tp_init_labels(mut batch, mut scratch)
+    }
+    if !scratch.line_buf.is_empty() {
+        let pending: Vec<u8> = std.mem.replace(mut scratch.line_buf, [])
+        let line: [u8] = tp_strip_trailing_cr(pending.view_of())
+        let res: Result<(), ScrapeError> = try p.tp_process_line(line, mut batch, mut scratch)
+        pending.clear()
+        scratch.line_buf = pending
+        res?
+    }
+    if p.format == ExpositionFormat.OpenMetrics && !p.saw_eof {
+        fail tp_parse_err("OpenMetrics stream missing terminating # EOF")
+    }
+
+    // Pre-validate max_expanded_bytes across buffered emissions before mutating `state`.
+    p.tp_check_expanded_bytes_budget(batch)?
+
+    if use_state {
+        state.begin_scrape()
+    }
+
+    let gi: u64 = 0u64
+    let gn: u64 = p.gauges.len()
+    while gi < gn {
+        p.tp_emit_gauge(p.gauges[gi], mut batch, mut state, use_state)?
+        gi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    let cn: u64 = p.counters.len()
+    while ci < cn {
+        p.tp_emit_counter(p.counters[ci], mut batch, mut state, use_state)?
+        ci += 1u64
+    }
+
+    let hi: u64 = 0u64
+    let hn: u64 = p.hist_entries.len()
+    while hi < hn {
+        p.tp_emit_histogram(p.hist_entries[hi], mut batch, mut state, use_state)?
+        hi += 1u64
+    }
+
+    let si: u64 = 0u64
+    let sn: u64 = p.summary_entries.len()
+    while si < sn {
+        p.tp_emit_summary(p.summary_entries[si], mut batch, mut state, use_state)?
+        si += 1u64
+    }
+
+    if use_state {
+        let stale_count: u64 = state.emit_stale_unseen(p.ctx.scrape_time_ns, mut batch)
+        p.stats.stale_markers += stale_count
+    }
+
+    p.stats
+}
+
+/// Convenience wrapper for one-off/stateless parsing using a fresh temporary `TargetScrapeState`.
+pub fn TypedTextParser.finish_stateless(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) -> ScrapeStats fails { ScrapeError } {
+    let temp_state: TargetScrapeState = TargetScrapeState.new(DEFAULT_SAMPLE_LIMIT)
+    p.finish(mut batch, mut scratch, mut temp_state)?
+}
+
+/// Flushes any trailing line, verifies OpenMetrics `# EOF`, and emits typed rows
+/// without touching `TargetScrapeState` or synthesizing `start_time_ns` from `sample_time_ns`.
+///
+/// Intended to run before metric relabeling followed by `TargetScrapeState.reconcile_batch`,
+/// so rows without an explicit `_created` timestamp carry `start_time_ns == 0`.
+pub fn TypedTextParser.finish_for_relabel(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) -> ScrapeStats fails { ScrapeError } {
+    let unused_state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 0u64)
+    p.tp_finish_internal(mut batch, mut scratch, mut unused_state, false)?
+}
+
+/// Convenience helper that parses a complete Prometheus `0.0.4` or OpenMetrics `1.0`
+/// buffer in a single call.
+pub fn parse_exposition_typed(
+    data: [u8],
+    ctx: ParseTargetContext,
+    format: ExpositionFormat,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+) -> ScrapeStats fails { ScrapeError } {
+    let parser: TypedTextParser = TypedTextParser.new(ctx, format)
+    parser.feed(data, mut batch, mut scratch)?
+    parser.finish(mut batch, mut scratch, mut state)?
+}
+
+priv fn tp_parse_err(msg: str) -> ScrapeError {
+    ScrapeError {
+        kind: ScrapeErrorKind.Parse
+        msg: msg.clone()
+        status_code: 0u16
+    }
+}
+
+priv fn tp_sample_limit_err(limit: u64) -> ScrapeError {
+    ScrapeError {
+        kind: ScrapeErrorKind.SampleLimit
+        msg: "scrape exceeded sample_limit of $limit"
+        status_code: 0u16
+    }
+}
+
+priv fn tp_body_too_large_err(msg: str) -> ScrapeError {
+    ScrapeError {
+        kind: ScrapeErrorKind.BodyTooLarge
+        msg: msg.clone()
+        status_code: 0u16
+    }
+}
+
+priv fn TypedTextParser.tp_init_labels(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) {
+    scratch.line_buf.clear()
+    scratch.target_label_keys.clear()
+    scratch.target_label_vals.clear()
+    scratch.res_key_ids.clear()
+    scratch.res_val_ids.clear()
+
+    p.job_key_id = batch.strings.intern("job")
+    p.instance_key_id = batch.strings.intern("instance")
+    p.res_service_name_key_id = batch.strings.intern("service.name")
+    p.res_service_instance_key_id = batch.strings.intern("service.instance.id")
+    p.le_key_id = batch.strings.intern("le")
+    p.quantile_key_id = batch.strings.intern("quantile")
+
+    let (eff_job, eff_instance): (str, str) = resolve_target_identity(
+        p.ctx.job_name,
+        p.ctx.instance,
+        p.ctx.target_labels.view_of(),
+    )
+    p.default_job_id = batch.strings.intern(eff_job)
+    p.default_instance_id = batch.strings.intern(eff_instance)
+
+    let has_job: bool = false
+    let has_instance: bool = false
+    let i: u64 = 0u64
+    let n: u64 = p.ctx.target_labels.len()
+    while i < n {
+        let (lk, lv): (str, str) = p.ctx.target_labels[i]
+        let kid: u32 = batch.strings.intern(lk)
+        let vid: u32 = if kid == p.job_key_id {
+            has_job = true
+            p.default_job_id
+        } else if kid == p.instance_key_id {
+            has_instance = true
+            p.default_instance_id
+        } else {
+            batch.strings.intern(lv)
+        }
+        let existing_idx: Option<u64> = tp_find_key_id(scratch.target_label_keys.view_of(), kid)
+        match existing_idx {
+            .Some(idx) => {
+                scratch.target_label_vals[idx] = vid
+            },
+            .None => {
+                scratch.target_label_keys.push(kid)
+                scratch.target_label_vals.push(vid)
+            },
+        }
+        i += 1u64
+    }
+
+    if !has_job && p.default_job_id != 0u32 {
+        scratch.target_label_keys.push(p.job_key_id)
+        scratch.target_label_vals.push(p.default_job_id)
+    }
+    if !has_instance && p.default_instance_id != 0u32 {
+        scratch.target_label_keys.push(p.instance_key_id)
+        scratch.target_label_vals.push(p.default_instance_id)
+    }
+
+    p.labels_init = true
+}
+
+priv fn tp_find_key_id(keys: [u32], needle: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = keys.len
+    while i < n {
+        if keys[i] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_has_key_id(keys: [u32], needle: u32) -> bool {
+    tp_find_key_id(keys, needle) is .Some(_)
+}
+
+priv fn tp_has_key_bytes(batch: bs_core.TypedMetricBatch, keys: [u32], needle: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = keys.len
+    while i < n {
+        if std.bytes.eq(batch.strings.get_bytes(keys[i]), needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tp_is_ws(b: u8) -> bool {
+    b == TP_BYTE_SPACE || b == TP_BYTE_TAB
+}
+
+priv fn tp_is_blank_ws(b: u8) -> bool {
+    b == TP_BYTE_SPACE || b == TP_BYTE_TAB || b == TP_BYTE_CR || b == 11u8 || b == 12u8
+}
+
+priv fn tp_is_ascii_alpha(b: u8) -> bool {
+    (b >= TP_BYTE_LOWER_A && b <= TP_BYTE_LOWER_Z) || (b >= TP_BYTE_UPPER_A && b <= TP_BYTE_UPPER_Z)
+}
+
+priv fn tp_is_ascii_digit(b: u8) -> bool {
+    b >= TP_BYTE_0 && b <= TP_BYTE_9
+}
+
+priv fn tp_is_metric_name_start(b: u8) -> bool {
+    tp_is_ascii_alpha(b) || b == TP_BYTE_UNDERSCORE || b == TP_BYTE_COLON
+}
+
+priv fn tp_is_metric_name_char(b: u8) -> bool {
+    tp_is_ascii_alpha(b) || tp_is_ascii_digit(b) || b == TP_BYTE_UNDERSCORE || b == TP_BYTE_COLON
+}
+
+priv fn tp_is_label_name_start(b: u8) -> bool {
+    tp_is_ascii_alpha(b) || b == TP_BYTE_UNDERSCORE
+}
+
+priv fn tp_is_label_name_char(b: u8) -> bool {
+    tp_is_ascii_alpha(b) || tp_is_ascii_digit(b) || b == TP_BYTE_UNDERSCORE
+}
+
+priv fn tp_strip_trailing_cr(line: [u8]) -> [u8] {
+    if line.len > 0u64 && line[line.len - 1u64] == TP_BYTE_CR {
+        line[0u64..line.len - 1u64]
+    } else {
+        line
+    }
+}
+
+priv fn tp_skip_ws(line: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    let n: u64 = line.len
+    while i < n && tp_is_ws(line[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tp_scan_token_end(line: [u8], pos: u64) -> u64 {
+    let i: u64 = pos
+    let n: u64 = line.len
+    while i < n && !tp_is_ws(line[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tp_scan_metric_name_end(line: [u8], pos: u64) -> u64 {
+    if pos >= line.len || !tp_is_metric_name_start(line[pos]) {
+        return pos
+    }
+    let i: u64 = pos + 1u64
+    let n: u64 = line.len
+    while i < n && tp_is_metric_name_char(line[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tp_scan_label_name_end(line: [u8], pos: u64) -> u64 {
+    if pos >= line.len || !tp_is_label_name_start(line[pos]) {
+        return pos
+    }
+    let i: u64 = pos + 1u64
+    let n: u64 = line.len
+    while i < n && tp_is_label_name_char(line[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn tp_is_blank_line(line: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = line.len
+    while i < n {
+        if !tp_is_blank_ws(line[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tp_bytes_eq_lit(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    std.bytes.eq(a, b)
+}
+
+priv fn tp_ends_with_bytes(hay: [u8], suffix: str) -> bool {
+    let s: [u8] = suffix
+    if hay.len <= s.len {
+        return false
+    }
+    let start: u64 = hay.len - s.len
+    std.bytes.eq(hay[start..hay.len], s)
+}
+
+priv fn tp_floor_utf8_boundary(bytes: [u8], max_len: u64) -> u64 {
+    if bytes.len <= max_len {
+        return bytes.len
+    }
+    let pos: u64 = max_len
+    while pos > 0u64 && bytes[pos] >= 128u8 && bytes[pos] < 192u8 {
+        pos -= 1u64
+    }
+    pos
+}
+
+priv fn tp_unescape_help(
+    src: [u8],
+    allow_quote_escape: bool,
+    mut out: Vec<u8>,
+) fails { ScrapeError } {
+    out.clear()
+    let i: u64 = 0u64
+    let n: u64 = src.len
+    while i < n {
+        let b: u8 = src[i]
+        if b == TP_BYTE_BACKSLASH && i + 1u64 < n {
+            let next: u8 = src[i + 1u64]
+            if next == TP_BYTE_BACKSLASH {
+                out.push(TP_BYTE_BACKSLASH)
+                i += 2u64
+            } else if next == TP_BYTE_LOWER_N {
+                out.push(TP_BYTE_LF)
+                i += 2u64
+            } else if allow_quote_escape && next == TP_BYTE_QUOTE {
+                out.push(TP_BYTE_QUOTE)
+                i += 2u64
+            } else {
+                out.push(b)
+                i += 1u64
+            }
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    std.bytes.validate_utf8(out.view_of()) catch {
+        _ => fail tp_parse_err("# HELP docstring is not valid UTF-8"),
+    }
+}
+
+priv fn tp_unescape_label_value(
+    line: [u8],
+    start: u64,
+    mut out: Vec<u8>,
+) -> u64 fails { ScrapeError } {
+    out.clear()
+    let i: u64 = start
+    let n: u64 = line.len
+    while i < n {
+        let b: u8 = line[i]
+        if b == TP_BYTE_QUOTE {
+            std.bytes.validate_utf8(out.view_of()) catch {
+                _ => fail tp_parse_err("label value is not valid UTF-8"),
+            }
+            return i + 1u64
+        }
+        if b == TP_BYTE_LF || b == TP_BYTE_CR {
+            fail tp_parse_err("unescaped newline in label value")
+        }
+        if b == TP_BYTE_BACKSLASH {
+            if i + 1u64 >= n {
+                fail tp_parse_err("unterminated escape sequence in label value")
+            }
+            let esc: u8 = line[i + 1u64]
+            if esc == TP_BYTE_BACKSLASH {
+                out.push(TP_BYTE_BACKSLASH)
+            } else if esc == TP_BYTE_QUOTE {
+                out.push(TP_BYTE_QUOTE)
+            } else if esc == TP_BYTE_LOWER_N {
+                out.push(TP_BYTE_LF)
+            } else if esc == TP_BYTE_LF || esc == TP_BYTE_CR {
+                fail tp_parse_err("unescaped newline in label value")
+            } else {
+                out.push(TP_BYTE_BACKSLASH)
+                out.push(esc)
+            }
+            i += 2u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    fail tp_parse_err("unterminated quoted label value")
+}
+
+priv fn tp_eq_ascii_ci_bytes(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len
+    while i < n {
+        let ca: u8 = a[i]
+        let cb: u8 = b[i]
+        if ca >= TP_BYTE_UPPER_A && ca <= TP_BYTE_UPPER_Z {
+            ca += 32u8
+        }
+        if cb >= TP_BYTE_UPPER_A && cb <= TP_BYTE_UPPER_Z {
+            cb += 32u8
+        }
+        if ca != cb {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tp_parse_prom_float(tok: [u8]) -> f64 fails { ScrapeError } {
+    let n: u64 = tok.len
+    if n == 0u64 {
+        fail tp_parse_err("empty sample value")
+    }
+    if tp_eq_ascii_ci_bytes(tok, "+inf") || tp_eq_ascii_ci_bytes(tok, "inf") {
+        return std.f64.INFINITY
+    }
+    if tp_eq_ascii_ci_bytes(tok, "-inf") {
+        return std.f64.NEG_INFINITY
+    }
+    if tp_eq_ascii_ci_bytes(tok, "nan") {
+        return std.f64.NAN
+    }
+    let first: u8 = tok[0u64]
+    if !tp_is_ascii_digit(first) && first != TP_BYTE_PLUS && first != TP_BYTE_MINUS && first != TP_BYTE_DOT {
+        fail tp_parse_err("invalid sample value")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = tok[i]
+        if b == TP_BYTE_UNDERSCORE || b == 120u8 || b == 88u8 {
+            fail tp_parse_err("invalid sample value")
+        }
+        i += 1u64
+    }
+    std.num.parse_f64_bytes(tok) catch {
+        _ => fail tp_parse_err("invalid float sample value"),
+    }
+}
+
+priv fn tp_is_valid_int_token(tok: [u8]) -> bool {
+    let n: u64 = tok.len
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if tok[0u64] == TP_BYTE_PLUS || tok[0u64] == TP_BYTE_MINUS {
+        if n == 1u64 {
+            return false
+        }
+        i = 1u64
+    }
+    while i < n {
+        if !tp_is_ascii_digit(tok[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tp_parse_timestamp_ms(tok: [u8]) -> i64 fails { ScrapeError } {
+    if !tp_is_valid_int_token(tok) {
+        fail tp_parse_err("invalid sample timestamp")
+    }
+    let s: str = std.text.from_utf8_slice(tok) catch {
+        _ => fail tp_parse_err("invalid sample timestamp UTF-8"),
+    }
+    let ts_opt: Option<i64> = try std.text.parse_i64(s)
+    let .Some(ts_ms) = ts_opt else {
+        fail tp_parse_err("invalid or out-of-range sample timestamp")
+    }
+    let ns_opt: Option<i64> = try std.i64.checked_mul(ts_ms, TP_NANOS_PER_MILLI)
+    let .Some(ns) = ns_opt else {
+        fail tp_parse_err("sample timestamp overflows int64 nanoseconds")
+    }
+    ns
+}
+
+/// Parses an OpenMetrics floating-point timestamp in seconds into exact `i64` nanoseconds.
+///
+/// Decimal forms (`1700000000.123456789`) are parsed digit-by-digit to avoid IEEE-754 drift;
+/// scientific notation (`1.7e9`) falls back to `parse_f64_bytes * 1e9` with finite/range checks.
+priv fn tp_parse_openmetrics_timestamp_ns(tok: [u8]) -> i64 fails { ScrapeError } {
+    let n: u64 = tok.len
+    if n == 0u64 {
+        fail tp_parse_err("empty OpenMetrics timestamp")
+    }
+    let has_exp: bool = false
+    let ci: u64 = 0u64
+    while ci < n {
+        let b: u8 = tok[ci]
+        if b == TP_BYTE_UNDERSCORE || b == 120u8 || b == 88u8 {
+            fail tp_parse_err("invalid OpenMetrics timestamp")
+        }
+        if b == TP_BYTE_LOWER_E || b == TP_BYTE_UPPER_E {
+            has_exp = true
+        }
+        ci += 1u64
+    }
+
+    if has_exp {
+        let sec_f: f64 = tp_parse_prom_float(tok)?
+        if !std.f64.is_finite(sec_f) {
+            fail tp_parse_err("OpenMetrics timestamp must be finite")
+        }
+        let ns_f: f64 = sec_f * 1_000_000_000.0f64
+        if !std.f64.is_finite(ns_f) || ns_f > TP_MAX_I64_NS_F64 || ns_f < TP_MIN_I64_NS_F64 {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        return std.f64.round(ns_f).to_i64()
+    }
+
+    let i: u64 = 0u64
+    let neg: bool = false
+    if tok[0u64] == TP_BYTE_MINUS {
+        neg = true
+        i = 1u64
+    } else if tok[0u64] == TP_BYTE_PLUS {
+        i = 1u64
+    }
+    if i >= n {
+        fail tp_parse_err("invalid OpenMetrics timestamp")
+    }
+
+    let sec_abs: i64 = 0i64
+    let int_digits: u64 = 0u64
+    while i < n && tp_is_ascii_digit(tok[i]) {
+        let d: i64 = (tok[i] - TP_BYTE_0).to_i64()
+        let mul_opt: Option<i64> = try std.i64.checked_mul(sec_abs, 10i64)
+        let .Some(m) = mul_opt else {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        let add_opt: Option<i64> = try std.i64.checked_add(m, d)
+        let .Some(a) = add_opt else {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        sec_abs = a
+        int_digits += 1u64
+        i += 1u64
+    }
+
+    let frac_ns: i64 = 0i64
+    let frac_digits: u64 = 0u64
+    let scale: i64 = 100_000_000i64
+    let round_up: bool = false
+
+    if i < n && tok[i] == TP_BYTE_DOT {
+        i += 1u64
+        while i < n && tp_is_ascii_digit(tok[i]) {
+            let d: i64 = (tok[i] - TP_BYTE_0).to_i64()
+            if frac_digits < 9u64 {
+                frac_ns += d * scale
+                scale = scale / 10i64
+            } else if frac_digits == 9u64 && d >= 5i64 {
+                round_up = true
+            }
+            frac_digits += 1u64
+            i += 1u64
+        }
+    }
+
+    if i != n || (int_digits == 0u64 && frac_digits == 0u64) {
+        fail tp_parse_err("invalid OpenMetrics timestamp")
+    }
+
+    if round_up {
+        frac_ns += 1i64
+        if frac_ns >= TP_NANOS_PER_SEC {
+            frac_ns -= TP_NANOS_PER_SEC
+            let sec_inc_opt: Option<i64> = try std.i64.checked_add(sec_abs, 1i64)
+            let .Some(si) = sec_inc_opt else {
+                fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+            }
+            sec_abs = si
+        }
+    }
+
+    let sec_ns_opt: Option<i64> = try std.i64.checked_mul(sec_abs, TP_NANOS_PER_SEC)
+    let .Some(sec_ns) = sec_ns_opt else {
+        fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+    }
+    if neg {
+        let neg_sec_opt: Option<i64> = try std.i64.checked_neg(sec_ns)
+        let .Some(ns) = neg_sec_opt else {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        let sub_opt: Option<i64> = try std.i64.checked_sub(ns, frac_ns)
+        let .Some(total) = sub_opt else {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        total
+    } else {
+        let add_opt: Option<i64> = try std.i64.checked_add(sec_ns, frac_ns)
+        let .Some(total) = add_opt else {
+            fail tp_parse_err("OpenMetrics timestamp overflows int64 nanoseconds")
+        }
+        total
+    }
+}
+
+priv fn tp_parse_created_ns(tok: [u8], val: f64) -> i64 {
+    if !std.f64.is_finite(val) || val <= 0.0f64 {
+        return 0i64
+    }
+    let parsed: Result<i64, ScrapeError> = try tp_parse_openmetrics_timestamp_ns(tok)
+    match parsed {
+        .Ok(ns) => if ns > 0i64 { ns } else { 0i64 },
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn tp_prom_count_to_u64(v: f64) -> u64 fails { ScrapeError } {
+    if !std.f64.is_finite(v) || v < 0.0f64 || v > TP_MAX_COUNT_F64 {
+        fail tp_parse_err("invalid histogram or summary count value")
+    }
+    std.f64.round(v).to_i64().to_u64()
+}
+
+priv fn TypedTextParser.tp_process_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    if tp_is_blank_line(line) {
+        return
+    }
+    if p.format == ExpositionFormat.OpenMetrics && p.saw_eof {
+        fail tp_parse_err("unexpected line after OpenMetrics # EOF")
+    }
+    let pos: u64 = tp_skip_ws(line, 0u64)
+    if pos >= line.len {
+        return
+    }
+    if line[pos] == TP_BYTE_HASH {
+        p.tp_process_comment_line(line, pos + 1u64, mut batch, mut scratch)?
+        return
+    }
+    p.tp_process_sample_line(line, pos, mut batch, mut scratch)?
+}
+
+priv fn TypedTextParser.tp_process_comment_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    let pos: u64 = tp_skip_ws(line, start)
+    if pos >= line.len {
+        return
+    }
+    let kw_end: u64 = tp_scan_token_end(line, pos)
+    let kw: [u8] = line[pos..kw_end]
+    if tp_bytes_eq_lit(kw, "HELP") {
+        p.tp_process_help_line(line, kw_end, mut batch, mut scratch)?
+    } else if tp_bytes_eq_lit(kw, "TYPE") {
+        p.tp_process_type_line(line, kw_end)?
+    } else if tp_bytes_eq_lit(kw, "UNIT") {
+        p.tp_process_unit_line(line, kw_end, mut batch)?
+    } else if tp_bytes_eq_lit(kw, "EOF") {
+        let tail: u64 = tp_skip_ws(line, kw_end)
+        if tail < line.len {
+            if p.format == ExpositionFormat.OpenMetrics {
+                fail tp_parse_err("# EOF has unexpected trailing tokens")
+            }
+            return
+        }
+        p.saw_eof = true
+    }
+}
+
+priv fn TypedTextParser.tp_process_help_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    let pos: u64 = tp_skip_ws(line, start)
+    if pos >= line.len {
+        fail tp_parse_err("# HELP missing metric name")
+    }
+    let name_end: u64 = tp_scan_metric_name_end(line, pos)
+    if name_end == pos {
+        fail tp_parse_err("# HELP has invalid metric name")
+    }
+    let name_bytes: [u8] = line[pos..name_end]
+
+    let text_start: u64 = tp_skip_ws(line, name_end)
+    let allow_quote_esc: bool = p.format == ExpositionFormat.OpenMetrics
+    let desc_id: u32 = if text_start < line.len {
+        tp_unescape_help(line[text_start..line.len], allow_quote_esc, mut scratch.unescape_buf)?
+        let cap: u64 = tp_floor_utf8_boundary(scratch.unescape_buf.view_of(), DEFAULT_MAX_HELP_BYTES)
+        batch.strings.intern_bytes(scratch.unescape_buf.view_of()[0u64..cap])
+    } else {
+        0u32
+    }
+
+    let existing: Option<TpFamilyMeta> = std.Map.lookup_bytes(p.families, name_bytes)
+    let meta: TpFamilyMeta = match existing {
+        .Some(m) => TpFamilyMeta {
+            mtype: m.mtype
+            has_type: m.has_type
+            desc_id: desc_id
+            has_help: true
+            unit_id: m.unit_id
+            has_unit: m.has_unit
+        },
+        .None => TpFamilyMeta {
+            mtype: MetricType.Untyped
+            has_type: false
+            desc_id: desc_id
+            has_help: true
+            unit_id: 0u32
+            has_unit: false
+        },
+    }
+    let name_str: str = std.text.from_utf8_slice(name_bytes) catch {
+        _ => fail tp_parse_err("# HELP metric name is not valid UTF-8"),
+    }
+    std.Map.insert(mut p.families, move name_str, move meta)
+}
+
+priv fn TypedTextParser.tp_process_type_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+) fails { ScrapeError } {
+    let pos: u64 = tp_skip_ws(line, start)
+    if pos >= line.len {
+        fail tp_parse_err("# TYPE missing metric name")
+    }
+    let name_end: u64 = tp_scan_metric_name_end(line, pos)
+    if name_end == pos {
+        fail tp_parse_err("# TYPE has invalid metric name")
+    }
+    let name_bytes: [u8] = line[pos..name_end]
+
+    let type_start: u64 = tp_skip_ws(line, name_end)
+    if type_start >= line.len {
+        fail tp_parse_err("# TYPE missing metric type")
+    }
+    let type_end: u64 = tp_scan_token_end(line, type_start)
+    let type_bytes: [u8] = line[type_start..type_end]
+
+    let tail: u64 = tp_skip_ws(line, type_end)
+    if tail < line.len {
+        fail tp_parse_err("# TYPE has unexpected trailing tokens")
+    }
+
+    let mtype_opt: Option<MetricType> = parse_metric_type_bytes(type_bytes)
+    let .Some(mtype) = mtype_opt else {
+        fail tp_parse_err("# TYPE has unknown metric type")
+    }
+
+    let existing: Option<TpFamilyMeta> = std.Map.lookup_bytes(p.families, name_bytes)
+    let meta: TpFamilyMeta = match existing {
+        .Some(m) => TpFamilyMeta {
+            mtype: mtype
+            has_type: true
+            desc_id: m.desc_id
+            has_help: m.has_help
+            unit_id: m.unit_id
+            has_unit: m.has_unit
+        },
+        .None => TpFamilyMeta {
+            mtype: mtype
+            has_type: true
+            desc_id: 0u32
+            has_help: false
+            unit_id: 0u32
+            has_unit: false
+        },
+    }
+    let name_str: str = std.text.from_utf8_slice(name_bytes) catch {
+        _ => fail tp_parse_err("# TYPE metric name is not valid UTF-8"),
+    }
+    std.Map.insert(mut p.families, move name_str, move meta)
+}
+
+priv fn TypedTextParser.tp_process_unit_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+    mut batch: bs_core.TypedMetricBatch,
+) fails { ScrapeError } {
+    let pos: u64 = tp_skip_ws(line, start)
+    if pos >= line.len {
+        if p.format == ExpositionFormat.OpenMetrics {
+            fail tp_parse_err("# UNIT missing metric name")
+        }
+        return
+    }
+    let name_end: u64 = tp_scan_metric_name_end(line, pos)
+    if name_end == pos {
+        if p.format == ExpositionFormat.OpenMetrics {
+            fail tp_parse_err("# UNIT has invalid metric name")
+        }
+        return
+    }
+    let name_bytes: [u8] = line[pos..name_end]
+
+    let unit_start: u64 = tp_skip_ws(line, name_end)
+    let unit_id: u32 = 0u32
+    if unit_start < line.len {
+        let unit_end: u64 = tp_scan_token_end(line, unit_start)
+        let tail: u64 = tp_skip_ws(line, unit_end)
+        if tail < line.len && p.format == ExpositionFormat.OpenMetrics {
+            fail tp_parse_err("# UNIT has unexpected trailing tokens")
+        }
+        let unit_bytes: [u8] = line[unit_start..unit_end]
+        std.bytes.validate_utf8(unit_bytes) catch {
+            _ => fail tp_parse_err("# UNIT value is not valid UTF-8"),
+        }
+        unit_id = batch.strings.intern_bytes(unit_bytes)
+    }
+
+    let existing: Option<TpFamilyMeta> = std.Map.lookup_bytes(p.families, name_bytes)
+    let meta: TpFamilyMeta = match existing {
+        .Some(m) => TpFamilyMeta {
+            mtype: m.mtype
+            has_type: m.has_type
+            desc_id: m.desc_id
+            has_help: m.has_help
+            unit_id: unit_id
+            has_unit: true
+        },
+        .None => TpFamilyMeta {
+            mtype: MetricType.Untyped
+            has_type: false
+            desc_id: 0u32
+            has_help: false
+            unit_id: unit_id
+            has_unit: true
+        },
+    }
+    let name_str: str = std.text.from_utf8_slice(name_bytes) catch {
+        _ => fail tp_parse_err("# UNIT metric name is not valid UTF-8"),
+    }
+    std.Map.insert(mut p.families, move name_str, move meta)
+}
+
+priv fn TypedTextParser.tp_resolve_family(
+    p: TypedTextParser,
+    metric_bytes: [u8],
+) -> (MetricType, TpSampleRole, u64, u32, u32) {
+    let exact: Option<TpFamilyMeta> = std.Map.lookup_bytes(p.families, metric_bytes)
+    let exact_desc: u32 = 0u32
+    let exact_unit: u32 = 0u32
+    match exact {
+        .Some(m) => {
+            exact_desc = m.desc_id
+            exact_unit = m.unit_id
+            if m.has_type {
+                let role: TpSampleRole = match m.mtype {
+                    MetricType.Summary => TpSampleRole.SummaryQuantile,
+                    _ => TpSampleRole.Plain,
+                }
+                return (m.mtype, role, metric_bytes.len, m.desc_id, m.unit_id)
+            }
+        },
+        .None => {},
+    }
+
+    if tp_ends_with_bytes(metric_bytes, "_total") {
+        let base_end: u64 = metric_bytes.len - 6u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && bm.mtype == MetricType.Counter {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.Counter, TpSampleRole.CounterTotal, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_created") {
+        let base_end: u64 = metric_bytes.len - 8u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && (bm.mtype == MetricType.Counter || bm.mtype == MetricType.Histogram || bm.mtype == MetricType.GaugeHistogram || bm.mtype == MetricType.Summary) {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (bm.mtype, TpSampleRole.Created, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_bucket") {
+        let base_end: u64 = metric_bytes.len - 7u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && (bm.mtype == MetricType.Histogram || bm.mtype == MetricType.GaugeHistogram) {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (bm.mtype, TpSampleRole.HistBucket, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_gsum") {
+        let base_end: u64 = metric_bytes.len - 5u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && bm.mtype == MetricType.GaugeHistogram {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.GaugeHistogram, TpSampleRole.HistSum, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_gcount") {
+        let base_end: u64 = metric_bytes.len - 7u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && bm.mtype == MetricType.GaugeHistogram {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.GaugeHistogram, TpSampleRole.HistCount, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_sum") {
+        let base_end: u64 = metric_bytes.len - 4u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && (bm.mtype == MetricType.Histogram || bm.mtype == MetricType.GaugeHistogram) {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (bm.mtype, TpSampleRole.HistSum, base_end, d, u)
+            }
+            if bm.has_type && bm.mtype == MetricType.Summary {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.Summary, TpSampleRole.SummarySum, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_count") {
+        let base_end: u64 = metric_bytes.len - 6u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && (bm.mtype == MetricType.Histogram || bm.mtype == MetricType.GaugeHistogram) {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (bm.mtype, TpSampleRole.HistCount, base_end, d, u)
+            }
+            if bm.has_type && bm.mtype == MetricType.Summary {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.Summary, TpSampleRole.SummaryCount, base_end, d, u)
+            }
+        }
+    } else if tp_ends_with_bytes(metric_bytes, "_info") {
+        let base_end: u64 = metric_bytes.len - 5u64
+        if std.Map.lookup_bytes(p.families, metric_bytes[0u64..base_end]) is .Some(bm) {
+            if bm.has_type && bm.mtype == MetricType.Info {
+                let d: u32 = if exact_desc != 0u32 { exact_desc } else { bm.desc_id }
+                let u: u32 = if exact_unit != 0u32 { exact_unit } else { bm.unit_id }
+                return (MetricType.Info, TpSampleRole.Plain, base_end, d, u)
+            }
+        }
+    }
+
+    (MetricType.Untyped, TpSampleRole.Plain, metric_bytes.len, exact_desc, exact_unit)
+}
+
+priv fn TypedTextParser.tp_parse_exemplar(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    let pos: u64 = tp_skip_ws(line, start)
+    if pos >= line.len || line[pos] != TP_BYTE_LBRACE {
+        fail tp_parse_err("OpenMetrics exemplar missing '{'")
+    }
+    pos += 1u64
+    let label_count: u64 = 0u64
+    while true {
+        pos = tp_skip_ws(line, pos)
+        if pos >= line.len {
+            fail tp_parse_err("unterminated OpenMetrics exemplar label set")
+        }
+        if line[pos] == TP_BYTE_RBRACE {
+            pos += 1u64
+            break
+        }
+        if label_count >= DEFAULT_MAX_LABELS_PER_SAMPLE {
+            fail tp_parse_err("exemplar exceeds max labels per sample limit")
+        }
+        let lk_end: u64 = tp_scan_label_name_end(line, pos)
+        if lk_end == pos {
+            fail tp_parse_err("invalid exemplar label name")
+        }
+        pos = tp_skip_ws(line, lk_end)
+        if pos >= line.len || line[pos] != TP_BYTE_EQ {
+            fail tp_parse_err("expected '=' after exemplar label name")
+        }
+        pos = tp_skip_ws(line, pos + 1u64)
+        if pos >= line.len || line[pos] != TP_BYTE_QUOTE {
+            fail tp_parse_err("expected '\"' to start exemplar label value")
+        }
+        pos = tp_unescape_label_value(line, pos + 1u64, mut scratch.unescape_buf)?
+        label_count += 1u64
+
+        pos = tp_skip_ws(line, pos)
+        if pos >= line.len {
+            fail tp_parse_err("unterminated OpenMetrics exemplar label set")
+        }
+        if line[pos] == TP_BYTE_COMMA {
+            pos += 1u64
+        } else if line[pos] == TP_BYTE_RBRACE {
+            pos += 1u64
+            break
+        } else {
+            fail tp_parse_err("expected ',' or '}' in OpenMetrics exemplar label set")
+        }
+    }
+
+    pos = tp_skip_ws(line, pos)
+    if pos >= line.len {
+        fail tp_parse_err("OpenMetrics exemplar missing value")
+    }
+    let val_end: u64 = tp_scan_token_end(line, pos)
+    let _ev: f64 = tp_parse_prom_float(line[pos..val_end])?
+    pos = tp_skip_ws(line, val_end)
+
+    if pos < line.len {
+        let ts_end: u64 = tp_scan_token_end(line, pos)
+        let _ets: i64 = tp_parse_openmetrics_timestamp_ns(line[pos..ts_end])?
+        pos = tp_skip_ws(line, ts_end)
+        if pos < line.len {
+            fail tp_parse_err("unexpected trailing tokens after OpenMetrics exemplar")
+        }
+    }
+
+    p.stats.exemplars_seen += 1u64
+    batch.exemplars_count += 1u64
+}
+
+priv fn TypedTextParser.tp_process_sample_line(
+    mut p: TypedTextParser,
+    line: [u8],
+    start: u64,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) fails { ScrapeError } {
+    let name_end: u64 = tp_scan_metric_name_end(line, start)
+    if name_end == start {
+        fail tp_parse_err("invalid metric name")
+    }
+    let metric_bytes: [u8] = line[start..name_end]
+    let (mtype, role, family_len, desc_id, unit_id): (MetricType, TpSampleRole, u64, u32, u32) =
+        p.tp_resolve_family(metric_bytes)
+
+    let pos: u64 = tp_skip_ws(line, name_end)
+    if pos >= line.len {
+        fail tp_parse_err("missing sample value")
+    }
+
+    scratch.label_keys.clear()
+    scratch.label_vals.clear()
+    let has_le: bool = false
+    let le_val: f64 = 0.0f64
+    let has_quantile: bool = false
+    let quantile_val: f64 = 0.0f64
+    let label_count: u64 = 0u64
+
+    if line[pos] == TP_BYTE_LBRACE {
+        pos += 1u64
+        while true {
+            pos = tp_skip_ws(line, pos)
+            if pos >= line.len {
+                fail tp_parse_err("unterminated label set")
+            }
+            if line[pos] == TP_BYTE_RBRACE {
+                pos += 1u64
+                break
+            }
+            if label_count >= DEFAULT_MAX_LABELS_PER_SAMPLE {
+                fail tp_parse_err("sample exceeds max labels per sample limit")
+            }
+            let lk_start: u64 = pos
+            let lk_end: u64 = tp_scan_label_name_end(line, pos)
+            if lk_end == pos {
+                fail tp_parse_err("invalid label name")
+            }
+            let lk_bytes: [u8] = line[lk_start..lk_end]
+            pos = tp_skip_ws(line, lk_end)
+            if pos >= line.len || line[pos] != TP_BYTE_EQ {
+                fail tp_parse_err("expected '=' after label name")
+            }
+            pos = tp_skip_ws(line, pos + 1u64)
+            if pos >= line.len || line[pos] != TP_BYTE_QUOTE {
+                fail tp_parse_err("expected '\"' to start label value")
+            }
+            pos = tp_unescape_label_value(line, pos + 1u64, mut scratch.unescape_buf)?
+
+            let key_id: u32 = batch.strings.intern_bytes(lk_bytes)
+            if role == TpSampleRole.HistBucket && key_id == p.le_key_id {
+                if has_le {
+                    fail tp_parse_err("duplicate 'le' label in histogram bucket")
+                }
+                let bound: f64 = tp_parse_prom_float(scratch.unescape_buf.view_of())?
+                if std.f64.is_nan(bound) || bound == std.f64.NEG_INFINITY {
+                    fail tp_parse_err("invalid 'le' bound in histogram bucket")
+                }
+                le_val = bound
+                has_le = true
+            } else if role == TpSampleRole.SummaryQuantile && key_id == p.quantile_key_id {
+                if has_quantile {
+                    fail tp_parse_err("duplicate 'quantile' label in summary")
+                }
+                let q: f64 = tp_parse_prom_float(scratch.unescape_buf.view_of())?
+                if std.f64.is_nan(q) || !std.f64.is_finite(q) || q < 0.0f64 || q > 1.0f64 {
+                    fail tp_parse_err("invalid 'quantile' value in summary")
+                }
+                quantile_val = q
+                has_quantile = true
+            } else {
+                if tp_has_key_id(scratch.label_keys.view_of(), key_id) {
+                    fail tp_parse_err("duplicate label name in sample")
+                }
+                let val_id: u32 = batch.strings.intern_bytes(scratch.unescape_buf.view_of())
+                scratch.label_keys.push(key_id)
+                scratch.label_vals.push(val_id)
+            }
+            label_count += 1u64
+
+            pos = tp_skip_ws(line, pos)
+            if pos >= line.len {
+                fail tp_parse_err("unterminated label set")
+            }
+            if line[pos] == TP_BYTE_COMMA {
+                pos += 1u64
+            } else if line[pos] == TP_BYTE_RBRACE {
+                pos += 1u64
+                break
+            } else {
+                fail tp_parse_err("expected ',' or '}' in label set")
+            }
+        }
+        pos = tp_skip_ws(line, pos)
+    } else if pos == name_end {
+        fail tp_parse_err("expected whitespace or '{' after metric name")
+    }
+
+    if pos >= line.len {
+        fail tp_parse_err("missing sample value")
+    }
+    let val_start: u64 = pos
+    let val_end: u64 = tp_scan_token_end(line, pos)
+    let val_tok: [u8] = line[val_start..val_end]
+    let val: f64 = tp_parse_prom_float(val_tok)?
+    pos = tp_skip_ws(line, val_end)
+
+    let sample_time_ns: i64 = p.ctx.scrape_time_ns
+    if pos < line.len {
+        if line[pos] == TP_BYTE_HASH {
+            if p.format != ExpositionFormat.OpenMetrics {
+                fail tp_parse_err("unexpected trailing tokens after sample value")
+            }
+            p.tp_parse_exemplar(line, pos + 1u64, mut batch, mut scratch)?
+        } else {
+            let ts_end: u64 = tp_scan_token_end(line, pos)
+            let ts_tok: [u8] = line[pos..ts_end]
+            let parsed_ns: i64 = match p.format {
+                ExpositionFormat.PrometheusText => tp_parse_timestamp_ms(ts_tok)?,
+                ExpositionFormat.OpenMetrics => tp_parse_openmetrics_timestamp_ns(ts_tok)?,
+            }
+            if p.ctx.honor_timestamps {
+                sample_time_ns = parsed_ns
+            }
+            pos = tp_skip_ws(line, ts_end)
+            if pos < line.len {
+                if p.format == ExpositionFormat.OpenMetrics && line[pos] == TP_BYTE_HASH {
+                    p.tp_parse_exemplar(line, pos + 1u64, mut batch, mut scratch)?
+                } else {
+                    fail tp_parse_err("unexpected trailing tokens after sample timestamp")
+                }
+            }
+        }
+    }
+
+    if p.ctx.sample_limit > 0u64 && p.stats.samples_scraped >= p.ctx.sample_limit {
+        fail tp_sample_limit_err(p.ctx.sample_limit)
+    }
+    p.stats.samples_scraped += 1u64
+
+    if role == TpSampleRole.HistBucket && !has_le {
+        fail tp_parse_err("histogram bucket sample missing 'le' label")
+    }
+    if role == TpSampleRole.SummaryQuantile && !has_quantile {
+        fail tp_parse_err("summary sample missing 'quantile' label")
+    }
+
+    let metric_name_id: u32 = batch.strings.intern_bytes(metric_bytes)
+    let family_name_id: u32 = batch.strings.intern_bytes(metric_bytes[0u64..family_len])
+    let (eff_job_id, eff_instance_id): (u32, u32) =
+        p.tp_build_canonical_labels(mut batch, mut scratch)
+
+    if role == TpSampleRole.Created {
+        let created_ns: i64 = tp_parse_created_ns(val_tok, val)
+        if created_ns > 0i64 {
+            p.tp_record_created(family_name_id, eff_job_id, eff_instance_id, p.out_attr_keys.view_of(), p.out_attr_vals.view_of(), created_ns)
+        }
+        return
+    }
+
+    match role {
+        TpSampleRole.CounterTotal => {
+            p.counters.push(TpScalarRow {
+                metric_name_id: metric_name_id
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: sample_time_ns
+                value: val
+                attr_keys: tp_clone_u32_vec(p.out_attr_keys.view_of())
+                attr_vals: tp_clone_u32_vec(p.out_attr_vals.view_of())
+                res_keys: tp_clone_u32_vec(scratch.res_key_ids.view_of())
+                res_vals: tp_clone_u32_vec(scratch.res_val_ids.view_of())
+            })
+        },
+        TpSampleRole.HistBucket => {
+            let count_u64: u64 = tp_prom_count_to_u64(val)?
+            let idx: u64 = p.tp_get_or_create_hist(
+                family_name_id,
+                mtype,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            if le_val == std.f64.INFINITY {
+                p.hist_entries[idx].has_inf = true
+                p.hist_entries[idx].inf_count = count_u64
+            } else {
+                tp_hist_append_bound(mut p.hist_entries[idx], le_val, count_u64)?
+            }
+        },
+        TpSampleRole.HistSum => {
+            let idx: u64 = p.tp_get_or_create_hist(
+                family_name_id,
+                mtype,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            p.hist_entries[idx].has_sum = true
+            p.hist_entries[idx].sum = val
+        },
+        TpSampleRole.HistCount => {
+            let count_u64: u64 = tp_prom_count_to_u64(val)?
+            let idx: u64 = p.tp_get_or_create_hist(
+                family_name_id,
+                mtype,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            p.hist_entries[idx].has_count = true
+            p.hist_entries[idx].count = count_u64
+        },
+        TpSampleRole.SummaryQuantile => {
+            let idx: u64 = p.tp_get_or_create_summary(
+                family_name_id,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            tp_summary_append_quantile(mut p.summary_entries[idx], quantile_val, val)?
+        },
+        TpSampleRole.SummarySum => {
+            let idx: u64 = p.tp_get_or_create_summary(
+                family_name_id,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            p.summary_entries[idx].has_sum = true
+            p.summary_entries[idx].sum = val
+        },
+        TpSampleRole.SummaryCount => {
+            let count_u64: u64 = tp_prom_count_to_u64(val)?
+            let idx: u64 = p.tp_get_or_create_summary(
+                family_name_id,
+                eff_job_id,
+                eff_instance_id,
+                desc_id,
+                unit_id,
+                sample_time_ns,
+                p.out_attr_keys.view_of(),
+                p.out_attr_vals.view_of(),
+                scratch.res_key_ids.view_of(),
+                scratch.res_val_ids.view_of(),
+            )
+            p.summary_entries[idx].has_count = true
+            p.summary_entries[idx].count = count_u64
+        },
+        _ => {
+            if mtype == MetricType.Untyped && !p.ctx.include_untyped_as_gauge {
+                p.stats.unsupported_untyped += 1u64
+                return
+            }
+            let row: TpScalarRow = TpScalarRow {
+                metric_name_id: metric_name_id
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: sample_time_ns
+                value: val
+                attr_keys: tp_clone_u32_vec(p.out_attr_keys.view_of())
+                attr_vals: tp_clone_u32_vec(p.out_attr_vals.view_of())
+                res_keys: tp_clone_u32_vec(scratch.res_key_ids.view_of())
+                res_vals: tp_clone_u32_vec(scratch.res_val_ids.view_of())
+            }
+            if mtype == MetricType.Counter {
+                p.counters.push(move row)
+            } else {
+                p.gauges.push(move row)
+            }
+        },
+    }
+}
+
+priv fn TypedTextParser.tp_build_canonical_labels(
+    mut p: TypedTextParser,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: ScrapeScratch,
+) -> (u32, u32) {
+    let eff_job_id: u32 = p.default_job_id
+    let eff_instance_id: u32 = p.default_instance_id
+
+    p.out_attr_keys.clear()
+    p.out_attr_vals.clear()
+    scratch.res_key_ids.clear()
+    scratch.res_val_ids.clear()
+
+    // Apply target labels (overridden by sample labels when honor_labels=true).
+    let ti: u64 = 0u64
+    let tlen: u64 = scratch.target_label_keys.len()
+    while ti < tlen {
+        let tk: u32 = scratch.target_label_keys[ti]
+        let tv: u32 = scratch.target_label_vals[ti]
+        if p.ctx.honor_labels && tp_has_key_id(scratch.label_keys.view_of(), tk) {
+            ti += 1u64
+            continue
+        }
+        if tk == p.job_key_id {
+            eff_job_id = tv
+        } else if tk == p.instance_key_id {
+            eff_instance_id = tv
+        } else {
+            p.out_attr_keys.push(tk)
+            p.out_attr_vals.push(tv)
+        }
+        ti += 1u64
+    }
+
+    // Apply sample labels with collision-free exported_ renaming when honor_labels=false.
+    let si: u64 = 0u64
+    let slen: u64 = scratch.label_keys.len()
+    while si < slen {
+        let sk: u32 = scratch.label_keys[si]
+        let sv: u32 = scratch.label_vals[si]
+        let collides: bool = tp_has_key_id(scratch.target_label_keys.view_of(), sk)
+        if collides && !p.ctx.honor_labels {
+            let prefix: [u8] = "exported_"
+            let prefix_count: u64 = 1u64
+            while true {
+                scratch.unescape_buf.clear()
+                let pi: u64 = 0u64
+                while pi < prefix_count {
+                    scratch.unescape_buf.push_bytes(prefix)
+                    pi += 1u64
+                }
+                scratch.unescape_buf.push_bytes(batch.strings.get_bytes(sk))
+                let cand: [u8] = scratch.unescape_buf.view_of()
+                if !tp_has_key_bytes(batch, scratch.target_label_keys.view_of(), cand)
+                    && !tp_has_key_bytes(batch, scratch.label_keys.view_of(), cand)
+                    && !tp_has_key_bytes(batch, p.out_attr_keys.view_of(), cand)
+                {
+                    break
+                }
+                prefix_count += 1u64
+            }
+            let renamed_id: u32 = batch.strings.intern_bytes(scratch.unescape_buf.view_of())
+            p.out_attr_keys.push(renamed_id)
+            p.out_attr_vals.push(sv)
+        } else if sk == p.job_key_id {
+            eff_job_id = sv
+        } else if sk == p.instance_key_id {
+            eff_instance_id = sv
+        } else {
+            p.out_attr_keys.push(sk)
+            p.out_attr_vals.push(sv)
+        }
+        si += 1u64
+    }
+
+    if eff_job_id != 0u32 {
+        scratch.res_key_ids.push(p.res_service_name_key_id)
+        scratch.res_val_ids.push(eff_job_id)
+    }
+    if eff_instance_id != 0u32 {
+        scratch.res_key_ids.push(p.res_service_instance_key_id)
+        scratch.res_val_ids.push(eff_instance_id)
+    }
+
+    tp_sort_attr_ids(mut p.out_attr_keys, mut p.out_attr_vals, batch.strings)
+    (eff_job_id, eff_instance_id)
+}
+
+priv fn tp_cmp_bytes(a: [u8], b: [u8]) -> i32 {
+    let n: u64 = std.num.min<u64>(a.len, b.len)
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] < b[i] {
+            return -1i32
+        }
+        if a[i] > b[i] {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if a.len < b.len {
+        -1i32
+    } else if a.len > b.len {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+priv fn tp_attr_pair_less(
+    keys: [u32],
+    vals: [u32],
+    a: u64,
+    b: u64,
+    strings: bs_core.StringPool,
+) -> bool {
+    let kcmp: i32 = tp_cmp_bytes(strings.get_bytes(keys[a]), strings.get_bytes(keys[b]))
+    if kcmp < 0i32 {
+        true
+    } else if kcmp == 0i32 {
+        tp_cmp_bytes(strings.get_bytes(vals[a]), strings.get_bytes(vals[b])) < 0i32
+    } else {
+        false
+    }
+}
+
+priv fn tp_attr_sift_down(
+    mut keys: Vec<u32>,
+    mut vals: Vec<u32>,
+    root: u64,
+    heap_len: u64,
+    strings: bs_core.StringPool,
+) {
+    let r: u64 = root
+    while true {
+        let left: u64 = r * 2u64 + 1u64
+        if left >= heap_len {
+            break
+        }
+        let child: u64 = left
+        let right: u64 = left + 1u64
+        if right < heap_len && tp_attr_pair_less(keys.view_of(), vals.view_of(), child, right, strings) {
+            child = right
+        }
+        if !tp_attr_pair_less(keys.view_of(), vals.view_of(), r, child, strings) {
+            break
+        }
+        let tk: u32 = keys[r]
+        let tv: u32 = vals[r]
+        keys[r] = keys[child]
+        vals[r] = vals[child]
+        keys[child] = tk
+        vals[child] = tv
+        r = child
+    }
+}
+
+priv fn tp_sort_attr_ids(
+    mut keys: Vec<u32>,
+    mut vals: Vec<u32>,
+    strings: bs_core.StringPool,
+) {
+    let n: u64 = keys.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_attr_sift_down(mut keys, mut vals, start, n, strings)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tk: u32 = keys[0u64]
+        let tv: u32 = vals[0u64]
+        keys[0u64] = keys[end]
+        vals[0u64] = vals[end]
+        keys[end] = tk
+        vals[end] = tv
+        tp_attr_sift_down(mut keys, mut vals, 0u64, end, strings)
+    }
+}
+
+priv fn tp_clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_clone_f64_vec(src: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_eq_u32_slice(a: [u32], b: [u32]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tp_hash_group_key(
+    family_name_id: u32,
+    time_ns: i64,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(TP_GROUP_HASH_SEED)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + attr_keys.len * 8u64)
+    buf.push_u32_le(family_name_id)
+    buf.push_u64_le(time_ns.to_u64())
+    buf.push_u32_le(eff_job_id)
+    buf.push_u32_le(eff_instance_id)
+    buf.push_u32_le(attr_keys.len.to_u32())
+    let i: u64 = 0u64
+    while i < attr_keys.len {
+        buf.push_u32_le(attr_keys[i])
+        buf.push_u32_le(attr_vals[i])
+        i += 1u64
+    }
+    h.update(buf.view_of())
+    h.finish()
+}
+
+priv fn TypedTextParser.tp_record_created(
+    mut p: TypedTextParser,
+    family_name_id: u32,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    created_ns: i64,
+) {
+    let key_hash: u64 = tp_hash_group_key(family_name_id, 0i64, eff_job_id, eff_instance_id, attr_keys, attr_vals)
+    let slot_opt: Option<u64> = std.Map.index_of_opt(p.created_index, key_hash)
+    match slot_opt {
+        .Some(slot) => {
+            let bucket: Vec<u64> = p.created_index.values_view()[slot]
+            let bi: u64 = 0u64
+            while bi < bucket.len() {
+                let idx: u64 = bucket[bi]
+                if p.created_entries[idx].family_name_id == family_name_id
+                    && p.created_entries[idx].eff_job_id == eff_job_id
+                    && p.created_entries[idx].eff_instance_id == eff_instance_id
+                    && tp_eq_u32_slice(p.created_entries[idx].attr_keys.view_of(), attr_keys)
+                    && tp_eq_u32_slice(p.created_entries[idx].attr_vals.view_of(), attr_vals)
+                {
+                    p.created_entries[idx].created_ns = created_ns
+                    return
+                }
+                bi += 1u64
+            }
+            let new_idx: u64 = p.created_entries.len()
+            p.created_entries.push(TpCreatedEntry {
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                created_ns: created_ns
+            })
+            std.Map.push_at(mut p.created_index, slot, new_idx)
+        },
+        .None => {
+            let new_idx: u64 = p.created_entries.len()
+            p.created_entries.push(TpCreatedEntry {
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                created_ns: created_ns
+            })
+            let b: Vec<u64> = [new_idx]
+            std.Map.insert(mut p.created_index, key_hash, move b)
+        },
+    }
+}
+
+priv fn TypedTextParser.tp_lookup_created(
+    p: TypedTextParser,
+    family_name_id: u32,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+) -> i64 {
+    let key_hash: u64 = tp_hash_group_key(family_name_id, 0i64, eff_job_id, eff_instance_id, attr_keys, attr_vals)
+    let slot_opt: Option<u64> = std.Map.index_of_opt(p.created_index, key_hash)
+    let .Some(slot) = slot_opt else {
+        return 0i64
+    }
+    let bucket: Vec<u64> = p.created_index.values_view()[slot]
+    let bi: u64 = 0u64
+    while bi < bucket.len() {
+        let idx: u64 = bucket[bi]
+        if p.created_entries[idx].family_name_id == family_name_id
+            && p.created_entries[idx].eff_job_id == eff_job_id
+            && p.created_entries[idx].eff_instance_id == eff_instance_id
+            && tp_eq_u32_slice(p.created_entries[idx].attr_keys.view_of(), attr_keys)
+            && tp_eq_u32_slice(p.created_entries[idx].attr_vals.view_of(), attr_vals)
+        {
+            return p.created_entries[idx].created_ns
+        }
+        bi += 1u64
+    }
+    0i64
+}
+
+priv fn TypedTextParser.tp_get_or_create_hist(
+    mut p: TypedTextParser,
+    family_name_id: u32,
+    mtype: MetricType,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    desc_id: u32,
+    unit_id: u32,
+    time_ns: i64,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    res_keys: [u32],
+    res_vals: [u32],
+) -> u64 {
+    let key_hash: u64 = tp_hash_group_key(family_name_id, time_ns, eff_job_id, eff_instance_id, attr_keys, attr_vals)
+    let slot_opt: Option<u64> = std.Map.index_of_opt(p.hist_index, key_hash)
+    match slot_opt {
+        .Some(slot) => {
+            let bucket: Vec<u64> = p.hist_index.values_view()[slot]
+            let bi: u64 = 0u64
+            while bi < bucket.len() {
+                let idx: u64 = bucket[bi]
+                if p.hist_entries[idx].family_name_id == family_name_id
+                    && p.hist_entries[idx].time_ns == time_ns
+                    && p.hist_entries[idx].eff_job_id == eff_job_id
+                    && p.hist_entries[idx].eff_instance_id == eff_instance_id
+                    && tp_eq_u32_slice(p.hist_entries[idx].attr_keys.view_of(), attr_keys)
+                    && tp_eq_u32_slice(p.hist_entries[idx].attr_vals.view_of(), attr_vals)
+                {
+                    if p.hist_entries[idx].desc_id == 0u32 && desc_id != 0u32 {
+                        p.hist_entries[idx].desc_id = desc_id
+                    }
+                    if p.hist_entries[idx].unit_id == 0u32 && unit_id != 0u32 {
+                        p.hist_entries[idx].unit_id = unit_id
+                    }
+                    return idx
+                }
+                bi += 1u64
+            }
+            let new_idx: u64 = p.hist_entries.len()
+            p.hist_entries.push(TpHistEntry {
+                family_name_id: family_name_id
+                mtype: mtype
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: time_ns
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                res_keys: tp_clone_u32_vec(res_keys)
+                res_vals: tp_clone_u32_vec(res_vals)
+                finite_bounds: []
+                finite_counts: []
+                has_inf: false
+                inf_count: 0u64
+                has_sum: false
+                sum: 0.0f64
+                has_count: false
+                count: 0u64
+            })
+            std.Map.push_at(mut p.hist_index, slot, new_idx)
+            new_idx
+        },
+        .None => {
+            let new_idx: u64 = p.hist_entries.len()
+            p.hist_entries.push(TpHistEntry {
+                family_name_id: family_name_id
+                mtype: mtype
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: time_ns
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                res_keys: tp_clone_u32_vec(res_keys)
+                res_vals: tp_clone_u32_vec(res_vals)
+                finite_bounds: []
+                finite_counts: []
+                has_inf: false
+                inf_count: 0u64
+                has_sum: false
+                sum: 0.0f64
+                has_count: false
+                count: 0u64
+            })
+            let b: Vec<u64> = [new_idx]
+            std.Map.insert(mut p.hist_index, key_hash, move b)
+            new_idx
+        },
+    }
+}
+
+priv fn TypedTextParser.tp_get_or_create_summary(
+    mut p: TypedTextParser,
+    family_name_id: u32,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    desc_id: u32,
+    unit_id: u32,
+    time_ns: i64,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    res_keys: [u32],
+    res_vals: [u32],
+) -> u64 {
+    let key_hash: u64 = tp_hash_group_key(family_name_id, time_ns, eff_job_id, eff_instance_id, attr_keys, attr_vals)
+    let slot_opt: Option<u64> = std.Map.index_of_opt(p.summary_index, key_hash)
+    match slot_opt {
+        .Some(slot) => {
+            let bucket: Vec<u64> = p.summary_index.values_view()[slot]
+            let bi: u64 = 0u64
+            while bi < bucket.len() {
+                let idx: u64 = bucket[bi]
+                if p.summary_entries[idx].family_name_id == family_name_id
+                    && p.summary_entries[idx].time_ns == time_ns
+                    && p.summary_entries[idx].eff_job_id == eff_job_id
+                    && p.summary_entries[idx].eff_instance_id == eff_instance_id
+                    && tp_eq_u32_slice(p.summary_entries[idx].attr_keys.view_of(), attr_keys)
+                    && tp_eq_u32_slice(p.summary_entries[idx].attr_vals.view_of(), attr_vals)
+                {
+                    if p.summary_entries[idx].desc_id == 0u32 && desc_id != 0u32 {
+                        p.summary_entries[idx].desc_id = desc_id
+                    }
+                    if p.summary_entries[idx].unit_id == 0u32 && unit_id != 0u32 {
+                        p.summary_entries[idx].unit_id = unit_id
+                    }
+                    return idx
+                }
+                bi += 1u64
+            }
+            let new_idx: u64 = p.summary_entries.len()
+            p.summary_entries.push(TpSummaryEntry {
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: time_ns
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                res_keys: tp_clone_u32_vec(res_keys)
+                res_vals: tp_clone_u32_vec(res_vals)
+                quantiles: []
+                quantile_values: []
+                has_sum: false
+                sum: 0.0f64
+                has_count: false
+                count: 0u64
+            })
+            std.Map.push_at(mut p.summary_index, slot, new_idx)
+            new_idx
+        },
+        .None => {
+            let new_idx: u64 = p.summary_entries.len()
+            p.summary_entries.push(TpSummaryEntry {
+                family_name_id: family_name_id
+                eff_job_id: eff_job_id
+                eff_instance_id: eff_instance_id
+                desc_id: desc_id
+                unit_id: unit_id
+                time_ns: time_ns
+                attr_keys: tp_clone_u32_vec(attr_keys)
+                attr_vals: tp_clone_u32_vec(attr_vals)
+                res_keys: tp_clone_u32_vec(res_keys)
+                res_vals: tp_clone_u32_vec(res_vals)
+                quantiles: []
+                quantile_values: []
+                has_sum: false
+                sum: 0.0f64
+                has_count: false
+                count: 0u64
+            })
+            let b: Vec<u64> = [new_idx]
+            std.Map.insert(mut p.summary_index, key_hash, move b)
+            new_idx
+        },
+    }
+}
+
+priv fn tp_hist_append_bound(mut h: TpHistEntry, bound: f64, count: u64) fails { ScrapeError } {
+    if h.finite_bounds.len() >= TP_MAX_BUCKETS_PER_GROUP {
+        fail tp_parse_err("histogram group exceeds max buckets limit")
+    }
+    h.finite_bounds.push(bound)
+    h.finite_counts.push(count)
+}
+
+priv fn tp_summary_append_quantile(mut s: TpSummaryEntry, q: f64, v: f64) fails { ScrapeError } {
+    if s.quantiles.len() >= TP_MAX_BUCKETS_PER_GROUP {
+        fail tp_parse_err("summary group exceeds max quantiles limit")
+    }
+    s.quantiles.push(q)
+    s.quantile_values.push(v)
+}
+
+priv fn tp_f64_order_less(keys: [f64], order: [u64], a: u64, b: u64) -> bool {
+    let ka: f64 = keys[a]
+    let kb: f64 = keys[b]
+    if ka < kb {
+        true
+    } else if ka == kb {
+        order[a] < order[b]
+    } else {
+        false
+    }
+}
+
+priv fn tp_hist_sift_down(
+    mut bounds: Vec<f64>,
+    mut counts: Vec<u64>,
+    mut order: Vec<u64>,
+    root: u64,
+    heap_len: u64,
+) {
+    let r: u64 = root
+    while true {
+        let left: u64 = r * 2u64 + 1u64
+        if left >= heap_len {
+            break
+        }
+        let child: u64 = left
+        let right: u64 = left + 1u64
+        if right < heap_len && tp_f64_order_less(bounds.view_of(), order.view_of(), child, right) {
+            child = right
+        }
+        if !tp_f64_order_less(bounds.view_of(), order.view_of(), r, child) {
+            break
+        }
+        let tb: f64 = bounds[r]
+        let tc: u64 = counts[r]
+        let to: u64 = order[r]
+        bounds[r] = bounds[child]
+        counts[r] = counts[child]
+        order[r] = order[child]
+        bounds[child] = tb
+        counts[child] = tc
+        order[child] = to
+        r = child
+    }
+}
+
+priv fn tp_sort_hist_bounds(mut bounds: Vec<f64>, mut counts: Vec<u64>) {
+    let n: u64 = bounds.len()
+    if n <= 1u64 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        order.push(oi)
+        oi += 1u64
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_hist_sift_down(mut bounds, mut counts, mut order, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tb: f64 = bounds[0u64]
+        let tc: u64 = counts[0u64]
+        let to: u64 = order[0u64]
+        bounds[0u64] = bounds[end]
+        counts[0u64] = counts[end]
+        order[0u64] = order[end]
+        bounds[end] = tb
+        counts[end] = tc
+        order[end] = to
+        tp_hist_sift_down(mut bounds, mut counts, mut order, 0u64, end)
+    }
+}
+
+priv fn tp_quantile_sift_down(
+    mut quantiles: Vec<f64>,
+    mut vals: Vec<f64>,
+    mut order: Vec<u64>,
+    root: u64,
+    heap_len: u64,
+) {
+    let r: u64 = root
+    while true {
+        let left: u64 = r * 2u64 + 1u64
+        if left >= heap_len {
+            break
+        }
+        let child: u64 = left
+        let right: u64 = left + 1u64
+        if right < heap_len && tp_f64_order_less(quantiles.view_of(), order.view_of(), child, right) {
+            child = right
+        }
+        if !tp_f64_order_less(quantiles.view_of(), order.view_of(), r, child) {
+            break
+        }
+        let tq: f64 = quantiles[r]
+        let tv: f64 = vals[r]
+        let to: u64 = order[r]
+        quantiles[r] = quantiles[child]
+        vals[r] = vals[child]
+        order[r] = order[child]
+        quantiles[child] = tq
+        vals[child] = tv
+        order[child] = to
+        r = child
+    }
+}
+
+priv fn tp_sort_quantiles(mut quantiles: Vec<f64>, mut vals: Vec<f64>) {
+    let n: u64 = quantiles.len()
+    if n <= 1u64 {
+        return
+    }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let oi: u64 = 0u64
+    while oi < n {
+        order.push(oi)
+        oi += 1u64
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_quantile_sift_down(mut quantiles, mut vals, mut order, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tq: f64 = quantiles[0u64]
+        let tv: f64 = vals[0u64]
+        let to: u64 = order[0u64]
+        quantiles[0u64] = quantiles[end]
+        vals[0u64] = vals[end]
+        order[0u64] = order[end]
+        quantiles[end] = tq
+        vals[end] = tv
+        order[end] = to
+        tp_quantile_sift_down(mut quantiles, mut vals, mut order, 0u64, end)
+    }
+}
+
+priv fn tp_calc_row_str_bytes(
+    batch: bs_core.TypedMetricBatch,
+    metric_name_id: u32,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    desc_id: u32,
+    unit_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    res_keys: [u32],
+    res_vals: [u32],
+) -> u64 {
+    let total: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(
+            batch.strings.get_len(metric_name_id),
+            batch.strings.get_len(eff_job_id),
+        ),
+        std.u64.saturating_add(
+            batch.strings.get_len(eff_instance_id),
+            std.u64.saturating_add(
+                batch.strings.get_len(desc_id),
+                batch.strings.get_len(unit_id),
+            ),
+        ),
+    )
+    let ai: u64 = 0u64
+    while ai < attr_keys.len {
+        total = std.u64.saturating_add(
+            total,
+            std.u64.saturating_add(
+                batch.strings.get_len(attr_keys[ai]),
+                batch.strings.get_len(attr_vals[ai]),
+            ),
+        )
+        ai += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < res_keys.len {
+        total = std.u64.saturating_add(
+            total,
+            std.u64.saturating_add(
+                batch.strings.get_len(res_keys[ri]),
+                batch.strings.get_len(res_vals[ri]),
+            ),
+        )
+        ri += 1u64
+    }
+    total
+}
+
+priv fn tp_build_meta(
+    strings: bs_core.StringPool,
+    kind: bs_core.MetricTableKind,
+    metric_name_id: u32,
+    desc_id: u32,
+    unit_id: u32,
+    eff_job_id: u32,
+    eff_instance_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    res_keys: [u32],
+    res_vals: [u32],
+    is_monotonic: bool,
+    temporality: i32,
+) -> TrackedSeriesMeta {
+    let attrs: Vec<(str, str)> = Vec.with_capacity(attr_keys.len)
+    let ai: u64 = 0u64
+    while ai < attr_keys.len {
+        attrs.push((strings.get_str(attr_keys[ai]), strings.get_str(attr_vals[ai])))
+        ai += 1u64
+    }
+    let res_attrs: Vec<(str, str)> = Vec.with_capacity(res_keys.len)
+    let ri: u64 = 0u64
+    while ri < res_keys.len {
+        res_attrs.push((strings.get_str(res_keys[ri]), strings.get_str(res_vals[ri])))
+        ri += 1u64
+    }
+    TrackedSeriesMeta {
+        kind: kind
+        metric_name: strings.get_str(metric_name_id)
+        description: strings.get_str(desc_id)
+        unit: strings.get_str(unit_id)
+        service_name: strings.get_str(eff_job_id)
+        instance: strings.get_str(eff_instance_id)
+        attrs: attrs
+        res_attrs: res_attrs
+        is_monotonic: is_monotonic
+        temporality: temporality
+    }
+}
+
+priv fn TypedTextParser.tp_check_expanded_bytes_budget(
+    p: TypedTextParser,
+    batch: bs_core.TypedMetricBatch,
+) fails { ScrapeError } {
+    if p.ctx.max_expanded_bytes == 0u64 {
+        return
+    }
+    let total: u64 = batch.expanded_str_bytes
+    let gi: u64 = 0u64
+    while gi < p.gauges.len() {
+        let g: TpScalarRow = p.gauges[gi]
+        let rb: u64 = tp_calc_row_str_bytes(
+            batch,
+            g.metric_name_id,
+            g.eff_job_id,
+            g.eff_instance_id,
+            g.desc_id,
+            g.unit_id,
+            g.attr_keys.view_of(),
+            g.attr_vals.view_of(),
+            g.res_keys.view_of(),
+            g.res_vals.view_of(),
+        )
+        total = std.u64.saturating_add(total, rb)
+        if total > p.ctx.max_expanded_bytes {
+            fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+        }
+        gi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < p.counters.len() {
+        let c: TpScalarRow = p.counters[ci]
+        let rb: u64 = tp_calc_row_str_bytes(
+            batch,
+            c.metric_name_id,
+            c.eff_job_id,
+            c.eff_instance_id,
+            c.desc_id,
+            c.unit_id,
+            c.attr_keys.view_of(),
+            c.attr_vals.view_of(),
+            c.res_keys.view_of(),
+            c.res_vals.view_of(),
+        )
+        total = std.u64.saturating_add(total, rb)
+        if total > p.ctx.max_expanded_bytes {
+            fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+        }
+        ci += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < p.hist_entries.len() {
+        let h: TpHistEntry = p.hist_entries[hi]
+        let will_emit: bool = (!h.finite_bounds.is_empty() || h.has_inf) && (h.has_inf || h.has_count)
+        if will_emit {
+            let rb: u64 = tp_calc_row_str_bytes(
+                batch,
+                h.family_name_id,
+                h.eff_job_id,
+                h.eff_instance_id,
+                h.desc_id,
+                h.unit_id,
+                h.attr_keys.view_of(),
+                h.attr_vals.view_of(),
+                h.res_keys.view_of(),
+                h.res_vals.view_of(),
+            )
+            total = std.u64.saturating_add(total, rb)
+            if total > p.ctx.max_expanded_bytes {
+                fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+            }
+        }
+        hi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < p.summary_entries.len() {
+        let s: TpSummaryEntry = p.summary_entries[si]
+        let will_emit: bool = s.has_count || s.has_sum || !s.quantiles.is_empty()
+        if will_emit {
+            let rb: u64 = tp_calc_row_str_bytes(
+                batch,
+                s.family_name_id,
+                s.eff_job_id,
+                s.eff_instance_id,
+                s.desc_id,
+                s.unit_id,
+                s.attr_keys.view_of(),
+                s.attr_vals.view_of(),
+                s.res_keys.view_of(),
+                s.res_vals.view_of(),
+            )
+            total = std.u64.saturating_add(total, rb)
+            if total > p.ctx.max_expanded_bytes {
+                fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+            }
+        }
+        si += 1u64
+    }
+}
+
+priv fn TypedTextParser.tp_emit_gauge(
+    mut p: TypedTextParser,
+    g: TpScalarRow,
+    mut batch: bs_core.TypedMetricBatch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) fails { ScrapeError } {
+    let rb: u64 = tp_calc_row_str_bytes(
+        batch,
+        g.metric_name_id,
+        g.eff_job_id,
+        g.eff_instance_id,
+        g.desc_id,
+        g.unit_id,
+        g.attr_keys.view_of(),
+        g.attr_vals.view_of(),
+        g.res_keys.view_of(),
+        g.res_vals.view_of(),
+    )
+    if p.ctx.max_expanded_bytes > 0u64 && std.u64.saturating_add(batch.expanded_str_bytes, rb) > p.ctx.max_expanded_bytes {
+        fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+    }
+
+    if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Gauge,
+            batch.strings,
+            g.metric_name_id,
+            g.eff_job_id,
+            g.eff_instance_id,
+            g.attr_keys.view_of(),
+            g.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Gauge,
+            g.metric_name_id,
+            g.desc_id,
+            g.unit_id,
+            g.eff_job_id,
+            g.eff_instance_id,
+            g.attr_keys.view_of(),
+            g.attr_vals.view_of(),
+            g.res_keys.view_of(),
+            g.res_vals.view_of(),
+            false,
+            bs_core.TEMPORALITY_UNSPECIFIED,
+        )
+        state.observe_gauge(fp, meta)
+    }
+
+    let flags: u32 = if bs_core.is_stale_nan(g.value) {
+        bs_core.FLAG_NO_RECORDED_VALUE
+    } else {
+        bs_core.FLAG_NONE
+    }
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: g.metric_name_id
+        service_name_id: g.eff_job_id
+        instance_id: g.eff_instance_id
+        description_id: g.desc_id
+        unit_id: g.unit_id
+        start_time_ns: 0i64
+        time_ns: g.time_ns
+        flags: flags
+    }
+    batch.push_gauge_ids(
+        hdr,
+        g.value,
+        g.attr_keys.view_of(),
+        g.attr_vals.view_of(),
+        g.res_keys.view_of(),
+        g.res_vals.view_of(),
+        rb,
+    )
+    p.stats.samples_emitted += 1u64
+}
+
+priv fn TypedTextParser.tp_emit_counter(
+    mut p: TypedTextParser,
+    c: TpScalarRow,
+    mut batch: bs_core.TypedMetricBatch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) fails { ScrapeError } {
+    let rb: u64 = tp_calc_row_str_bytes(
+        batch,
+        c.metric_name_id,
+        c.eff_job_id,
+        c.eff_instance_id,
+        c.desc_id,
+        c.unit_id,
+        c.attr_keys.view_of(),
+        c.attr_vals.view_of(),
+        c.res_keys.view_of(),
+        c.res_vals.view_of(),
+    )
+    if p.ctx.max_expanded_bytes > 0u64 && std.u64.saturating_add(batch.expanded_str_bytes, rb) > p.ctx.max_expanded_bytes {
+        fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+    }
+
+    let created_ns: i64 = p.tp_lookup_created(
+        c.family_name_id,
+        c.eff_job_id,
+        c.eff_instance_id,
+        c.attr_keys.view_of(),
+        c.attr_vals.view_of(),
+    )
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Sum,
+            batch.strings,
+            c.metric_name_id,
+            c.eff_job_id,
+            c.eff_instance_id,
+            c.attr_keys.view_of(),
+            c.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Sum,
+            c.metric_name_id,
+            c.desc_id,
+            c.unit_id,
+            c.eff_job_id,
+            c.eff_instance_id,
+            c.attr_keys.view_of(),
+            c.attr_vals.view_of(),
+            c.res_keys.view_of(),
+            c.res_vals.view_of(),
+            true,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        let (st_ns, was_reset): (i64, bool) = state.observe_counter(
+            fp,
+            meta,
+            c.value,
+            created_ns,
+            c.time_ns,
+        )
+        if was_reset {
+            p.stats.counter_resets += 1u64
+        }
+        st_ns
+    } else if created_ns > 0i64 {
+        created_ns
+    } else {
+        0i64
+    }
+
+    let flags: u32 = if bs_core.is_stale_nan(c.value) {
+        bs_core.FLAG_NO_RECORDED_VALUE
+    } else {
+        bs_core.FLAG_NONE
+    }
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: c.metric_name_id
+        service_name_id: c.eff_job_id
+        instance_id: c.eff_instance_id
+        description_id: c.desc_id
+        unit_id: c.unit_id
+        start_time_ns: start_ns
+        time_ns: c.time_ns
+        flags: flags
+    }
+    batch.push_sum_ids(
+        hdr,
+        c.value,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        c.attr_keys.view_of(),
+        c.attr_vals.view_of(),
+        c.res_keys.view_of(),
+        c.res_vals.view_of(),
+        rb,
+    )
+    p.stats.samples_emitted += 1u64
+}
+
+priv fn TypedTextParser.tp_emit_histogram(
+    mut p: TypedTextParser,
+    h: TpHistEntry,
+    mut batch: bs_core.TypedMetricBatch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) fails { ScrapeError } {
+    if h.finite_bounds.is_empty() && !h.has_inf {
+        p.stats.incomplete_families += 1u64
+        batch.incomplete_families += 1u64
+        return
+    }
+
+    let eff_inf: u64 = h.inf_count
+    if !h.has_inf {
+        p.stats.incomplete_families += 1u64
+        batch.incomplete_families += 1u64
+        if h.has_count {
+            eff_inf = h.count
+        } else {
+            return
+        }
+    }
+
+    let eff_count: u64 = if h.has_count { h.count } else { eff_inf }
+    if !h.has_count && !h.has_sum {
+        p.stats.incomplete_families += 1u64
+        batch.incomplete_families += 1u64
+    }
+
+    let rb: u64 = tp_calc_row_str_bytes(
+        batch,
+        h.family_name_id,
+        h.eff_job_id,
+        h.eff_instance_id,
+        h.desc_id,
+        h.unit_id,
+        h.attr_keys.view_of(),
+        h.attr_vals.view_of(),
+        h.res_keys.view_of(),
+        h.res_vals.view_of(),
+    )
+    if p.ctx.max_expanded_bytes > 0u64 && std.u64.saturating_add(batch.expanded_str_bytes, rb) > p.ctx.max_expanded_bytes {
+        fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+    }
+
+    let raw_bounds: Vec<f64> = Vec.with_capacity(h.finite_bounds.len())
+    let raw_counts: Vec<u64> = Vec.with_capacity(h.finite_bounds.len())
+    let bi: u64 = 0u64
+    while bi < h.finite_bounds.len() {
+        raw_bounds.push(h.finite_bounds[bi])
+        raw_counts.push(h.finite_counts[bi])
+        bi += 1u64
+    }
+    tp_sort_hist_bounds(mut raw_bounds, mut raw_counts)
+
+    let bounds: Vec<f64> = Vec.with_capacity(raw_bounds.len())
+    let cum_counts: Vec<u64> = Vec.with_capacity(raw_bounds.len())
+    let di: u64 = 0u64
+    while di < raw_bounds.len() {
+        if !bounds.is_empty() && bounds[bounds.len() - 1u64] == raw_bounds[di] {
+            cum_counts[cum_counts.len() - 1u64] = raw_counts[di]
+        } else {
+            bounds.push(raw_bounds[di])
+            cum_counts.push(raw_counts[di])
+        }
+        di += 1u64
+    }
+
+    let bucket_counts: Vec<u64> = Vec.with_capacity(bounds.len() + 1u64)
+    let prev: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < cum_counts.len() {
+        let c: u64 = cum_counts[ci]
+        let delta: u64 = if c > prev { c - prev } else { 0u64 }
+        bucket_counts.push(delta)
+        if c > prev {
+            prev = c
+        }
+        ci += 1u64
+    }
+    let overflow: u64 = if eff_inf > prev { eff_inf - prev } else { 0u64 }
+    bucket_counts.push(overflow)
+
+    let temporality: i32 = if h.mtype == MetricType.GaugeHistogram {
+        bs_core.TEMPORALITY_UNSPECIFIED
+    } else {
+        bs_core.TEMPORALITY_CUMULATIVE
+    }
+    let created_ns: i64 = p.tp_lookup_created(
+        h.family_name_id,
+        h.eff_job_id,
+        h.eff_instance_id,
+        h.attr_keys.view_of(),
+        h.attr_vals.view_of(),
+    )
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Histogram,
+            batch.strings,
+            h.family_name_id,
+            h.eff_job_id,
+            h.eff_instance_id,
+            h.attr_keys.view_of(),
+            h.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Histogram,
+            h.family_name_id,
+            h.desc_id,
+            h.unit_id,
+            h.eff_job_id,
+            h.eff_instance_id,
+            h.attr_keys.view_of(),
+            h.attr_vals.view_of(),
+            h.res_keys.view_of(),
+            h.res_vals.view_of(),
+            false,
+            temporality,
+        )
+        meta.bounds = tp_clone_f64_vec(bounds.view_of())
+        if h.mtype == MetricType.GaugeHistogram {
+            state.observe_gauge(fp, meta)
+            if created_ns > 0i64 { created_ns } else { 0i64 }
+        } else {
+            let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
+                fp,
+                meta,
+                eff_count,
+                created_ns,
+                h.time_ns,
+            )
+            if was_reset {
+                p.stats.counter_resets += 1u64
+            }
+            st_ns
+        }
+    } else if created_ns > 0i64 {
+        created_ns
+    } else {
+        0i64
+    }
+
+    let eff_sum: f64 = if h.has_sum { h.sum } else { 0.0f64 }
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: h.family_name_id
+        service_name_id: h.eff_job_id
+        instance_id: h.eff_instance_id
+        description_id: h.desc_id
+        unit_id: h.unit_id
+        start_time_ns: start_ns
+        time_ns: h.time_ns
+        flags: bs_core.FLAG_NONE
+    }
+    batch.push_histogram_ids(
+        hdr,
+        eff_count,
+        eff_sum,
+        bucket_counts.view_of(),
+        bounds.view_of(),
+        0.0f64,
+        0.0f64,
+        temporality,
+        h.attr_keys.view_of(),
+        h.attr_vals.view_of(),
+        h.res_keys.view_of(),
+        h.res_vals.view_of(),
+        rb,
+    )
+    p.stats.samples_emitted += 1u64
+}
+
+priv fn TypedTextParser.tp_emit_summary(
+    mut p: TypedTextParser,
+    s: TpSummaryEntry,
+    mut batch: bs_core.TypedMetricBatch,
+    mut state: TargetScrapeState,
+    use_state: bool,
+) fails { ScrapeError } {
+    if !s.has_count && !s.has_sum && s.quantiles.is_empty() {
+        p.stats.incomplete_families += 1u64
+        batch.incomplete_families += 1u64
+        return
+    }
+    if !s.has_count {
+        p.stats.incomplete_families += 1u64
+        batch.incomplete_families += 1u64
+    }
+
+    let rb: u64 = tp_calc_row_str_bytes(
+        batch,
+        s.family_name_id,
+        s.eff_job_id,
+        s.eff_instance_id,
+        s.desc_id,
+        s.unit_id,
+        s.attr_keys.view_of(),
+        s.attr_vals.view_of(),
+        s.res_keys.view_of(),
+        s.res_vals.view_of(),
+    )
+    if p.ctx.max_expanded_bytes > 0u64 && std.u64.saturating_add(batch.expanded_str_bytes, rb) > p.ctx.max_expanded_bytes {
+        fail tp_body_too_large_err("expanded scrape batch exceeds max_expanded_bytes limit")
+    }
+
+    let raw_quantiles: Vec<f64> = Vec.with_capacity(s.quantiles.len())
+    let raw_qvals: Vec<f64> = Vec.with_capacity(s.quantiles.len())
+    let qi: u64 = 0u64
+    while qi < s.quantiles.len() {
+        raw_quantiles.push(s.quantiles[qi])
+        raw_qvals.push(s.quantile_values[qi])
+        qi += 1u64
+    }
+    tp_sort_quantiles(mut raw_quantiles, mut raw_qvals)
+
+    let quantiles: Vec<f64> = Vec.with_capacity(raw_quantiles.len())
+    let qvals: Vec<f64> = Vec.with_capacity(raw_quantiles.len())
+    let di: u64 = 0u64
+    while di < raw_quantiles.len() {
+        if !quantiles.is_empty() && quantiles[quantiles.len() - 1u64] == raw_quantiles[di] {
+            qvals[qvals.len() - 1u64] = raw_qvals[di]
+        } else {
+            quantiles.push(raw_quantiles[di])
+            qvals.push(raw_qvals[di])
+        }
+        di += 1u64
+    }
+
+    let eff_count: u64 = if s.has_count { s.count } else { 0u64 }
+    let eff_sum: f64 = if s.has_sum { s.sum } else { 0.0f64 }
+    let created_ns: i64 = p.tp_lookup_created(
+        s.family_name_id,
+        s.eff_job_id,
+        s.eff_instance_id,
+        s.attr_keys.view_of(),
+        s.attr_vals.view_of(),
+    )
+    let start_ns: i64 = if use_state {
+        let fp: u64 = compute_series_fingerprint_ids(
+            bs_core.MetricTableKind.Summary,
+            batch.strings,
+            s.family_name_id,
+            s.eff_job_id,
+            s.eff_instance_id,
+            s.attr_keys.view_of(),
+            s.attr_vals.view_of(),
+        )
+        let meta: TrackedSeriesMeta = tp_build_meta(
+            batch.strings,
+            bs_core.MetricTableKind.Summary,
+            s.family_name_id,
+            s.desc_id,
+            s.unit_id,
+            s.eff_job_id,
+            s.eff_instance_id,
+            s.attr_keys.view_of(),
+            s.attr_vals.view_of(),
+            s.res_keys.view_of(),
+            s.res_vals.view_of(),
+            false,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        meta.quantiles = tp_clone_f64_vec(quantiles.view_of())
+        if s.has_count {
+            let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
+                fp,
+                meta,
+                eff_count,
+                created_ns,
+                s.time_ns,
+            )
+            if was_reset {
+                p.stats.counter_resets += 1u64
+            }
+            st_ns
+        } else {
+            state.observe_gauge(fp, meta)
+            if created_ns > 0i64 { created_ns } else { 0i64 }
+        }
+    } else if created_ns > 0i64 {
+        created_ns
+    } else {
+        0i64
+    }
+
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: s.family_name_id
+        service_name_id: s.eff_job_id
+        instance_id: s.eff_instance_id
+        description_id: s.desc_id
+        unit_id: s.unit_id
+        start_time_ns: start_ns
+        time_ns: s.time_ns
+        flags: bs_core.FLAG_NONE
+    }
+    batch.push_summary_ids(
+        hdr,
+        eff_count,
+        eff_sum,
+        quantiles.view_of(),
+        qvals.view_of(),
+        s.attr_keys.view_of(),
+        s.attr_vals.view_of(),
+        s.res_keys.view_of(),
+        s.res_vals.view_of(),
+        rb,
+    )
+    p.stats.samples_emitted += 1u64
+}

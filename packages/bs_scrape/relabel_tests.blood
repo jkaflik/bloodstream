@@ -1,0 +1,711 @@
+/// Unit tests for RFC 1321 MD5, Prometheus relabeling actions, target relabeling, and metric batch relabeling.
+namespace bs_scrape
+
+priv fn rl_hex_digest(d: [u8; 16]) -> str {
+    let hex: [u8] = "0123456789abcdef"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b: u64 = d[i].to_u64()
+        out.push_byte(hex[b >> 4u64])
+        out.push_byte(hex[b & 0xfu64])
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => { assert false; "invalid-utf8" } }
+}
+
+priv fn rl_test_find_label(labels: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let (k, v): (str, str) = labels[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rl_test_expect_compile_err(rules: [RelabelConfig]) -> ConfigError {
+    match (try CompiledRelabelSet.compile(rules)) {
+        .Ok(_) => {
+            assert false
+            ConfigError { msg: "expected compile error" }
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn rl_test_row_attrs(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+) -> Vec<(str, str)> {
+    let (lo, hi): (u64, u64) = common.attr_range(row)
+    let out: Vec<(str, str)> = []
+    let i: u64 = lo
+    while i < hi {
+        out.push((
+            batch.strings.get_str(common.attr_key_ids[i]),
+            batch.strings.get_str(common.attr_val_ids[i]),
+        ))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rl_test_row_res_attrs(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+) -> Vec<(str, str)> {
+    let (lo, hi): (u64, u64) = common.res_attr_range(row)
+    let out: Vec<(str, str)> = []
+    let i: u64 = lo
+    while i < hi {
+        out.push((
+            batch.strings.get_str(common.res_attr_key_ids[i]),
+            batch.strings.get_str(common.res_attr_val_ids[i]),
+        ))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rl_test_push_hdr(
+    mut batch: bs_core.TypedMetricBatch,
+    name: str,
+    svc: str,
+    inst: str,
+    desc: str,
+    unit: str,
+    start_ns: i64,
+    time_ns: i64,
+    flags: u32,
+) -> bs_core.RowHeaderIds {
+    bs_core.RowHeaderIds {
+        metric_name_id: batch.strings.intern(name)
+        service_name_id: batch.strings.intern(svc)
+        instance_id: batch.strings.intern(inst)
+        description_id: batch.strings.intern(desc)
+        unit_id: batch.strings.intern(unit)
+        start_time_ns: start_ns
+        time_ns: time_ns
+        flags: flags
+    }
+}
+
+priv fn rl_test_intern_pairs(
+    mut strings: bs_core.StringPool,
+    pairs: [(str, str)],
+) -> (Vec<u32>, Vec<u32>) {
+    let keys: Vec<u32> = Vec.with_capacity(pairs.len())
+    let vals: Vec<u32> = Vec.with_capacity(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        keys.push(strings.intern(pairs[i].0))
+        vals.push(strings.intern(pairs[i].1))
+        i += 1u64
+    }
+    (move keys, move vals)
+}
+
+test "relabel md5 rfc1321 and hashmod exact" {
+    assert rl_hex_digest(rl_md5_sum("")) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert rl_hex_digest(rl_md5_sum("a")) == "0cc175b9c0f1b6a831c399e269772661"
+    assert rl_hex_digest(rl_md5_sum("abc")) == "900150983cd24fb0d6963f7d28e17f72"
+    assert rl_hex_digest(rl_md5_sum("message digest")) == "f96b697d7cb7938d525a2f31aaf161d0"
+    // Multi-block (> 64 bytes) RFC 1321 vector
+    assert rl_hex_digest(rl_md5_sum("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"))
+        == "d174ab98d277d9f5a5611c2c9f419d9f"
+
+    // Prometheus hashmod: big-endian last 8 bytes of md5("abc") = 0xd6963f7d28e17f72
+    let expected_tail: u64 = 0xd696_3f7d_28e1_7f72u64
+    assert rl_md5_u64_be_tail("abc") == expected_tail
+    let modulus: u64 = 1024u64
+    let expected_shard: u64 = expected_tail % modulus
+
+    let rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["__address__"]
+            target_label: "__tmp_hash"
+            modulus: modulus
+            action: RelabelAction.HashMod
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+
+    let res: Option<Vec<(str, str)>> = rules.apply([("__address__", "abc")])
+    let .Some(labels) = res else {
+        assert false
+        return
+    }
+    assert rl_test_find_label(labels.view_of(), "__tmp_hash") == .Some("$expected_shard")
+}
+
+test "relabel all eleven actions and template expansion" {
+    // 1. Replace + $0, $1, ${2}, $name, ${name}, $$, dynamic target_label, dot-all multiline, anchoring
+    let replace_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["env", "svc"]
+            separator: ":"
+            regex: "(?P<envname>[^:]+):(.*)"
+            target_label: r"route_${envname}"
+            replacement: r"$$1=$1:${2}:$envname|full=$0"
+            action: RelabelAction.Replace
+        },
+        // Non-matching anchored rule must not alter label (partial match does not trigger)
+        RelabelConfig {
+            source_labels: ["svc"]
+            regex: "api"
+            target_label: "should_not_set"
+            replacement: "yes"
+            action: RelabelAction.Replace
+        },
+        // Dot-all match across newline
+        RelabelConfig {
+            source_labels: ["note"]
+            regex: "line1.*line2"
+            target_label: "multiline_ok"
+            replacement: "true"
+            action: RelabelAction.Replace
+        },
+        // Empty replacement deletes target_label
+        RelabelConfig {
+            source_labels: ["remove_me"]
+            regex: "drop"
+            target_label: "remove_me"
+            replacement: ""
+            action: RelabelAction.Replace
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+
+    let .Some(out1) = replace_rules.apply([
+        ("env", "prod"),
+        ("svc", "api-v2"),
+        ("note", "line1\nline2"),
+        ("remove_me", "drop"),
+    ]) else {
+        assert false
+        return
+    }
+    assert rl_test_find_label(out1.view_of(), "route_prod")
+        == .Some(r"$1=prod:api-v2:prod|full=prod:api-v2")
+    assert rl_test_find_label(out1.view_of(), "should_not_set") == .None
+    assert rl_test_find_label(out1.view_of(), "multiline_ok") == .Some("true")
+    assert rl_test_find_label(out1.view_of(), "remove_me") == .None
+
+    // 2. Keep / Drop
+    let keep_drop: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["env"]
+            regex: "prod|stage"
+            action: RelabelAction.Keep
+        },
+        RelabelConfig {
+            source_labels: ["role"]
+            regex: "canary"
+            action: RelabelAction.Drop
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    assert keep_drop.apply([("env", "dev"), ("role", "web")]) == .None
+    assert keep_drop.apply([("env", "prod"), ("role", "canary")]) == .None
+    assert keep_drop.apply([("env", "prod"), ("role", "web")]) != .None
+
+    // 3. KeepEqual / DropEqual
+    let eq_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "b"
+            action: RelabelAction.KeepEqual
+        },
+        RelabelConfig {
+            source_labels: ["c"]
+            target_label: "d"
+            action: RelabelAction.DropEqual
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    assert eq_rules.apply([("a", "x"), ("b", "y"), ("c", "1"), ("d", "2")]) == .None
+    assert eq_rules.apply([("a", "x"), ("b", "x"), ("c", "1"), ("d", "1")]) == .None
+    assert eq_rules.apply([("a", "x"), ("b", "x"), ("c", "1"), ("d", "2")]) != .None
+
+    // 4. LabelMap / LabelDrop / LabelKeep / Lowercase / Uppercase
+    let map_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            regex: "meta_(.+)"
+            replacement: "k8s_$1"
+            action: RelabelAction.LabelMap
+        },
+        RelabelConfig {
+            regex: "meta_.*"
+            action: RelabelAction.LabelDrop
+        },
+        RelabelConfig {
+            source_labels: ["k8s_team"]
+            target_label: "team_upper"
+            action: RelabelAction.Uppercase
+        },
+        RelabelConfig {
+            source_labels: ["k8s_env"]
+            target_label: "env_lower"
+            action: RelabelAction.Lowercase
+        },
+        RelabelConfig {
+            regex: "team_upper|env_lower|k8s_app"
+            action: RelabelAction.LabelKeep
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    let .Some(out4) = map_rules.apply([
+        ("meta_team", "Platform"),
+        ("meta_env", "PROD"),
+        ("meta_app", "billing"),
+        ("noise", "dropme"),
+    ]) else {
+        assert false
+        return
+    }
+    assert out4 == [
+        ("k8s_app", "billing"),
+        ("team_upper", "PLATFORM"),
+        ("env_lower", "prod"),
+    ]
+}
+
+test "relabel compile rejects invalid configs" {
+    let _ = rl_test_expect_compile_err([
+        RelabelConfig { regex: "[unclosed", action: RelabelAction.Keep },
+    ])
+    let _ = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "shard"
+            modulus: 0u64
+            action: RelabelAction.HashMod
+        },
+    ])
+    let _ = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "123-bad"
+            replacement: "x"
+            action: RelabelAction.Replace
+        },
+    ])
+    let _ = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: ""
+            action: RelabelAction.Lowercase
+        },
+    ])
+    let _ = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "bad-name"
+            action: RelabelAction.DropEqual
+        },
+    ])
+}
+
+test "relabel target k8s pod scenario" {
+    let job: ScrapeJobConfig = ScrapeJobConfig {
+        job_name: "kubernetes-pods"
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        scheme: "http"
+        metrics_path: "/metrics"
+        relabel_configs: [
+            RelabelConfig {
+                source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+                regex: "true"
+                action: RelabelAction.Keep
+            },
+            RelabelConfig {
+                source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_path"]
+                regex: "(.+)"
+                target_label: "__metrics_path__"
+                replacement: "$1"
+                action: RelabelAction.Replace
+            },
+            RelabelConfig {
+                source_labels: ["__meta_kubernetes_pod_ip", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
+                separator: ":"
+                regex: "([^:]+):([0-9]+)"
+                target_label: "__address__"
+                replacement: "$1:$2"
+                action: RelabelAction.Replace
+            },
+            RelabelConfig {
+                source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_interval"]
+                regex: "(.+)"
+                target_label: "__scrape_interval__"
+                replacement: "$1"
+                action: RelabelAction.Replace
+            },
+            RelabelConfig {
+                source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_timeout"]
+                regex: "(.+)"
+                target_label: "__scrape_timeout__"
+                replacement: "$1"
+                action: RelabelAction.Replace
+            },
+            RelabelConfig {
+                regex: "__meta_kubernetes_pod_label_(.+)"
+                replacement: "$1"
+                action: RelabelAction.LabelMap
+            },
+        ]
+        metric_relabel_configs: [
+            RelabelConfig {
+                source_labels: ["__name__"]
+                regex: "go_gc_.*"
+                action: RelabelAction.Drop
+            },
+        ]
+    }
+
+    let groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "k8s:default/api-0"
+            targets: ["10.0.1.5:8080"]
+            labels: [
+                ("__meta_kubernetes_pod_annotation_prometheus_io_scrape", "true"),
+                ("__meta_kubernetes_pod_annotation_prometheus_io_path", "custom/metrics"),
+                ("__meta_kubernetes_pod_annotation_prometheus_io_port", "9090"),
+                ("__meta_kubernetes_pod_annotation_prometheus_io_interval", "5s"),
+                ("__meta_kubernetes_pod_annotation_prometheus_io_timeout", "20s"),
+                ("__meta_kubernetes_pod_ip", "10.0.1.5"),
+                ("__meta_kubernetes_pod_label_app", "api"),
+                ("__meta_kubernetes_pod_label_tier", "backend"),
+            ]
+        },
+        DiscoveredGroup {
+            source: "k8s:default/worker-0"
+            targets: ["10.0.1.6:8080"]
+            labels: [
+                ("__meta_kubernetes_pod_annotation_prometheus_io_scrape", "false"),
+                ("__meta_kubernetes_pod_ip", "10.0.1.6"),
+            ]
+        },
+    ]
+
+    let compiled: CompiledRelabelSet = CompiledRelabelSet.compile(job.relabel_configs.view_of()) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    let (targets, dropped): (Vec<ScrapeTarget>, u64) = build_targets_from_groups(
+        job,
+        groups.view_of(),
+        compiled,
+    ) catch { ConfigError { .. } => { assert false; ([], 0u64) } }
+
+    assert dropped == 1u64
+    assert targets.len() == 1u64
+    let t: ScrapeTarget = targets[0]
+    assert t.url == "http://10.0.1.5:9090/custom/metrics"
+    assert t.instance == "10.0.1.5:9090"
+    assert t.job_name == "kubernetes-pods"
+    assert t.scrape_interval_ms == 5_000u64
+    // Timeout 20s clamped to interval 5s
+    assert t.scrape_timeout_ms == 5_000u64
+    assert t.metric_relabel_configs.len() == 1u64
+    assert t.labels == [
+        ("app", "api"),
+        ("instance", "10.0.1.5:9090"),
+        ("job", "kubernetes-pods"),
+        ("tier", "backend"),
+    ]
+    // Verify no __* label leaked
+    let li: u64 = 0u64
+    while li < t.labels.len() {
+        assert !t.labels[li].0.starts_with("__")
+        li += 1u64
+    }
+
+    // Also verify target with __address__ cleared after relabeling is dropped
+    let clear_addr: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["__address__"]
+            target_label: "__address__"
+            replacement: ""
+            action: RelabelAction.Replace
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    let (kept2, dropped2): (Vec<ScrapeTarget>, u64) = build_targets_from_groups(
+        job,
+        [DiscoveredGroup { source: "s", targets: ["10.0.1.9:9100"] }],
+        clear_addr,
+    ) catch { ConfigError { .. } => { assert false; ([], 0u64) } }
+    assert kept2.len() == 0u64
+    assert dropped2 == 1u64
+}
+
+test "relabel metric batch all families and empty fast path" {
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+
+    // Gauge 1: kept, renamed, high-card label dropped, job/instance relabeled
+    let g1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "http_requests_in_flight", "old-job", "old-inst", "in-flight", "1", 100i64, 200i64, 0u32,
+    )
+    let (g1_ak, g1_av): (Vec<u32>, Vec<u32>) = rl_test_intern_pairs(
+        mut batch.strings, [("method", "GET"), ("request_id", "abc-123"), ("env", "prod")],
+    )
+    let (g1_rk, g1_rv): (Vec<u32>, Vec<u32>) = rl_test_intern_pairs(
+        mut batch.strings, [("service.name", "old-job"), ("service.instance.id", "old-inst"), ("cluster", "us-east")],
+    )
+    batch.push_gauge_ids(g1_hdr, 7.0, g1_ak.view_of(), g1_av.view_of(), g1_rk.view_of(), g1_rv.view_of(), 10u64)
+
+    // Gauge 2: noisy metric dropped
+    let g2_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "debug_internal_temp", "old-job", "old-inst", "", "", 100i64, 200i64, 0u32,
+    )
+    batch.push_gauge_ids(g2_hdr, 1.0, [], [], [], [], 10u64)
+
+    // Sum: kept
+    let s1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "http_requests_total", "old-job", "old-inst", "total reqs", "1", 100i64, 200i64, 1u32,
+    )
+    let (s1_ak, s1_av): (Vec<u32>, Vec<u32>) = rl_test_intern_pairs(
+        mut batch.strings, [("status", "200"), ("request_id", "xyz")],
+    )
+    batch.push_sum_ids(
+        s1_hdr, 42.0, bs_core.TEMPORALITY_CUMULATIVE, true,
+        s1_ak.view_of(), s1_av.view_of(), [], [], 10u64,
+    )
+
+    // Histogram: kept
+    let h1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "http_duration_seconds", "old-job", "old-inst", "latency", "s", 100i64, 200i64, 0u32,
+    )
+    batch.push_histogram_ids(
+        h1_hdr, 5u64, 1.5, [2u64, 2u64, 1u64], [0.1, 0.5], 0.05, 0.8,
+        bs_core.TEMPORALITY_CUMULATIVE, [], [], [], [], 10u64,
+    )
+
+    // ExpHistogram: kept
+    let e1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "rpc_native_latency", "old-job", "old-inst", "native", "s", 100i64, 200i64, 0u32,
+    )
+    batch.push_exp_histogram_ids(
+        e1_hdr, 8u64, 2.5, 2i32, 1u64, 0i32, [3u64, 2u64], -1i32, [2u64],
+        0.01, 1.2, bs_core.TEMPORALITY_CUMULATIVE, [], [], [], [], 10u64,
+    )
+
+    // Summary: kept
+    let q1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
+        mut batch, "rpc_latency_summary", "old-job", "old-inst", "rpc", "s", 100i64, 200i64, 0u32,
+    )
+    batch.push_summary_ids(
+        q1_hdr, 10u64, 3.2, [0.5, 0.99], [0.1, 0.9], [], [], [], [], 10u64,
+    )
+
+    batch.incompatible_native_histograms = 2u64
+    batch.incomplete_families = 3u64
+    batch.exemplars_count = 4u64
+
+    // Empty rules fast path preserves exact batch & counts
+    let (fast_batch, fast_count): (bs_core.TypedMetricBatch, u64) = relabel_metric_batch(
+        move batch,
+        CompiledRelabelSet.empty(),
+    )
+    assert fast_count == 6u64
+    assert fast_batch.total_rows() == 6u64
+    assert fast_batch.incompatible_native_histograms == 2u64
+    assert fast_batch.incomplete_families == 3u64
+    assert fast_batch.exemplars_count == 4u64
+
+    let rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["__name__"]
+            regex: "debug_.*"
+            action: RelabelAction.Drop
+        },
+        RelabelConfig {
+            source_labels: ["__name__"]
+            regex: "http_requests_in_flight"
+            target_label: "__name__"
+            replacement: "http_inflight_requests"
+            action: RelabelAction.Replace
+        },
+        RelabelConfig {
+            regex: "request_id"
+            action: RelabelAction.LabelDrop
+        },
+        RelabelConfig {
+            source_labels: ["job"]
+            regex: "old-job"
+            target_label: "job"
+            replacement: "new-job"
+            action: RelabelAction.Replace
+        },
+        RelabelConfig {
+            source_labels: ["instance"]
+            regex: "old-inst"
+            target_label: "instance"
+            replacement: "new-inst:9090"
+            action: RelabelAction.Replace
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+
+    let (out, post_count): (bs_core.TypedMetricBatch, u64) = relabel_metric_batch(move fast_batch, rules)
+    assert post_count == 5u64
+    assert out.gauges.common.rows == 1u64
+    assert out.sums.common.rows == 1u64
+    assert out.histograms.common.rows == 1u64
+    assert out.exp_histograms.common.rows == 1u64
+    assert out.summaries.common.rows == 1u64
+    assert out.incompatible_native_histograms == 2u64
+    assert out.incomplete_families == 3u64
+    assert out.exemplars_count == 4u64
+
+    // Verify renamed gauge, updated job/instance & resource attrs, preserved extra res attr, dropped high-card label
+    assert out.strings.get_str(out.gauges.common.metric_name_ids[0]) == "http_inflight_requests"
+    assert out.strings.get_str(out.gauges.common.service_name_ids[0]) == "new-job"
+    assert out.strings.get_str(out.gauges.common.instance_ids[0]) == "new-inst:9090"
+    assert out.strings.get_str(out.gauges.common.description_ids[0]) == "in-flight"
+    assert out.strings.get_str(out.gauges.common.unit_ids[0]) == "1"
+    assert out.gauges.common.start_time_ns[0] == 100i64
+    assert out.gauges.common.time_ns[0] == 200i64
+    assert out.gauges.values[0] == 7.0
+    assert rl_test_row_attrs(out, out.gauges.common, 0u64) == [("env", "prod"), ("method", "GET")]
+    assert rl_test_row_res_attrs(out, out.gauges.common, 0u64) == [
+        ("service.name", "new-job"),
+        ("service.instance.id", "new-inst:9090"),
+        ("cluster", "us-east"),
+    ]
+
+    // Verify sum
+    assert out.strings.get_str(out.sums.common.metric_name_ids[0]) == "http_requests_total"
+    assert out.strings.get_str(out.sums.common.service_name_ids[0]) == "new-job"
+    assert out.sums.values[0] == 42.0
+    assert out.sums.is_monotonic[0]
+    assert out.sums.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert out.sums.common.flags[0] == 1u32
+    assert rl_test_row_attrs(out, out.sums.common, 0u64) == [("status", "200")]
+
+    // Verify histogram buckets & bounds preserved
+    assert out.strings.get_str(out.histograms.common.metric_name_ids[0]) == "http_duration_seconds"
+    assert out.histograms.counts[0] == 5u64
+    assert out.histograms.sums[0] == 1.5
+    assert out.histograms.bucket_counts == [2u64, 2u64, 1u64]
+    assert out.histograms.explicit_bounds == [0.1, 0.5]
+    assert out.histograms.mins[0] == 0.05
+    assert out.histograms.maxs[0] == 0.8
+
+    // Verify exp histogram buckets preserved
+    assert out.strings.get_str(out.exp_histograms.common.metric_name_ids[0]) == "rpc_native_latency"
+    assert out.exp_histograms.counts[0] == 8u64
+    assert out.exp_histograms.sums[0] == 2.5
+    assert out.exp_histograms.scales[0] == 2i32
+    assert out.exp_histograms.zero_counts[0] == 1u64
+    assert out.exp_histograms.positive_offsets[0] == 0i32
+    assert out.exp_histograms.pos_bucket_counts == [3u64, 2u64]
+    assert out.exp_histograms.negative_offsets[0] == -1i32
+    assert out.exp_histograms.neg_bucket_counts == [2u64]
+
+    // Verify summary quantiles preserved
+    assert out.strings.get_str(out.summaries.common.metric_name_ids[0]) == "rpc_latency_summary"
+    assert out.summaries.counts[0] == 10u64
+    assert out.summaries.sums[0] == 3.2
+    assert out.summaries.quantiles == [0.5, 0.99]
+    assert out.summaries.quantile_values == [0.1, 0.9]
+}
+
+test "relabel m3 fixes: resilient builder, target cap, __param_*, $1abc vs ${1}abc, lowercase reject $" {
+    // L1: $1abc looks up named group "1abc" (-> "") while ${1}abc expands group 1 + "abc"
+    let l1_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["src"]
+            regex: "([0-9]+)"
+            target_label: "unbraced"
+            replacement: "$$1abc"
+            action: RelabelAction.Replace
+        },
+        RelabelConfig {
+            source_labels: ["src"]
+            regex: "([0-9]+)"
+            target_label: "braced"
+            replacement: "$${1}abc"
+            action: RelabelAction.Replace
+        },
+    ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
+    let .Some(l1_out) = l1_rules.apply([("src", "42")]) else {
+        assert false
+        return
+    }
+    assert rl_test_find_label(l1_out.view_of(), "unbraced") == .None
+    assert rl_test_find_label(l1_out.view_of(), "braced") == .Some("42abc")
+
+    // L2: lowercase and uppercase reject $ in target_label
+    let _e_lc: ConfigError = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "lbl_$$1"
+            action: RelabelAction.Lowercase
+        },
+    ])
+    let _e_uc: ConfigError = rl_test_expect_compile_err([
+        RelabelConfig {
+            source_labels: ["a"]
+            target_label: "$$foo"
+            action: RelabelAction.Uppercase
+        },
+    ])
+
+    // H1 + M7: resilient target building skips invalid targets, keeps valid ones, appends sorted encoded __param_*
+    let job: ScrapeJobConfig = ScrapeJobConfig {
+        job_name: "blackbox"
+        scheme: "http"
+        metrics_path: "/probe"
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 5_000u64
+    }
+    let groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "g1"
+            targets: ["10.0.0.1:9115"]
+            labels: [("__scheme__", "ftp")]
+        },
+        DiscoveredGroup {
+            source: "g2"
+            targets: ["10.0.0.2:9115"]
+            labels: [
+                ("__param_target", "https://example.com/a b"),
+                ("__param_module", "http_2xx"),
+                ("__param_", "ignored"),
+                ("env", "prod"),
+            ]
+        },
+        DiscoveredGroup {
+            source: "g3"
+            targets: ["10.0.0.3:9115"]
+            labels: [("env", "staging")]
+        },
+    ]
+    let res: BuildTargetsResult = build_targets_from_groups_resilient(
+        job,
+        groups.view_of(),
+        CompiledRelabelSet.empty(),
+        MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    assert res.invalid == 1u64
+    assert res.dropped == 0u64
+    assert !res.limit_exceeded
+    assert res.errors.len() == 1u64
+    assert res.targets.len() == 2u64
+    assert res.targets[0u64].url == "http://10.0.0.2:9115/probe?module=http_2xx&target=https%3A%2F%2Fexample.com%2Fa%20b"
+    assert rl_test_find_label(res.targets[0u64].labels.view_of(), "__param_target") == .None
+    assert rl_test_find_label(res.targets[0u64].labels.view_of(), "__param_module") == .None
+    assert rl_test_find_label(res.targets[0u64].labels.view_of(), "env") == .Some("prod")
+    assert res.targets[1u64].url == "http://10.0.0.3:9115/probe"
+
+    // M4: target cap sets limit_exceeded and stops adding
+    let capped: BuildTargetsResult = build_targets_from_groups_resilient(
+        job,
+        [DiscoveredGroup {
+            source: "many"
+            targets: ["10.0.0.1:9100", "10.0.0.2:9100", "10.0.0.3:9100"]
+        }],
+        CompiledRelabelSet.empty(),
+        2u64,
+    )
+    assert capped.targets.len() == 2u64
+    assert capped.limit_exceeded
+    assert capped.errors.len() == 1u64
+}

@@ -1,0 +1,777 @@
+/// ClickHouse 5-table typed metric encoding (`otel_metrics_gauge`, `otel_metrics_sum`,
+/// `otel_metrics_histogram`, `otel_metrics_exponential_histogram`, `otel_metrics_summary`).
+///
+/// Reuses the zero-allocation direct Native / RowBinary wire primitives and
+/// reusable `EncodeScratch` buffers from `bs_clickhouse.blood`.
+namespace bs_clickhouse
+
+// ---------------------------------------------------------------------------
+// Table name resolution and SQL column lists.
+// ---------------------------------------------------------------------------
+
+/// Resolved and SQL-validated ClickHouse table names for all 5 OTel metric families.
+@derive(Eq, Show)
+pub struct TypedTableNames {
+    pub gauge: str
+    pub sum: str
+    pub histogram: str
+    pub exp_histogram: str
+    pub summary: str
+}
+
+priv fn validate_table_ident(name: str) fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(name) {
+        fail bs_core.SinkError.permanent(
+            0u16,
+            "invalid ClickHouse table SQL identifier: $name",
+        )
+    }
+}
+
+/// Resolves all 5 typed OTel metric table names from `base_table`.
+///
+/// If `base_table` ends with `"_gauge"` and is longer than 6 bytes, that suffix
+/// is stripped to derive the prefix for the sibling tables (e.g.
+/// `"otel_metrics_gauge"` -> `"otel_metrics_sum"`, etc.). Otherwise `base_table`
+/// is used for gauges and the 4 family suffixes are appended directly.
+/// All 5 resolved identifiers are validated with `is_valid_sql_ident`.
+pub fn resolve_typed_table_names(base_table: str) -> TypedTableNames fails { bs_core.SinkError } {
+    let names: TypedTableNames = if base_table.ends_with("_gauge") && base_table.len() > 6u64 {
+        let prefix: str = base_table[0..base_table.len() - 6u64].clone()
+        TypedTableNames {
+            gauge: "${prefix}_gauge"
+            sum: "${prefix}_sum"
+            histogram: "${prefix}_histogram"
+            exp_histogram: "${prefix}_exponential_histogram"
+            summary: "${prefix}_summary"
+        }
+    } else {
+        TypedTableNames {
+            gauge: base_table.clone()
+            sum: "${base_table}_sum"
+            histogram: "${base_table}_histogram"
+            exp_histogram: "${base_table}_exponential_histogram"
+            summary: "${base_table}_summary"
+        }
+    }
+    validate_table_ident(names.gauge)?
+    validate_table_ident(names.sum)?
+    validate_table_ident(names.histogram)?
+    validate_table_ident(names.exp_histogram)?
+    validate_table_ident(names.summary)?
+    names
+}
+
+priv fn typed_insert_cols(kind: bs_core.MetricTableKind) -> str {
+    match kind {
+        bs_core.MetricTableKind.Gauge => "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags)",
+        bs_core.MetricTableKind.Sum => "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags, AggregationTemporality, IsMonotonic)",
+        bs_core.MetricTableKind.Histogram => "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, BucketCounts, ExplicitBounds, Flags, Min, Max, AggregationTemporality)",
+        bs_core.MetricTableKind.ExpHistogram => "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, Scale, ZeroCount, PositiveOffset, PositiveBucketCounts, NegativeOffset, NegativeBucketCounts, Flags, Min, Max, AggregationTemporality)",
+        bs_core.MetricTableKind.Summary => "(ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, ValueAtQuantiles.Quantile, ValueAtQuantiles.Value, Flags)",
+    }
+}
+
+priv fn clone_config_with_table(cfg: ClickHouseConfig, table_name: str, compression: Compression) -> ClickHouseConfig {
+    ClickHouseConfig {
+        url: cfg.url.clone()
+        database: cfg.database.clone()
+        table: table_name.clone()
+        username: cfg.username.clone()
+        password: cfg.password.clone()
+        scope_name: cfg.scope_name.clone()
+        scope_version: cfg.scope_version.clone()
+        format: cfg.format
+        compression: compression
+        async_insert: cfg.async_insert
+        wait_for_async_insert: cfg.wait_for_async_insert
+        timeout_ms: cfg.timeout_ms
+        allow_private_ips: cfg.allow_private_ips
+        retry_max_attempts: cfg.retry_max_attempts
+        retry_initial_ms: cfg.retry_initial_ms
+        retry_max_ms: cfg.retry_max_ms
+    }
+}
+
+/// Builds the ClickHouse HTTP `INSERT` URL for one of the 5 typed OTel metric tables.
+pub fn build_typed_insert_url(
+    cfg: ClickHouseConfig,
+    kind: bs_core.MetricTableKind,
+    table_name: str,
+) -> str {
+    let table_cfg: ClickHouseConfig = clone_config_with_table(cfg, table_name, cfg.compression)
+    build_insert_url_with_cols(table_cfg, typed_insert_cols(kind))
+}
+
+// ---------------------------------------------------------------------------
+// Direct ClickHouse `Native` wire helpers for typed metric columns.
+// ---------------------------------------------------------------------------
+
+priv fn write_native_f64_col(name: str, values: [f64], rows: u64, mut out: std.bytes.Bytes) {
+    write_native_string(name, mut out)
+    write_native_string("Float64", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u64_le(std.f64.to_bits(values[r]))
+        r += 1u64
+    }
+}
+
+priv fn write_native_u64_col(name: str, values: [u64], rows: u64, mut out: std.bytes.Bytes) {
+    write_native_string(name, mut out)
+    write_native_string("UInt64", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u64_le(values[r])
+        r += 1u64
+    }
+}
+
+priv fn write_native_u32_col(name: str, values: [u32], rows: u64, mut out: std.bytes.Bytes) {
+    write_native_string(name, mut out)
+    write_native_string("UInt32", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u32_le(values[r])
+        r += 1u64
+    }
+}
+
+priv fn write_native_i32_col(name: str, values: [i32], rows: u64, mut out: std.bytes.Bytes) {
+    write_native_string(name, mut out)
+    write_native_string("Int32", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u32_le(values[r].to_u32())
+        r += 1u64
+    }
+}
+
+priv fn write_native_bool_col(name: str, values: [bool], rows: u64, mut out: std.bytes.Bytes) {
+    write_native_string(name, mut out)
+    write_native_string("Bool", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_byte(if values[r] { 1u8 } else { 0u8 })
+        r += 1u64
+    }
+}
+
+priv fn write_native_array_u64_col(
+    name: str,
+    rows: u64,
+    offsets: [u32],
+    values: [u64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Array(UInt64)", mut out)
+    if rows == 0u64 {
+        return
+    }
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u64_le(offsets[r].to_u64())
+        r += 1u64
+    }
+    let total: u64 = offsets[rows - 1u64].to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        out.push_u64_le(values[i])
+        i += 1u64
+    }
+}
+
+priv fn write_native_array_f64_col(
+    name: str,
+    rows: u64,
+    offsets: [u32],
+    values: [f64],
+    mut out: std.bytes.Bytes,
+) {
+    write_native_string(name, mut out)
+    write_native_string("Array(Float64)", mut out)
+    if rows == 0u64 {
+        return
+    }
+    let r: u64 = 0u64
+    while r < rows {
+        out.push_u64_le(offsets[r].to_u64())
+        r += 1u64
+    }
+    let total: u64 = offsets[rows - 1u64].to_u64()
+    let i: u64 = 0u64
+    while i < total {
+        out.push_u64_le(std.f64.to_bits(values[i]))
+        i += 1u64
+    }
+}
+
+priv fn write_native_common_metric_cols(
+    pool: bs_core.StringPool,
+    common: bs_core.CommonMetricCols,
+    scope_name: str,
+    scope_version: str,
+    mut remap: Vec<u32>,
+    mut dict_ids: Vec<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = common.rows
+    // 1. ResourceAttributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "ResourceAttributes",
+        pool,
+        rows,
+        common.res_attr_offsets.view_of(),
+        common.res_attr_key_ids.view_of(),
+        common.res_attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut out,
+    )
+    // 2. ScopeName: String
+    write_native_repeated_string_col("ScopeName", scope_name, rows, mut out)
+    // 3. ScopeVersion: String
+    write_native_repeated_string_col("ScopeVersion", scope_version, rows, mut out)
+    // 4. ServiceName: LowCardinality(String)
+    write_native_string("ServiceName", mut out)
+    write_native_string("LowCardinality(String)", mut out)
+    if rows > 0u64 {
+        out.push_u64_le(1u64)
+        write_lc_from_ids(
+            pool,
+            common.service_name_ids.view_of(),
+            rows,
+            mut remap,
+            mut dict_ids,
+            mut out,
+        )
+    }
+    // 5. MetricName: String
+    write_native_string_col_from_ids("MetricName", pool, common.metric_name_ids.view_of(), rows, mut out)
+    // 6. MetricDescription: String
+    write_native_string_col_from_ids("MetricDescription", pool, common.description_ids.view_of(), rows, mut out)
+    // 7. MetricUnit: String
+    write_native_string_col_from_ids("MetricUnit", pool, common.unit_ids.view_of(), rows, mut out)
+    // 8. Attributes: Map(LowCardinality(String), String)
+    write_native_map_column(
+        "Attributes",
+        pool,
+        rows,
+        common.attr_offsets.view_of(),
+        common.attr_key_ids.view_of(),
+        common.attr_val_ids.view_of(),
+        mut remap,
+        mut dict_ids,
+        mut out,
+    )
+    // 9. StartTimeUnix: DateTime64(9)
+    write_native_string("StartTimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    let r: u64 = 0u64
+    while r < rows {
+        bh_types.write_i64_le(common.start_time_ns[r], mut out)
+        r += 1u64
+    }
+    // 10. TimeUnix: DateTime64(9)
+    write_native_string("TimeUnix", mut out)
+    write_native_string("DateTime64(9)", mut out)
+    r = 0u64
+    while r < rows {
+        bh_types.write_i64_le(common.time_ns[r], mut out)
+        r += 1u64
+    }
+}
+
+priv fn ensure_typed_remap(mut remap: Vec<u32>, pool_len: u64) {
+    if remap.len() < pool_len {
+        remap.reserve(pool_len - remap.len())
+        while remap.len() < pool_len {
+            remap.push(NO_LC_REMAP)
+        }
+    }
+}
+
+/// Encodes one family table from `batch` directly in ClickHouse `Native` wire format.
+/// Returns immediately without writing any bytes if the selected table has 0 rows.
+pub fn encode_native_metric_table(
+    kind: bs_core.MetricTableKind,
+    batch: bs_core.TypedMetricBatch,
+    scope_name: str,
+    scope_version: str,
+    mut scratch: EncodeScratch,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.table_rows(kind)
+    if rows == 0u64 {
+        return
+    }
+    ensure_typed_remap(mut scratch.remap, batch.strings.len())
+    match kind {
+        bs_core.MetricTableKind.Gauge => {
+            bh_types.write_varuint(12u64, mut out)
+            bh_types.write_varuint(rows, mut out)
+            write_native_common_metric_cols(
+                batch.strings,
+                batch.gauges.common,
+                scope_name,
+                scope_version,
+                mut scratch.remap,
+                mut scratch.dict_ids,
+                mut out,
+            )
+            // 11. Value: Float64
+            write_native_f64_col("Value", batch.gauges.values.view_of(), rows, mut out)
+            // 12. Flags: UInt32
+            write_native_u32_col("Flags", batch.gauges.common.flags.view_of(), rows, mut out)
+        },
+        bs_core.MetricTableKind.Sum => {
+            bh_types.write_varuint(14u64, mut out)
+            bh_types.write_varuint(rows, mut out)
+            write_native_common_metric_cols(
+                batch.strings,
+                batch.sums.common,
+                scope_name,
+                scope_version,
+                mut scratch.remap,
+                mut scratch.dict_ids,
+                mut out,
+            )
+            // 11. Value: Float64
+            write_native_f64_col("Value", batch.sums.values.view_of(), rows, mut out)
+            // 12. Flags: UInt32
+            write_native_u32_col("Flags", batch.sums.common.flags.view_of(), rows, mut out)
+            // 13. AggregationTemporality: Int32
+            write_native_i32_col(
+                "AggregationTemporality",
+                batch.sums.aggregation_temporality.view_of(),
+                rows,
+                mut out,
+            )
+            // 14. IsMonotonic: Bool
+            write_native_bool_col("IsMonotonic", batch.sums.is_monotonic.view_of(), rows, mut out)
+        },
+        bs_core.MetricTableKind.Histogram => {
+            bh_types.write_varuint(18u64, mut out)
+            bh_types.write_varuint(rows, mut out)
+            write_native_common_metric_cols(
+                batch.strings,
+                batch.histograms.common,
+                scope_name,
+                scope_version,
+                mut scratch.remap,
+                mut scratch.dict_ids,
+                mut out,
+            )
+            // 11. Count: UInt64
+            write_native_u64_col("Count", batch.histograms.counts.view_of(), rows, mut out)
+            // 12. Sum: Float64
+            write_native_f64_col("Sum", batch.histograms.sums.view_of(), rows, mut out)
+            // 13. BucketCounts: Array(UInt64)
+            write_native_array_u64_col(
+                "BucketCounts",
+                rows,
+                batch.histograms.bucket_offsets.view_of(),
+                batch.histograms.bucket_counts.view_of(),
+                mut out,
+            )
+            // 14. ExplicitBounds: Array(Float64)
+            write_native_array_f64_col(
+                "ExplicitBounds",
+                rows,
+                batch.histograms.bounds_offsets.view_of(),
+                batch.histograms.explicit_bounds.view_of(),
+                mut out,
+            )
+            // 15. Flags: UInt32
+            write_native_u32_col("Flags", batch.histograms.common.flags.view_of(), rows, mut out)
+            // 16. Min: Float64
+            write_native_f64_col("Min", batch.histograms.mins.view_of(), rows, mut out)
+            // 17. Max: Float64
+            write_native_f64_col("Max", batch.histograms.maxs.view_of(), rows, mut out)
+            // 18. AggregationTemporality: Int32
+            write_native_i32_col(
+                "AggregationTemporality",
+                batch.histograms.aggregation_temporality.view_of(),
+                rows,
+                mut out,
+            )
+        },
+        bs_core.MetricTableKind.ExpHistogram => {
+            bh_types.write_varuint(22u64, mut out)
+            bh_types.write_varuint(rows, mut out)
+            write_native_common_metric_cols(
+                batch.strings,
+                batch.exp_histograms.common,
+                scope_name,
+                scope_version,
+                mut scratch.remap,
+                mut scratch.dict_ids,
+                mut out,
+            )
+            // 11. Count: UInt64
+            write_native_u64_col("Count", batch.exp_histograms.counts.view_of(), rows, mut out)
+            // 12. Sum: Float64
+            write_native_f64_col("Sum", batch.exp_histograms.sums.view_of(), rows, mut out)
+            // 13. Scale: Int32
+            write_native_i32_col("Scale", batch.exp_histograms.scales.view_of(), rows, mut out)
+            // 14. ZeroCount: UInt64
+            write_native_u64_col("ZeroCount", batch.exp_histograms.zero_counts.view_of(), rows, mut out)
+            // 15. PositiveOffset: Int32
+            write_native_i32_col(
+                "PositiveOffset",
+                batch.exp_histograms.positive_offsets.view_of(),
+                rows,
+                mut out,
+            )
+            // 16. PositiveBucketCounts: Array(UInt64)
+            write_native_array_u64_col(
+                "PositiveBucketCounts",
+                rows,
+                batch.exp_histograms.pos_bucket_offsets.view_of(),
+                batch.exp_histograms.pos_bucket_counts.view_of(),
+                mut out,
+            )
+            // 17. NegativeOffset: Int32
+            write_native_i32_col(
+                "NegativeOffset",
+                batch.exp_histograms.negative_offsets.view_of(),
+                rows,
+                mut out,
+            )
+            // 18. NegativeBucketCounts: Array(UInt64)
+            write_native_array_u64_col(
+                "NegativeBucketCounts",
+                rows,
+                batch.exp_histograms.neg_bucket_offsets.view_of(),
+                batch.exp_histograms.neg_bucket_counts.view_of(),
+                mut out,
+            )
+            // 19. Flags: UInt32
+            write_native_u32_col("Flags", batch.exp_histograms.common.flags.view_of(), rows, mut out)
+            // 20. Min: Float64
+            write_native_f64_col("Min", batch.exp_histograms.mins.view_of(), rows, mut out)
+            // 21. Max: Float64
+            write_native_f64_col("Max", batch.exp_histograms.maxs.view_of(), rows, mut out)
+            // 22. AggregationTemporality: Int32
+            write_native_i32_col(
+                "AggregationTemporality",
+                batch.exp_histograms.aggregation_temporality.view_of(),
+                rows,
+                mut out,
+            )
+        },
+        bs_core.MetricTableKind.Summary => {
+            bh_types.write_varuint(15u64, mut out)
+            bh_types.write_varuint(rows, mut out)
+            write_native_common_metric_cols(
+                batch.strings,
+                batch.summaries.common,
+                scope_name,
+                scope_version,
+                mut scratch.remap,
+                mut scratch.dict_ids,
+                mut out,
+            )
+            // 11. Count: UInt64
+            write_native_u64_col("Count", batch.summaries.counts.view_of(), rows, mut out)
+            // 12. Sum: Float64
+            write_native_f64_col("Sum", batch.summaries.sums.view_of(), rows, mut out)
+            // 13. ValueAtQuantiles.Quantile: Array(Float64)
+            write_native_array_f64_col(
+                "ValueAtQuantiles.Quantile",
+                rows,
+                batch.summaries.quantile_offsets.view_of(),
+                batch.summaries.quantiles.view_of(),
+                mut out,
+            )
+            // 14. ValueAtQuantiles.Value: Array(Float64)
+            write_native_array_f64_col(
+                "ValueAtQuantiles.Value",
+                rows,
+                batch.summaries.quantile_offsets.view_of(),
+                batch.summaries.quantile_values.view_of(),
+                mut out,
+            )
+            // 15. Flags: UInt32
+            write_native_u32_col("Flags", batch.summaries.common.flags.view_of(), rows, mut out)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct ClickHouse `RowBinary` wire helpers for typed metric columns.
+// ---------------------------------------------------------------------------
+
+priv fn write_row_common_metric_cols(
+    pool: bs_core.StringPool,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    scope_name: str,
+    scope_version: str,
+    mut out: std.bytes.Bytes,
+) {
+    let (res_start, res_end): (u64, u64) = common.res_attr_range(row)
+    bh_types.write_varuint(res_end - res_start, mut out)
+    let j: u64 = res_start
+    while j < res_end {
+        write_native_bytes(pool.get_bytes(common.res_attr_key_ids[j]), mut out)
+        write_native_bytes(pool.get_bytes(common.res_attr_val_ids[j]), mut out)
+        j += 1u64
+    }
+
+    write_row_string(scope_name, mut out)
+    write_row_string(scope_version, mut out)
+    write_native_bytes(pool.get_bytes(common.service_name_ids[row]), mut out)
+    write_native_bytes(pool.get_bytes(common.metric_name_ids[row]), mut out)
+    write_native_bytes(pool.get_bytes(common.description_ids[row]), mut out)
+    write_native_bytes(pool.get_bytes(common.unit_ids[row]), mut out)
+
+    let (attr_start, attr_end): (u64, u64) = common.attr_range(row)
+    bh_types.write_varuint(attr_end - attr_start, mut out)
+    let k: u64 = attr_start
+    while k < attr_end {
+        write_native_bytes(pool.get_bytes(common.attr_key_ids[k]), mut out)
+        write_native_bytes(pool.get_bytes(common.attr_val_ids[k]), mut out)
+        k += 1u64
+    }
+
+    bh_types.write_i64_le(common.start_time_ns[row], mut out)
+    bh_types.write_i64_le(common.time_ns[row], mut out)
+}
+
+priv fn write_row_array_u64(values: [u64], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    bh_types.write_varuint(end - start, mut out)
+    let i: u64 = start
+    while i < end {
+        out.push_u64_le(values[i])
+        i += 1u64
+    }
+}
+
+priv fn write_row_array_f64(values: [f64], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    bh_types.write_varuint(end - start, mut out)
+    let i: u64 = start
+    while i < end {
+        out.push_u64_le(std.f64.to_bits(values[i]))
+        i += 1u64
+    }
+}
+
+/// Encodes one family table from `batch` directly in ClickHouse `RowBinary` wire format.
+/// Returns immediately without writing any bytes if the selected table has 0 rows.
+pub fn encode_row_binary_metric_table(
+    kind: bs_core.MetricTableKind,
+    batch: bs_core.TypedMetricBatch,
+    scope_name: str,
+    scope_version: str,
+    mut out: std.bytes.Bytes,
+) {
+    let rows: u64 = batch.table_rows(kind)
+    if rows == 0u64 {
+        return
+    }
+    let r: u64 = 0u64
+    match kind {
+        bs_core.MetricTableKind.Gauge => {
+            while r < rows {
+                write_row_common_metric_cols(batch.strings, batch.gauges.common, r, scope_name, scope_version, mut out)
+                out.push_u64_le(std.f64.to_bits(batch.gauges.values[r]))
+                out.push_u32_le(batch.gauges.common.flags[r])
+                r += 1u64
+            }
+        },
+        bs_core.MetricTableKind.Sum => {
+            while r < rows {
+                write_row_common_metric_cols(batch.strings, batch.sums.common, r, scope_name, scope_version, mut out)
+                out.push_u64_le(std.f64.to_bits(batch.sums.values[r]))
+                out.push_u32_le(batch.sums.common.flags[r])
+                out.push_u32_le(batch.sums.aggregation_temporality[r].to_u32())
+                out.push_byte(if batch.sums.is_monotonic[r] { 1u8 } else { 0u8 })
+                r += 1u64
+            }
+        },
+        bs_core.MetricTableKind.Histogram => {
+            while r < rows {
+                write_row_common_metric_cols(batch.strings, batch.histograms.common, r, scope_name, scope_version, mut out)
+                out.push_u64_le(batch.histograms.counts[r])
+                out.push_u64_le(std.f64.to_bits(batch.histograms.sums[r]))
+                let (b0, b1): (u64, u64) = batch.histograms.bucket_range(r)
+                write_row_array_u64(batch.histograms.bucket_counts.view_of(), b0, b1, mut out)
+                let (e0, e1): (u64, u64) = batch.histograms.bounds_range(r)
+                write_row_array_f64(batch.histograms.explicit_bounds.view_of(), e0, e1, mut out)
+                out.push_u32_le(batch.histograms.common.flags[r])
+                out.push_u64_le(std.f64.to_bits(batch.histograms.mins[r]))
+                out.push_u64_le(std.f64.to_bits(batch.histograms.maxs[r]))
+                out.push_u32_le(batch.histograms.aggregation_temporality[r].to_u32())
+                r += 1u64
+            }
+        },
+        bs_core.MetricTableKind.ExpHistogram => {
+            while r < rows {
+                write_row_common_metric_cols(batch.strings, batch.exp_histograms.common, r, scope_name, scope_version, mut out)
+                out.push_u64_le(batch.exp_histograms.counts[r])
+                out.push_u64_le(std.f64.to_bits(batch.exp_histograms.sums[r]))
+                out.push_u32_le(batch.exp_histograms.scales[r].to_u32())
+                out.push_u64_le(batch.exp_histograms.zero_counts[r])
+                out.push_u32_le(batch.exp_histograms.positive_offsets[r].to_u32())
+                let (p0, p1): (u64, u64) = batch.exp_histograms.pos_range(r)
+                write_row_array_u64(batch.exp_histograms.pos_bucket_counts.view_of(), p0, p1, mut out)
+                out.push_u32_le(batch.exp_histograms.negative_offsets[r].to_u32())
+                let (n0, n1): (u64, u64) = batch.exp_histograms.neg_range(r)
+                write_row_array_u64(batch.exp_histograms.neg_bucket_counts.view_of(), n0, n1, mut out)
+                out.push_u32_le(batch.exp_histograms.common.flags[r])
+                out.push_u64_le(std.f64.to_bits(batch.exp_histograms.mins[r]))
+                out.push_u64_le(std.f64.to_bits(batch.exp_histograms.maxs[r]))
+                out.push_u32_le(batch.exp_histograms.aggregation_temporality[r].to_u32())
+                r += 1u64
+            }
+        },
+        bs_core.MetricTableKind.Summary => {
+            while r < rows {
+                write_row_common_metric_cols(batch.strings, batch.summaries.common, r, scope_name, scope_version, mut out)
+                out.push_u64_le(batch.summaries.counts[r])
+                out.push_u64_le(std.f64.to_bits(batch.summaries.sums[r]))
+                let (q0, q1): (u64, u64) = batch.summaries.quantile_range(r)
+                write_row_array_f64(batch.summaries.quantiles.view_of(), q0, q1, mut out)
+                write_row_array_f64(batch.summaries.quantile_values.view_of(), q0, q1, mut out)
+                out.push_u32_le(batch.summaries.common.flags[r])
+                r += 1u64
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Combined encode + compress helper.
+// ---------------------------------------------------------------------------
+
+priv fn estimate_wire_bytes(kind: bs_core.MetricTableKind, batch: bs_core.TypedMetricBatch) -> u64 {
+    let base: u64 = match kind {
+        bs_core.MetricTableKind.Gauge => std.u64.saturating_mul(batch.gauges.common.rows, 128u64),
+        bs_core.MetricTableKind.Sum => std.u64.saturating_mul(batch.sums.common.rows, 144u64),
+        bs_core.MetricTableKind.Histogram => std.u64.saturating_add(
+            std.u64.saturating_mul(batch.histograms.common.rows, 160u64),
+            std.u64.saturating_mul(batch.histograms.bucket_counts.len() + batch.histograms.explicit_bounds.len(), 8u64),
+        ),
+        bs_core.MetricTableKind.ExpHistogram => std.u64.saturating_add(
+            std.u64.saturating_mul(batch.exp_histograms.common.rows, 192u64),
+            std.u64.saturating_mul(batch.exp_histograms.pos_bucket_counts.len() + batch.exp_histograms.neg_bucket_counts.len(), 8u64),
+        ),
+        bs_core.MetricTableKind.Summary => std.u64.saturating_add(
+            std.u64.saturating_mul(batch.summaries.common.rows, 160u64),
+            std.u64.saturating_mul(batch.summaries.quantiles.len() + batch.summaries.quantile_values.len(), 8u64),
+        ),
+    }
+    std.u64.saturating_add(base, 256u64)
+}
+
+/// Encodes and compresses one family table from `batch` using caller-owned reusable `scratch`.
+/// Returns `(Compression.None, [])` immediately if the selected table has 0 rows.
+/// If compression fails unexpectedly, returns `(Compression.None, raw_wire_copy)` so the
+/// returned compression tag always matches the payload encoding.
+pub fn encode_and_compress_metric_table(
+    kind: bs_core.MetricTableKind,
+    batch: bs_core.TypedMetricBatch,
+    cfg: ClickHouseConfig,
+    mut scratch: EncodeScratch,
+) -> (Compression, Vec<u8>) {
+    let rows: u64 = batch.table_rows(kind)
+    if rows == 0u64 {
+        return (Compression.None, [])
+    }
+    scratch.wire.clear()
+    let want: u64 = estimate_wire_bytes(kind, batch)
+    if scratch.wire.cap() < want {
+        scratch.wire.grow(want)
+    }
+    let wire_buf: std.bytes.Bytes = std.mem.replace(mut scratch.wire, std.bytes.Bytes.new())
+    match cfg.format {
+        WireFormat.Native => {
+            encode_native_metric_table(kind, batch, cfg.scope_name, cfg.scope_version, mut scratch, mut wire_buf)
+        },
+        WireFormat.RowBinary => {
+            encode_row_binary_metric_table(kind, batch, cfg.scope_name, cfg.scope_version, mut wire_buf)
+        },
+    }
+    let _ = std.mem.replace(mut scratch.wire, move wire_buf)
+
+    let comp_result: Result<Vec<u8>, bs_core.SinkError> = try {
+        Result.Ok {
+            value: compress_payload_with_scratch(scratch.wire.view_of(), cfg.compression, mut scratch)?,
+        }
+    } catch {
+        err => Result.Err { error: err },
+    }
+    match comp_result {
+        .Ok(payload) => (cfg.compression, payload),
+        .Err(_) => {
+            let raw: [u8] = scratch.wire.view_of()
+            let fallback: Vec<u8> = Vec.with_capacity_u8(raw.len())
+            fallback.push_bytes(raw)
+            (Compression.None, fallback)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pre-built 5-table ClickHouse sender.
+// ---------------------------------------------------------------------------
+
+priv fn prepare_typed_insert(
+    cfg: ClickHouseConfig,
+    kind: bs_core.MetricTableKind,
+    table_name: str,
+) -> PreparedInsert {
+    let plain_cfg: ClickHouseConfig = clone_config_with_table(cfg, table_name, Compression.Zstd)
+    let url_plain: str = build_typed_insert_url(plain_cfg, kind, table_name)
+    let url_lz4: str = "${url_plain}&decompress=1"
+    PreparedInsert {
+        cfg: plain_cfg
+        url_plain: url_plain
+        url_lz4: url_lz4
+        sched: retry_schedule(cfg)
+    }
+}
+
+/// Pre-built ClickHouse HTTP insert senders for all 5 typed OTel metric tables.
+pub struct PreparedTypedInserts {
+    pub gauge: PreparedInsert
+    pub sum: PreparedInsert
+    pub histogram: PreparedInsert
+    pub exp_histogram: PreparedInsert
+    pub summary: PreparedInsert
+}
+
+/// Validates `cfg.database` and all 5 resolved table names, then caches encoded
+/// URLs and retry schedules for each metric family table.
+pub fn PreparedTypedInserts.new(cfg: ClickHouseConfig) -> PreparedTypedInserts fails { bs_core.SinkError } {
+    if !is_valid_sql_ident(cfg.database) {
+        fail bs_core.SinkError.permanent(0u16, "invalid ClickHouse database SQL identifier")
+    }
+    let names: TypedTableNames = resolve_typed_table_names(cfg.table)?
+    PreparedTypedInserts {
+        gauge: prepare_typed_insert(cfg, bs_core.MetricTableKind.Gauge, names.gauge)
+        sum: prepare_typed_insert(cfg, bs_core.MetricTableKind.Sum, names.sum)
+        histogram: prepare_typed_insert(cfg, bs_core.MetricTableKind.Histogram, names.histogram)
+        exp_histogram: prepare_typed_insert(cfg, bs_core.MetricTableKind.ExpHistogram, names.exp_histogram)
+        summary: prepare_typed_insert(cfg, bs_core.MetricTableKind.Summary, names.summary)
+    }
+}
+
+/// Sends a pre-compressed payload to the prepared ClickHouse table matching `kind`.
+pub fn PreparedTypedInserts.send(
+    p: PreparedTypedInserts,
+    kind: bs_core.MetricTableKind,
+    records: u64,
+    compression: Compression,
+    move payload: Vec<u8>,
+) -> bs_core.WriteStats needs { http.Client, std.sys.Clock } fails { bs_core.SinkError } {
+    match kind {
+        bs_core.MetricTableKind.Gauge => p.gauge.send(records, compression, move payload)?,
+        bs_core.MetricTableKind.Sum => p.sum.send(records, compression, move payload)?,
+        bs_core.MetricTableKind.Histogram => p.histogram.send(records, compression, move payload)?,
+        bs_core.MetricTableKind.ExpHistogram => p.exp_histogram.send(records, compression, move payload)?,
+        bs_core.MetricTableKind.Summary => p.summary.send(records, compression, move payload)?,
+    }
+}

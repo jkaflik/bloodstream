@@ -1,0 +1,1876 @@
+/// Kubernetes List/Watch service discovery (`kubernetes_sd_configs`) for `bs_scrape`.
+///
+/// Supports `Pod`, `Service`, `Endpoints`, `EndpointSlice`, and `Node` roles with
+/// Prometheus-compatible `__meta_kubernetes_*` label extraction, deterministic cache
+/// snapshots, bounded HTTP list fetches, and chunk-safe NDJSON streaming watches.
+namespace bs_scrape
+
+const K8S_IN_CLUSTER_TOKEN_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+const K8S_IN_CLUSTER_CA_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+const K8S_ACCEPT_JSON: str = "application/json"
+const K8S_USER_AGENT: str = "bloodstream-scraper/0.1.0"
+const K8S_LIST_TIMEOUT_MS: u64 = 30_000u64
+const K8S_DEFAULT_WATCH_TIMEOUT_SECS: u64 = 300u64
+const K8S_WATCH_TIMEOUT_GRACE_SECS: u64 = 15u64
+const K8S_LIST_READ_CHUNK_BYTES: u64 = 32_768u64
+const K8S_WATCH_READ_CHUNK_BYTES: u64 = 16_384u64
+const K8S_MAX_EMPTY_READS: u32 = 64u32
+const K8S_MAX_LABELS: u64 = 128u64
+const K8S_MAX_ANNOTATIONS: u64 = 128u64
+const K8S_MAX_META_KEY_BYTES: u64 = 256u64
+const K8S_MAX_META_VAL_BYTES: u64 = 1_024u64
+const K8S_DEFAULT_KUBELET_PORT: u64 = 10_250u64
+const K8S_LIST_PAGE_LIMIT: u64 = 500u64
+const K8S_LIST_MAX_PAGES: u64 = 200u64
+const K8S_LIST_MAX_OBJECTS: u64 = 50_000u64
+
+/// Resolved Kubernetes API connection parameters. Omits `Show` so credentials cannot leak.
+@derive(Eq)
+pub struct K8sResolvedConn {
+    pub api_server: str
+    pub bearer_token: str
+    pub ca_file: str
+}
+
+/// Classification of one NDJSON Kubernetes watch event applied to `K8sDiscoveryCache`.
+@derive(Copy, Eq, Show)
+pub enum K8sWatchEventKind {
+    Changed
+    Unchanged
+    Bookmark
+    GoneRelist
+    Error
+}
+
+/// Outcome of a single streaming Kubernetes watch call.
+@derive(Eq, Show)
+pub enum K8sWatchOutcome {
+    Eof { events: u64, changes: u64 }
+    RelistRequired
+    Error { msg: str }
+}
+
+/// Cached Service labels/annotations used to enrich `Endpoints` and `EndpointSlice` targets.
+priv struct K8sServiceMeta {
+    name: str
+    labels: Vec<(str, str)>
+    annotations: Vec<(str, str)>
+}
+
+/// Incremental per-role discovery cache keyed by `<namespace>/<name>` (or `<name>` for `Node`).
+pub struct K8sDiscoveryCache {
+    role: K8sRole
+    resource_version: str
+    objects: std.Map<str, Vec<DiscoveredGroup>>
+    svc_meta: std.Map<str, K8sServiceMeta>
+}
+
+priv enum K8sLineAction {
+    Continue
+    Relist
+    Error { msg: str }
+}
+
+priv struct K8sPortInfo {
+    name: str
+    port: u64
+    protocol: str
+}
+
+/// Sanitizes a Kubernetes label or annotation key matching Prometheus `strutil.SanitizeLabelName`:
+/// replaces every byte outside `[a-zA-Z0-9_]` with `'_'`.
+pub fn k8s_sanitize_label_name(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0u64..bytes.len {
+        let b: u8 = bytes[i]
+        let is_lower: bool = b >= 97u8 && b <= 122u8
+        let is_upper: bool = b >= 65u8 && b <= 90u8
+        let is_digit: bool = b >= 48u8 && b <= 57u8
+        if is_lower || is_upper || is_digit || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn k8s_trim_trailing_slashes(s: str) -> str {
+    let b: [u8] = s
+    let end: u64 = b.len
+    while end > 0u64 && b[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    if end == b.len {
+        s.clone()
+    } else {
+        s[0u64..end].clone()
+    }
+}
+
+priv fn k8s_format_host_port(host: str, port: str) -> str {
+    if host.contains(":") && !host.starts_with("[") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+}
+
+priv fn k8s_read_secret_file(path: str, kind_label: str) -> str needs { std.sys.Fs } fails { ScrapeError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "failed to read $kind_label file `$path`",
+        },
+        std.Malformed { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is not valid UTF-8",
+        },
+    }
+    let trimmed: str = raw.trim()
+    std.text.zeroize(mut raw)
+    if trimmed.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is empty",
+        }
+    }
+    trimmed
+}
+
+/// Resolves the Kubernetes API server URL, bearer token, and CA bundle path from `cfg`,
+/// using the supplied `env_host` and `env_port` when `cfg.api_server` is empty (in-cluster mode).
+/// Does not require `std.sys.Env` so background tasks can retry resolution safely.
+pub fn k8s_resolve_connection_with_env(
+    cfg: K8sSdConfig,
+    env_host: str,
+    env_port: str,
+) -> K8sResolvedConn needs { std.sys.Fs } fails { ScrapeError } {
+    validate_tls_config(cfg.tls_config, "kubernetes_sd") catch {
+        ConfigError { msg } => fail ScrapeError {
+            kind: ScrapeErrorKind.TlsConfig,
+            msg: msg,
+        },
+    }
+    if !cfg.bearer_token.is_empty() && !cfg.bearer_token_file.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "kubernetes_sd: bearer_token and bearer_token_file are mutually exclusive",
+        }
+    }
+
+    let in_cluster: bool = cfg.api_server.is_empty()
+    let api_server: str = if !in_cluster {
+        k8s_trim_trailing_slashes(cfg.api_server)
+    } else {
+        if env_host.is_empty() {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: "kubernetes_sd: missing KUBERNETES_SERVICE_HOST for in-cluster discovery",
+            }
+        }
+        if env_port.is_empty() {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: "kubernetes_sd: missing KUBERNETES_SERVICE_PORT for in-cluster discovery",
+            }
+        }
+        "https://${k8s_format_host_port(env_host, env_port)}"
+    }
+
+    let bearer_token: str = if !cfg.bearer_token.is_empty() {
+        cfg.bearer_token.clone()
+    } else if !cfg.bearer_token_file.is_empty() {
+        k8s_read_secret_file(cfg.bearer_token_file, "bearer_token")?
+    } else if in_cluster {
+        k8s_read_secret_file(K8S_IN_CLUSTER_TOKEN_PATH, "serviceaccount token")?
+    } else {
+        ""
+    }
+
+    let ca_file: str = if !cfg.tls_config.ca_file.is_empty() {
+        cfg.tls_config.ca_file.clone()
+    } else if in_cluster {
+        K8S_IN_CLUSTER_CA_PATH
+    } else {
+        ""
+    }
+
+    K8sResolvedConn {
+        api_server: api_server
+        bearer_token: bearer_token
+        ca_file: ca_file
+    }
+}
+
+/// Resolves the Kubernetes API server URL, bearer token, and CA bundle path from `cfg`,
+/// falling back to standard in-cluster environment variables and serviceaccount files when
+/// `cfg.api_server` is empty.
+pub fn k8s_resolve_connection(cfg: K8sSdConfig) -> K8sResolvedConn needs { std.sys.Fs, std.sys.Env } fails { ScrapeError } {
+    if !cfg.api_server.is_empty() {
+        return k8s_resolve_connection_with_env(cfg, "", "")?
+    }
+    let host: str = std.sys.Env.var_non_empty("KUBERNETES_SERVICE_HOST") ?? ""
+    let port: str = std.sys.Env.var_non_empty("KUBERNETES_SERVICE_PORT") ?? ""
+    k8s_resolve_connection_with_env(cfg, host, port)?
+}
+
+/// Re-reads the bearer token file (or in-cluster ServiceAccount token path) so rotated
+/// projected tokens take effect without restarting discovery.
+pub fn k8s_refresh_token(cfg: K8sSdConfig, conn: K8sResolvedConn) -> K8sResolvedConn needs { std.sys.Fs } fails { ScrapeError } {
+    let next_token: str = if !cfg.bearer_token.is_empty() {
+        cfg.bearer_token.clone()
+    } else if !cfg.bearer_token_file.is_empty() {
+        k8s_read_secret_file(cfg.bearer_token_file, "bearer_token")?
+    } else if cfg.api_server.is_empty() {
+        k8s_read_secret_file(K8S_IN_CLUSTER_TOKEN_PATH, "serviceaccount token")?
+    } else {
+        conn.bearer_token.clone()
+    }
+    K8sResolvedConn {
+        api_server: conn.api_server.clone()
+        bearer_token: next_token
+        ca_file: conn.ca_file.clone()
+    }
+}
+
+priv fn k8s_resource_path(role: K8sRole, ns: str) -> str {
+    let enc_ns: str = ""
+    if !ns.is_empty() {
+        std.url.encode_component(mut enc_ns, ns)
+    }
+    match role {
+        K8sRole.Pod => {
+            if ns.is_empty() { "/api/v1/pods" } else { "/api/v1/namespaces/$enc_ns/pods" }
+        },
+        K8sRole.Service => {
+            if ns.is_empty() { "/api/v1/services" } else { "/api/v1/namespaces/$enc_ns/services" }
+        },
+        K8sRole.Endpoints => {
+            if ns.is_empty() { "/api/v1/endpoints" } else { "/api/v1/namespaces/$enc_ns/endpoints" }
+        },
+        K8sRole.EndpointSlice => {
+            if ns.is_empty() {
+                "/apis/discovery.k8s.io/v1/endpointslices"
+            } else {
+                "/apis/discovery.k8s.io/v1/namespaces/$enc_ns/endpointslices"
+            }
+        },
+        K8sRole.Node => "/api/v1/nodes",
+    }
+}
+
+priv fn k8s_push_query_param(mut url: str, mut has_query: bool, key: str, value: str, encode: bool) {
+    if has_query {
+        url.push("&")
+    } else {
+        url.push("?")
+        has_query = true
+    }
+    url.push(key)
+    url.push("=")
+    if encode {
+        std.url.encode_component(mut url, value)
+    } else {
+        url.push(value)
+    }
+}
+
+/// Builds a Kubernetes List API URL for `role` with optional namespace, selectors,
+/// page `limit`, and URL-encoded `continue_token`.
+pub fn k8s_build_list_url_paged(
+    api_server: str,
+    role: K8sRole,
+    ns: str,
+    label_selector: str,
+    field_selector: str,
+    limit: u64,
+    continue_token: str,
+) -> str {
+    let url: str = k8s_trim_trailing_slashes(api_server)
+    url.push(k8s_resource_path(role, ns))
+    let has_query: bool = false
+    if !label_selector.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "labelSelector", label_selector, true)
+    }
+    if !field_selector.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "fieldSelector", field_selector, true)
+    }
+    if limit > 0u64 {
+        k8s_push_query_param(mut url, mut has_query, "limit", "$limit", false)
+    }
+    if !continue_token.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "continue", continue_token, true)
+    }
+    url
+}
+
+/// Builds a Kubernetes List API URL for `role` with optional namespace, label selector, and field selector.
+pub fn k8s_build_list_url(
+    api_server: str,
+    role: K8sRole,
+    ns: str,
+    label_selector: str,
+    field_selector: str,
+) -> str {
+    k8s_build_list_url_paged(api_server, role, ns, label_selector, field_selector, 0u64, "")
+}
+
+/// Builds a Kubernetes streaming Watch API URL for `role` with bookmark support and URL-encoded parameters.
+pub fn k8s_build_watch_url(
+    api_server: str,
+    role: K8sRole,
+    ns: str,
+    label_selector: str,
+    field_selector: str,
+    resource_version: str,
+    timeout_secs: u64,
+) -> str {
+    let url: str = k8s_trim_trailing_slashes(api_server)
+    url.push(k8s_resource_path(role, ns))
+    let has_query: bool = false
+    k8s_push_query_param(mut url, mut has_query, "watch", "true", false)
+    k8s_push_query_param(mut url, mut has_query, "allowWatchBookmarks", "true", false)
+    k8s_push_query_param(mut url, mut has_query, "timeoutSeconds", "$timeout_secs", false)
+    if !resource_version.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "resourceVersion", resource_version, true)
+    }
+    if !label_selector.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "labelSelector", label_selector, true)
+    }
+    if !field_selector.is_empty() {
+        k8s_push_query_param(mut url, mut has_query, "fieldSelector", field_selector, true)
+    }
+    url
+}
+
+// --- JSON cursor helpers (following bs_otel/k8s.blood patterns) ---
+
+priv fn k8s_json_field(cur: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match (try cur.get_field(key)) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn k8s_json_str(cur: std.json.Cursor, key: str) -> str {
+    match (try cur.str_or(key, "")) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn k8s_json_u64(cur: std.json.Cursor, key: str) -> u64 {
+    match (try cur.u64_or(key, 0u64)) {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn k8s_json_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    match (try cur.bool_or(key, fallback)) {
+        .Ok(v) => v,
+        .Err(_) => fallback,
+    }
+}
+
+priv fn k8s_json_next_elem(mut cur: std.json.Cursor) -> Option<std.json.Cursor> {
+    match (try cur.next_elem()) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn k8s_json_next_field(mut cur: std.json.Cursor) -> Option<std.json.Field> {
+    match (try cur.next_field()) {
+        .Ok(opt) => opt,
+        .Err(_) => Option.None,
+    }
+}
+
+priv fn k8s_extract_string_map(
+    obj: std.json.Cursor,
+    prefix: str,
+    skip_last_applied: bool,
+    max_entries: u64,
+    mut out_labels: Vec<(str, str)>,
+) {
+    let cur: std.json.Cursor = obj
+    let added: u64 = 0u64
+    while true {
+        let .Some(f) = k8s_json_next_field(mut cur) else { break }
+        let val_res: Result<str, std.json.Bad> = try {
+            f.value.as_str()?
+        }
+        match val_res {
+            .Ok(v) => {
+                let k: str = std.text.from_utf8_lossy(f.key_raw)
+                if skip_last_applied
+                    && (k == "kubectl.kubernetes.io/last-applied-configuration"
+                        || k.ends_with("/last-applied-configuration"))
+                {
+                    continue
+                }
+                if added >= max_entries
+                    || k.len() > K8S_MAX_META_KEY_BYTES
+                    || v.len() > K8S_MAX_META_VAL_BYTES
+                {
+                    continue
+                }
+                let sanitized: str = k8s_sanitize_label_name(k)
+                out_labels.push(("$prefix$sanitized", v))
+                added += 1u64
+            },
+            .Err(_) => (),
+        }
+    }
+}
+
+priv fn k8s_append_meta_labels_and_annotations(
+    meta: std.json.Cursor,
+    label_prefix: str,
+    annotation_prefix: str,
+    mut out_labels: Vec<(str, str)>,
+) {
+    match k8s_json_field(meta, "labels") {
+        .Some(lc) => k8s_extract_string_map(lc, label_prefix, false, K8S_MAX_LABELS, mut out_labels),
+        .None => (),
+    }
+    match k8s_json_field(meta, "annotations") {
+        .Some(ac) => k8s_extract_string_map(ac, annotation_prefix, true, K8S_MAX_ANNOTATIONS, mut out_labels),
+        .None => (),
+    }
+}
+
+priv fn k8s_object_key(role: K8sRole, ns: str, name: str) -> str {
+    match role {
+        K8sRole.Node => name.clone(),
+        _ => if ns.is_empty() { name.clone() } else { "$ns/$name" },
+    }
+}
+
+priv fn k8s_source_label(role: K8sRole, key: str) -> str {
+    match role {
+        K8sRole.Pod => "k8s:pod:$key",
+        K8sRole.Service => "k8s:service:$key",
+        K8sRole.Endpoints => "k8s:endpoints:$key",
+        K8sRole.EndpointSlice => "k8s:endpointslice:$key",
+        K8sRole.Node => "k8s:node:$key",
+    }
+}
+
+priv fn k8s_extract_pod(item: std.json.Cursor) -> (str, str, Vec<DiscoveredGroup>) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "", []) }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    let uid: str = k8s_json_str(meta, "uid")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    let key: str = k8s_object_key(K8sRole.Pod, ns, name)
+    if name.is_empty() {
+        return ("", rv, [])
+    }
+
+    let pod_ip: str = ""
+    let phase: str = ""
+    let pod_ready: str = "false"
+    match k8s_json_field(item, "status") {
+        .Some(st) => {
+            pod_ip = k8s_json_str(st, "podIP")
+            phase = k8s_json_str(st, "phase")
+            match k8s_json_field(st, "conditions") {
+                .Some(conds) => {
+                    let c_cur: std.json.Cursor = conds
+                    while true {
+                        let .Some(cond) = k8s_json_next_elem(mut c_cur) else { break }
+                        if k8s_json_str(cond, "type") == "Ready" {
+                            pod_ready = if k8s_json_str(cond, "status") == "True" {
+                                "true"
+                            } else {
+                                "false"
+                            }
+                            break
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if pod_ip.is_empty() {
+        return (key, rv, [])
+    }
+
+    let node_name: str = ""
+    match k8s_json_field(item, "spec") {
+        .Some(sp) => {
+            node_name = k8s_json_str(sp, "nodeName")
+        },
+        .None => (),
+    }
+
+    let base_labels: Vec<(str, str)> = []
+    base_labels.push(("__meta_kubernetes_namespace", ns.clone()))
+    base_labels.push(("__meta_kubernetes_pod_name", name.clone()))
+    base_labels.push(("__meta_kubernetes_pod_uid", uid))
+    base_labels.push(("__meta_kubernetes_pod_ip", pod_ip.clone()))
+    base_labels.push(("__meta_kubernetes_pod_node_name", node_name))
+    base_labels.push(("__meta_kubernetes_pod_phase", phase))
+    base_labels.push(("__meta_kubernetes_pod_ready", pod_ready))
+    k8s_append_meta_labels_and_annotations(
+        meta,
+        "__meta_kubernetes_pod_label_",
+        "__meta_kubernetes_pod_annotation_",
+        mut base_labels,
+    )
+
+    let source: str = k8s_source_label(K8sRole.Pod, key)
+    let groups: Vec<DiscoveredGroup> = []
+    match k8s_json_field(item, "spec") {
+        .Some(sp) => {
+            match k8s_json_field(sp, "containers") {
+                .Some(containers) => {
+                    let c_cur: std.json.Cursor = containers
+                    while true {
+                        let .Some(container) = k8s_json_next_elem(mut c_cur) else { break }
+                        let cname: str = k8s_json_str(container, "name")
+                        let container_emitted: bool = false
+                        match k8s_json_field(container, "ports") {
+                            .Some(ports) => {
+                                let p_cur: std.json.Cursor = ports
+                                while true {
+                                    let .Some(p) = k8s_json_next_elem(mut p_cur) else { break }
+                                    let port_num: u64 = k8s_json_u64(p, "containerPort")
+                                    if port_num == 0u64 {
+                                        continue
+                                    }
+                                    let port_name: str = k8s_json_str(p, "name")
+                                    let port_proto: str = k8s_json_str(p, "protocol")
+                                    let port_str: str = "$port_num"
+                                    let labels: Vec<(str, str)> = base_labels.clone()
+                                    labels.push(("__meta_kubernetes_pod_container_name", cname.clone()))
+                                    labels.push(("__meta_kubernetes_pod_container_port_name", port_name))
+                                    labels.push(("__meta_kubernetes_pod_container_port_number", port_str.clone()))
+                                    labels.push(("__meta_kubernetes_pod_container_port_protocol", port_proto))
+                                    groups.push(DiscoveredGroup {
+                                        source: source.clone()
+                                        targets: [k8s_format_host_port(pod_ip, port_str)]
+                                        labels: labels
+                                    })
+                                    container_emitted = true
+                                }
+                            },
+                            .None => (),
+                        }
+                        if !container_emitted {
+                            let labels: Vec<(str, str)> = base_labels.clone()
+                            labels.push(("__meta_kubernetes_pod_container_name", cname))
+                            groups.push(DiscoveredGroup {
+                                source: source.clone()
+                                targets: [pod_ip.clone()]
+                                labels: labels
+                            })
+                        }
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+
+    if groups.is_empty() {
+        groups.push(DiscoveredGroup {
+            source: source
+            targets: [pod_ip]
+            labels: base_labels
+        })
+    }
+    (key, rv, groups)
+}
+
+priv fn k8s_extract_service(item: std.json.Cursor) -> (str, str, Vec<DiscoveredGroup>) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "", []) }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    let key: str = k8s_object_key(K8sRole.Service, ns, name)
+    if name.is_empty() {
+        return ("", rv, [])
+    }
+
+    let .Some(spec) = k8s_json_field(item, "spec") else { return (key, rv, []) }
+    let svc_type: str = k8s_json_str(spec, "type")
+    let cluster_ip: str = k8s_json_str(spec, "clusterIP")
+
+    let base_labels: Vec<(str, str)> = []
+    base_labels.push(("__meta_kubernetes_namespace", ns.clone()))
+    base_labels.push(("__meta_kubernetes_service_name", name.clone()))
+    base_labels.push(("__meta_kubernetes_service_type", svc_type))
+    base_labels.push(("__meta_kubernetes_service_cluster_ip", cluster_ip))
+    k8s_append_meta_labels_and_annotations(
+        meta,
+        "__meta_kubernetes_service_label_",
+        "__meta_kubernetes_service_annotation_",
+        mut base_labels,
+    )
+
+    let host: str = if ns.is_empty() { "$name.svc" } else { "$name.$ns.svc" }
+    let source: str = k8s_source_label(K8sRole.Service, key)
+    let groups: Vec<DiscoveredGroup> = []
+    match k8s_json_field(spec, "ports") {
+        .Some(ports) => {
+            let p_cur: std.json.Cursor = ports
+            while true {
+                let .Some(p) = k8s_json_next_elem(mut p_cur) else { break }
+                let port_num: u64 = k8s_json_u64(p, "port")
+                if port_num == 0u64 {
+                    continue
+                }
+                let port_name: str = k8s_json_str(p, "name")
+                let port_proto: str = k8s_json_str(p, "protocol")
+                let port_str: str = "$port_num"
+                let labels: Vec<(str, str)> = base_labels.clone()
+                labels.push(("__meta_kubernetes_service_port_name", port_name))
+                labels.push(("__meta_kubernetes_service_port_number", port_str.clone()))
+                labels.push(("__meta_kubernetes_service_port_protocol", port_proto))
+                groups.push(DiscoveredGroup {
+                    source: source.clone()
+                    targets: ["$host:$port_str"]
+                    labels: labels
+                })
+            }
+        },
+        .None => (),
+    }
+    (key, rv, groups)
+}
+
+priv fn k8s_emit_endpoints_addresses(
+    addrs_cur: std.json.Cursor,
+    ready: str,
+    ports: [K8sPortInfo],
+    base_labels: [(str, str)],
+    source: str,
+    mut groups: Vec<DiscoveredGroup>,
+) {
+    let a_cur: std.json.Cursor = addrs_cur
+    while true {
+        let .Some(addr) = k8s_json_next_elem(mut a_cur) else { break }
+        let ip: str = k8s_json_str(addr, "ip")
+        if ip.is_empty() {
+            continue
+        }
+        let node_name: str = k8s_json_str(addr, "nodeName")
+        let target_kind: str = ""
+        let target_name: str = ""
+        match k8s_json_field(addr, "targetRef") {
+            .Some(tr) => {
+                target_kind = k8s_json_str(tr, "kind")
+                target_name = k8s_json_str(tr, "name")
+            },
+            .None => (),
+        }
+        for pi in 0u64..ports.len {
+            let p: K8sPortInfo = ports[pi]
+            let port_str: str = "${p.port}"
+            let labels: Vec<(str, str)> = []
+            for bi in 0u64..base_labels.len {
+                labels.push(base_labels[bi].clone())
+            }
+            labels.push(("__meta_kubernetes_endpoint_ready", ready.clone()))
+            labels.push(("__meta_kubernetes_endpoint_port_name", p.name.clone()))
+            labels.push(("__meta_kubernetes_endpoint_port_protocol", p.protocol.clone()))
+            labels.push(("__meta_kubernetes_endpoint_node_name", node_name.clone()))
+            labels.push(("__meta_kubernetes_endpoint_address_target_kind", target_kind.clone()))
+            labels.push(("__meta_kubernetes_endpoint_address_target_name", target_name.clone()))
+            groups.push(DiscoveredGroup {
+                source: source.clone()
+                targets: [k8s_format_host_port(ip, port_str)]
+                labels: labels
+            })
+        }
+    }
+}
+
+priv fn k8s_extract_service_meta(item: std.json.Cursor) -> (str, K8sServiceMeta) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else {
+        return ("", K8sServiceMeta { name: "", labels: [], annotations: [] })
+    }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    if name.is_empty() {
+        return ("", K8sServiceMeta { name: "", labels: [], annotations: [] })
+    }
+    let key: str = k8s_object_key(K8sRole.Service, ns, name)
+    let labels: Vec<(str, str)> = []
+    let annotations: Vec<(str, str)> = []
+    match k8s_json_field(meta, "labels") {
+        .Some(lc) => k8s_extract_string_map(lc, "", false, K8S_MAX_LABELS, mut labels),
+        .None => (),
+    }
+    match k8s_json_field(meta, "annotations") {
+        .Some(ac) => k8s_extract_string_map(ac, "", true, K8S_MAX_ANNOTATIONS, mut annotations),
+        .None => (),
+    }
+    (key, K8sServiceMeta { name: name, labels: labels, annotations: annotations })
+}
+
+priv fn k8s_append_service_meta(
+    svc_meta: std.Map<str, K8sServiceMeta>,
+    ns: str,
+    svc_name: str,
+    mut out_labels: Vec<(str, str)>,
+) {
+    if svc_name.is_empty() {
+        return
+    }
+    let key: str = k8s_object_key(K8sRole.Service, ns, svc_name)
+    match svc_meta.get_cloned_str(key) {
+        .Some(sm) => {
+            out_labels.push(("__meta_kubernetes_service_name", sm.name.clone()))
+            for li in 0u64..sm.labels.len() {
+                let (k, v): (str, str) = sm.labels[li]
+                out_labels.push(("__meta_kubernetes_service_label_$k", v.clone()))
+            }
+            for ai in 0u64..sm.annotations.len() {
+                let (k, v): (str, str) = sm.annotations[ai]
+                out_labels.push(("__meta_kubernetes_service_annotation_$k", v.clone()))
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn k8s_extract_endpoints(
+    item: std.json.Cursor,
+    svc_meta: std.Map<str, K8sServiceMeta>,
+) -> (str, str, Vec<DiscoveredGroup>) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "", []) }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    let key: str = k8s_object_key(K8sRole.Endpoints, ns, name)
+    if name.is_empty() {
+        return ("", rv, [])
+    }
+
+    let base_labels: Vec<(str, str)> = []
+    base_labels.push(("__meta_kubernetes_namespace", ns.clone()))
+    base_labels.push(("__meta_kubernetes_endpoints_name", name.clone()))
+    k8s_append_meta_labels_and_annotations(
+        meta,
+        "__meta_kubernetes_endpoints_label_",
+        "__meta_kubernetes_endpoints_annotation_",
+        mut base_labels,
+    )
+    k8s_append_service_meta(svc_meta, ns, name, mut base_labels)
+
+    let source: str = k8s_source_label(K8sRole.Endpoints, key)
+    let groups: Vec<DiscoveredGroup> = []
+    match k8s_json_field(item, "subsets") {
+        .Some(subsets) => {
+            let s_cur: std.json.Cursor = subsets
+            while true {
+                let .Some(sub) = k8s_json_next_elem(mut s_cur) else { break }
+                let ports: Vec<K8sPortInfo> = []
+                match k8s_json_field(sub, "ports") {
+                    .Some(p_arr) => {
+                        let p_cur: std.json.Cursor = p_arr
+                        while true {
+                            let .Some(p) = k8s_json_next_elem(mut p_cur) else { break }
+                            let port_num: u64 = k8s_json_u64(p, "port")
+                            if port_num == 0u64 {
+                                continue
+                            }
+                            ports.push(K8sPortInfo {
+                                name: k8s_json_str(p, "name")
+                                port: port_num
+                                protocol: k8s_json_str(p, "protocol")
+                            })
+                        }
+                    },
+                    .None => (),
+                }
+                if ports.is_empty() {
+                    continue
+                }
+                match k8s_json_field(sub, "addresses") {
+                    .Some(addrs) => k8s_emit_endpoints_addresses(
+                        addrs,
+                        "true",
+                        ports.view_of(),
+                        base_labels.view_of(),
+                        source,
+                        mut groups,
+                    ),
+                    .None => (),
+                }
+                match k8s_json_field(sub, "notReadyAddresses") {
+                    .Some(addrs) => k8s_emit_endpoints_addresses(
+                        addrs,
+                        "false",
+                        ports.view_of(),
+                        base_labels.view_of(),
+                        source,
+                        mut groups,
+                    ),
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    (key, rv, groups)
+}
+
+priv fn k8s_extract_endpointslice(
+    item: std.json.Cursor,
+    svc_meta: std.Map<str, K8sServiceMeta>,
+) -> (str, str, Vec<DiscoveredGroup>) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "", []) }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    let key: str = k8s_object_key(K8sRole.EndpointSlice, ns, name)
+    if name.is_empty() {
+        return ("", rv, [])
+    }
+
+    let svc_name: str = match k8s_json_field(meta, "labels") {
+        .Some(lc) => k8s_json_str(lc, "kubernetes.io/service-name"),
+        .None => "",
+    }
+    let addr_type: str = k8s_json_str(item, "addressType")
+    let base_labels: Vec<(str, str)> = []
+    base_labels.push(("__meta_kubernetes_namespace", ns.clone()))
+    base_labels.push(("__meta_kubernetes_endpointslice_name", name))
+    base_labels.push(("__meta_kubernetes_endpointslice_address_type", addr_type))
+    k8s_append_meta_labels_and_annotations(
+        meta,
+        "__meta_kubernetes_endpointslice_label_",
+        "__meta_kubernetes_endpointslice_annotation_",
+        mut base_labels,
+    )
+    k8s_append_service_meta(svc_meta, ns, svc_name, mut base_labels)
+
+    let ports: Vec<K8sPortInfo> = []
+    match k8s_json_field(item, "ports") {
+        .Some(p_arr) => {
+            let p_cur: std.json.Cursor = p_arr
+            while true {
+                let .Some(p) = k8s_json_next_elem(mut p_cur) else { break }
+                let port_num: u64 = k8s_json_u64(p, "port")
+                if port_num == 0u64 {
+                    continue
+                }
+                ports.push(K8sPortInfo {
+                    name: k8s_json_str(p, "name")
+                    port: port_num
+                    protocol: k8s_json_str(p, "protocol")
+                })
+            }
+        },
+        .None => (),
+    }
+    if ports.is_empty() {
+        return (key, rv, [])
+    }
+
+    let source: str = k8s_source_label(K8sRole.EndpointSlice, key)
+    let groups: Vec<DiscoveredGroup> = []
+    match k8s_json_field(item, "endpoints") {
+        .Some(eps) => {
+            let e_cur: std.json.Cursor = eps
+            while true {
+                let .Some(ep) = k8s_json_next_elem(mut e_cur) else { break }
+                let ready: str = match k8s_json_field(ep, "conditions") {
+                    .Some(cond) => match k8s_json_field(cond, "ready") {
+                        .Some(rc) => match (try rc.kind()) {
+                            .Ok(std.json.Kind.Null) => "true",
+                            .Ok(_) => if k8s_json_bool(cond, "ready", true) { "true" } else { "false" },
+                            .Err(_) => "true",
+                        },
+                        .None => "true",
+                    },
+                    .None => "true",
+                }
+                let node_name: str = k8s_json_str(ep, "nodeName")
+                let target_kind: str = ""
+                let target_name: str = ""
+                match k8s_json_field(ep, "targetRef") {
+                    .Some(tr) => {
+                        target_kind = k8s_json_str(tr, "kind")
+                        target_name = k8s_json_str(tr, "name")
+                    },
+                    .None => (),
+                }
+                match k8s_json_field(ep, "addresses") {
+                    .Some(addrs) => {
+                        let a_cur: std.json.Cursor = addrs
+                        while true {
+                            let .Some(addr_cur) = k8s_json_next_elem(mut a_cur) else { break }
+                            let ip: str = match (try addr_cur.as_str()) {
+                                .Ok(s) => s,
+                                .Err(_) => "",
+                            }
+                            if ip.is_empty() {
+                                continue
+                            }
+                            for pi in 0u64..ports.len() {
+                                let p: K8sPortInfo = ports[pi]
+                                let port_str: str = "${p.port}"
+                                let labels: Vec<(str, str)> = base_labels.clone()
+                                labels.push(("__meta_kubernetes_endpointslice_endpoint_conditions_ready", ready.clone()))
+                                labels.push(("__meta_kubernetes_endpointslice_port_name", p.name.clone()))
+                                labels.push(("__meta_kubernetes_endpointslice_port", port_str.clone()))
+                                labels.push(("__meta_kubernetes_endpointslice_port_protocol", p.protocol.clone()))
+                                if !node_name.is_empty() {
+                                    labels.push(("__meta_kubernetes_endpointslice_endpoint_node_name", node_name.clone()))
+                                }
+                                if !target_kind.is_empty() {
+                                    labels.push(("__meta_kubernetes_endpointslice_address_target_kind", target_kind.clone()))
+                                }
+                                if !target_name.is_empty() {
+                                    labels.push(("__meta_kubernetes_endpointslice_address_target_name", target_name.clone()))
+                                }
+                                groups.push(DiscoveredGroup {
+                                    source: source.clone()
+                                    targets: [k8s_format_host_port(ip, port_str)]
+                                    labels: labels
+                                })
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    (key, rv, groups)
+}
+
+priv fn k8s_extract_node(item: std.json.Cursor) -> (str, str, Vec<DiscoveredGroup>) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "", []) }
+    let name: str = k8s_json_str(meta, "name")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    if name.is_empty() {
+        return ("", rv, [])
+    }
+
+    let internal_ip: str = ""
+    let external_ip: str = ""
+    let hostname: str = ""
+    let kubelet_port: u64 = K8S_DEFAULT_KUBELET_PORT
+    let addr_labels: Vec<(str, str)> = []
+    match k8s_json_field(item, "status") {
+        .Some(st) => {
+            match k8s_json_field(st, "addresses") {
+                .Some(addrs) => {
+                    let a_cur: std.json.Cursor = addrs
+                    while true {
+                        let .Some(addr) = k8s_json_next_elem(mut a_cur) else { break }
+                        let addr_type: str = k8s_json_str(addr, "type")
+                        let addr_val: str = k8s_json_str(addr, "address")
+                        if addr_type.is_empty() || addr_val.is_empty() {
+                            continue
+                        }
+                        if addr_type == "InternalIP" && internal_ip.is_empty() {
+                            internal_ip = addr_val.clone()
+                        } else if addr_type == "ExternalIP" && external_ip.is_empty() {
+                            external_ip = addr_val.clone()
+                        } else if addr_type == "Hostname" && hostname.is_empty() {
+                            hostname = addr_val.clone()
+                        }
+                        let sanitized_type: str = k8s_sanitize_label_name(addr_type)
+                        addr_labels.push(("__meta_kubernetes_node_address_$sanitized_type", addr_val))
+                    }
+                },
+                .None => (),
+            }
+            match k8s_json_field(st, "daemonEndpoints") {
+                .Some(de) => {
+                    match k8s_json_field(de, "kubeletEndpoint") {
+                        .Some(ke) => {
+                            let p: u64 = k8s_json_u64(ke, "Port")
+                            if p > 0u64 {
+                                kubelet_port = p
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let node_addr: str = if !internal_ip.is_empty() {
+        internal_ip
+    } else if !external_ip.is_empty() {
+        external_ip
+    } else {
+        hostname
+    }
+    if node_addr.is_empty() {
+        return (name, rv, [])
+    }
+
+    let labels: Vec<(str, str)> = []
+    labels.push(("instance", name.clone()))
+    labels.push(("__meta_kubernetes_node_name", name.clone()))
+    for ai in 0u64..addr_labels.len() {
+        labels.push(addr_labels[ai].clone())
+    }
+    k8s_append_meta_labels_and_annotations(
+        meta,
+        "__meta_kubernetes_node_label_",
+        "__meta_kubernetes_node_annotation_",
+        mut labels,
+    )
+
+    let groups: Vec<DiscoveredGroup> = [DiscoveredGroup {
+        source: k8s_source_label(K8sRole.Node, name)
+        targets: [k8s_format_host_port(node_addr, "$kubelet_port")]
+        labels: labels
+    }]
+    (name, rv, groups)
+}
+
+priv fn k8s_extract_object(
+    role: K8sRole,
+    svc_meta: std.Map<str, K8sServiceMeta>,
+    item: std.json.Cursor,
+) -> (str, str, Vec<DiscoveredGroup>) {
+    match role {
+        K8sRole.Pod => k8s_extract_pod(item),
+        K8sRole.Service => k8s_extract_service(item),
+        K8sRole.Endpoints => k8s_extract_endpoints(item, svc_meta),
+        K8sRole.EndpointSlice => k8s_extract_endpointslice(item, svc_meta),
+        K8sRole.Node => k8s_extract_node(item),
+    }
+}
+
+priv fn k8s_object_key_from_cursor(role: K8sRole, item: std.json.Cursor) -> (str, str) {
+    let .Some(meta) = k8s_json_field(item, "metadata") else { return ("", "") }
+    let ns: str = k8s_json_str(meta, "namespace")
+    let name: str = k8s_json_str(meta, "name")
+    let rv: str = k8s_json_str(meta, "resourceVersion")
+    if name.is_empty() {
+        ("", rv)
+    } else {
+        (k8s_object_key(role, ns, name), rv)
+    }
+}
+
+priv fn k8s_extract_watch_error_msg(obj_opt: Option<std.json.Cursor>) -> str {
+    let .Some(obj) = obj_opt else {
+        return "kubernetes watch returned ERROR event without object"
+    }
+    let code: u64 = k8s_json_u64(obj, "code")
+    let reason: str = k8s_json_str(obj, "reason")
+    let message: str = k8s_json_str(obj, "message")
+    if !message.is_empty() {
+        if code > 0u64 {
+            "kubernetes watch error ($code $reason): $message"
+        } else {
+            "kubernetes watch error: $message"
+        }
+    } else if !reason.is_empty() {
+        if code > 0u64 {
+            "kubernetes watch error ($code): $reason"
+        } else {
+            "kubernetes watch error: $reason"
+        }
+    } else if code > 0u64 {
+        "kubernetes watch error ($code)"
+    } else {
+        "kubernetes watch returned ERROR event"
+    }
+}
+
+// --- Incremental Cache ---
+
+/// Creates an empty `K8sDiscoveryCache` for `role`.
+pub fn K8sDiscoveryCache.new(role: K8sRole) -> K8sDiscoveryCache {
+    K8sDiscoveryCache {
+        role: role
+        resource_version: ""
+        objects: std.Map.new<str, Vec<DiscoveredGroup>>()
+        svc_meta: std.Map.new<str, K8sServiceMeta>()
+    }
+}
+
+/// Returns the most recently observed Kubernetes `resourceVersion`.
+pub fn K8sDiscoveryCache.resource_version(c: K8sDiscoveryCache) -> str {
+    c.resource_version.clone()
+}
+
+/// Returns the number of cached objects that currently yield at least one target group.
+pub fn K8sDiscoveryCache.object_count(c: K8sDiscoveryCache) -> u64 {
+    c.objects.len()
+}
+
+priv fn k8s_parse_list_page(
+    role: K8sRole,
+    svc_meta: std.Map<str, K8sServiceMeta>,
+    body: [u8],
+    mut next_objects: std.Map<str, Vec<DiscoveredGroup>>,
+    mut items_seen: u64,
+    max_objects: u64,
+) -> (str, str) fails { ScrapeError } {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes list response is not valid JSON: $err",
+        },
+    }
+    if root_kind != std.json.Kind.Object {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes list response root must be a JSON object",
+        }
+    }
+
+    let meta_opt: Option<std.json.Cursor> = try {
+        root.get_field("metadata")?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes list `metadata` field is invalid JSON: $err",
+        },
+    }
+    let page_rv: str = match meta_opt {
+        .Some(meta_cur) => k8s_json_str(meta_cur, "resourceVersion"),
+        .None => "",
+    }
+    let next_continue: str = match meta_opt {
+        .Some(meta_cur) => k8s_json_str(meta_cur, "continue"),
+        .None => "",
+    }
+
+    let items_opt: Option<std.json.Cursor> = try {
+        root.get_field("items")?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes list `items` field is invalid JSON: $err",
+        },
+    }
+    match items_opt {
+        .Some(items_cur) => {
+            let items_kind: std.json.Kind = try {
+                items_cur.kind()?
+            } catch {
+                err => fail ScrapeError {
+                    kind: ScrapeErrorKind.Parse,
+                    msg: "kubernetes list `items` field is invalid JSON: $err",
+                },
+            }
+            if items_kind == std.json.Kind.Array {
+                let cur: std.json.Cursor = items_cur
+                while true {
+                    let elem_opt: Option<std.json.Cursor> = try {
+                        cur.next_elem()?
+                    } catch {
+                        err => fail ScrapeError {
+                            kind: ScrapeErrorKind.Parse,
+                            msg: "kubernetes list `items` contains invalid JSON: $err",
+                        },
+                    }
+                    let .Some(item) = elem_opt else { break }
+                    if max_objects > 0u64 && items_seen >= max_objects {
+                        fail ScrapeError {
+                            kind: ScrapeErrorKind.BodyTooLarge,
+                            msg: "kubernetes list exceeded object cap ($max_objects objects)",
+                        }
+                    }
+                    items_seen += 1u64
+                    let (key, _rv, groups): (str, str, Vec<DiscoveredGroup>) =
+                        k8s_extract_object(role, svc_meta, item)
+                    if !key.is_empty() && !groups.is_empty() {
+                        next_objects.insert(key, move groups)
+                    }
+                }
+            } else if items_kind != std.json.Kind.Null {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Parse,
+                    msg: "kubernetes list `items` field must be an array",
+                }
+            }
+        },
+        .None => (),
+    }
+
+    (page_rv, next_continue)
+}
+
+/// Replaces cache contents atomically from a Kubernetes `*List` JSON response body.
+/// Returns the number of cached objects after replacement.
+pub fn K8sDiscoveryCache.apply_list_json(mut c: K8sDiscoveryCache, body: [u8]) -> u64 fails { ScrapeError } {
+    let next_objects: std.Map<str, Vec<DiscoveredGroup>> = std.Map.new<str, Vec<DiscoveredGroup>>()
+    let items_seen: u64 = 0u64
+    let (next_rv, _next_continue): (str, str) =
+        k8s_parse_list_page(c.role, c.svc_meta, body, mut next_objects, mut items_seen, 0u64)?
+    let count: u64 = next_objects.len()
+    c.objects = move next_objects
+    c.resource_version = next_rv
+    count
+}
+
+/// Applies one NDJSON Kubernetes watch event line (`ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`, or `ERROR`).
+pub fn K8sDiscoveryCache.apply_watch_event_json(mut c: K8sDiscoveryCache, line: [u8]) -> K8sWatchEventKind fails { ScrapeError } {
+    let root: std.json.Cursor = std.json.Cursor.new(line)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes watch event is not valid JSON: $err",
+        },
+    }
+    if root_kind != std.json.Kind.Object {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes watch event root must be a JSON object",
+        }
+    }
+
+    let ev_type: str = try {
+        root.str_or("type", "")?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes watch event `type` field is invalid JSON: $err",
+        },
+    }
+    let obj_opt: Option<std.json.Cursor> = try {
+        root.get_field("object")?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes watch event `object` field is invalid JSON: $err",
+        },
+    }
+
+    if ev_type == "ADDED" || ev_type == "MODIFIED" {
+        let .Some(obj) = obj_opt else {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.Parse,
+                msg: "kubernetes watch event `$ev_type` missing `object`",
+            }
+        }
+        let (key, rv, groups): (str, str, Vec<DiscoveredGroup>) =
+            k8s_extract_object(c.role, c.svc_meta, obj)
+        if !rv.is_empty() {
+            c.resource_version = rv
+        }
+        if key.is_empty() {
+            return K8sWatchEventKind.Unchanged
+        }
+        let prev_opt: Option<Vec<DiscoveredGroup>> = c.objects.get_cloned_str(key)
+        if groups.is_empty() {
+            if prev_opt is .Some(_) {
+                let _ = c.objects.remove(key)
+                return K8sWatchEventKind.Changed
+            }
+            return K8sWatchEventKind.Unchanged
+        }
+        match prev_opt {
+            .Some(prev) => {
+                if prev == groups {
+                    return K8sWatchEventKind.Unchanged
+                }
+            },
+            .None => (),
+        }
+        c.objects.insert(key, move groups)
+        K8sWatchEventKind.Changed
+    } else if ev_type == "DELETED" {
+        let .Some(obj) = obj_opt else {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.Parse,
+                msg: "kubernetes watch event `DELETED` missing `object`",
+            }
+        }
+        let (key, rv): (str, str) = k8s_object_key_from_cursor(c.role, obj)
+        if !rv.is_empty() {
+            c.resource_version = rv
+        }
+        if key.is_empty() {
+            return K8sWatchEventKind.Unchanged
+        }
+        if c.objects.remove(key) is .Some(_) {
+            K8sWatchEventKind.Changed
+        } else {
+            K8sWatchEventKind.Unchanged
+        }
+    } else if ev_type == "BOOKMARK" {
+        match obj_opt {
+            .Some(obj) => {
+                let (_key, rv): (str, str) = k8s_object_key_from_cursor(c.role, obj)
+                if !rv.is_empty() {
+                    c.resource_version = rv
+                }
+            },
+            .None => (),
+        }
+        K8sWatchEventKind.Bookmark
+    } else if ev_type == "ERROR" {
+        let code: u64 = match obj_opt {
+            .Some(obj) => k8s_json_u64(obj, "code"),
+            .None => 0u64,
+        }
+        if code == 410u64 {
+            K8sWatchEventKind.GoneRelist
+        } else {
+            K8sWatchEventKind.Error
+        }
+    } else {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "unknown kubernetes watch event type `$ev_type`",
+        }
+    }
+}
+
+/// Returns all currently cached `DiscoveredGroup`s in deterministic order sorted by object key.
+pub fn K8sDiscoveryCache.snapshot_groups(c: K8sDiscoveryCache) -> Vec<DiscoveredGroup> {
+    let keys: Vec<str> = c.objects.keys()
+    // Deterministic lexicographical sort (insertion sort keeps zero extra trait requirements).
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let cur: str = keys[i].clone()
+        let j: u64 = i
+        while j > 0u64 && keys[j - 1u64] > cur {
+            let prev: str = keys[j - 1u64].clone()
+            keys[j] = prev
+            j -= 1u64
+        }
+        keys[j] = cur
+        i += 1u64
+    }
+
+    let out: Vec<DiscoveredGroup> = []
+    for ki in 0u64..keys.len() {
+        match c.objects.get_cloned_str(keys[ki]) {
+            .Some(groups) => {
+                for gi in 0u64..groups.len() {
+                    out.push(groups[gi].clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+// --- HTTP List & Streaming Watch ---
+
+priv fn k8s_close_body_quiet(move handle: http.BodyHandle) needs { http.Client } {
+    http.Client.close_body(move handle) ?? ()
+}
+
+priv fn k8s_map_client_error(err: http.ClientError) -> ScrapeError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Timeout,
+                msg: err.describe(),
+            },
+            http.RequestError.InvalidUrl { .. } => ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: err.describe(),
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.Transport,
+                msg: err.describe(),
+            },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: err.describe(),
+                status_code: status,
+            },
+            http.ResponseError.Decode { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Decompress,
+                msg: err.describe(),
+                status_code: status,
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.HttpStatus,
+                msg: err.describe(),
+                status_code: status,
+            },
+        },
+    }
+}
+
+priv fn k8s_build_get_request(
+    url: str,
+    bearer_token: str,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+) -> http.ClientRequest fails { ScrapeError } {
+    let req: http.ClientRequest = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: std.num.min<u64>(timeout_ms, 10_000u64),
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+    if max_response_bytes > 0u64 {
+        req = req.with_max_response_bytes(max_response_bytes)
+    }
+    req = try {
+        req.with_header("Accept", K8S_ACCEPT_JSON)?
+            .with_header("User-Agent", K8S_USER_AGENT)?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "kubernetes_sd: failed to set request header: $err",
+        },
+    }
+    if !bearer_token.is_empty() {
+        req = try {
+            req.with_bearer(bearer_token)?
+        } catch {
+            err => fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "kubernetes_sd: invalid bearer token: $err",
+            },
+        }
+    }
+    req
+}
+
+priv fn k8s_read_body_bounded(mut handle: http.BodyHandle, limit: u64) -> Vec<u8> needs { http.Client } fails { ScrapeError } {
+    let body: Vec<u8> = []
+    let empty_reads: u32 = 0u32
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, K8S_LIST_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail k8s_map_client_error(err),
+        }
+        let n: u64 = chunk.data.len()
+        if n > std.u64.saturating_sub(limit, body.len()) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "kubernetes list response exceeded limit ($limit bytes)",
+            }
+        }
+        if n > 0u64 {
+            empty_reads = 0u32
+            body.push_bytes(chunk.data.view_of())
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= K8S_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "kubernetes list response stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    body
+}
+
+priv fn k8s_fetch_get_body(
+    url: str,
+    bearer_token: str,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+) -> Vec<u8> needs { http.Client } fails { ScrapeError } {
+    let req: http.ClientRequest = k8s_build_get_request(url, bearer_token, timeout_ms, max_response_bytes)?
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail k8s_map_client_error(err),
+    }
+    let (status, _headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status != 200u16 {
+        k8s_close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "kubernetes list request returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let body_res: Result<Vec<u8>, ScrapeError> = try {
+        .Ok(k8s_read_body_bounded(mut handle, max_response_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    k8s_close_body_quiet(move handle)
+
+    match move body_res {
+        .Ok(body) => move body,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn k8s_parse_service_meta_page(
+    body: [u8],
+    mut out: std.Map<str, K8sServiceMeta>,
+    mut items_seen: u64,
+    max_objects: u64,
+) -> str fails { ScrapeError } {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes services list is not valid JSON: $err",
+        },
+    }
+    if root_kind != std.json.Kind.Object {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "kubernetes services list root must be a JSON object",
+        }
+    }
+    let next_continue: str = match k8s_json_field(root, "metadata") {
+        .Some(meta_cur) => k8s_json_str(meta_cur, "continue"),
+        .None => "",
+    }
+    match k8s_json_field(root, "items") {
+        .Some(items_cur) => {
+            let cur: std.json.Cursor = items_cur
+            while true {
+                let .Some(item) = k8s_json_next_elem(mut cur) else { break }
+                if max_objects > 0u64 && items_seen >= max_objects {
+                    fail ScrapeError {
+                        kind: ScrapeErrorKind.BodyTooLarge,
+                        msg: "kubernetes services list exceeded object cap ($max_objects)",
+                    }
+                }
+                items_seen += 1u64
+                let (key, sm): (str, K8sServiceMeta) = k8s_extract_service_meta(item)
+                if !key.is_empty() {
+                    out.insert(key, move sm)
+                }
+            }
+        },
+        .None => (),
+    }
+    next_continue
+}
+
+priv fn k8s_fetch_services_meta_best_effort(
+    conn: K8sResolvedConn,
+    ns: str,
+) -> Option<std.Map<str, K8sServiceMeta>> needs { http.Client } {
+    let next_meta: std.Map<str, K8sServiceMeta> = std.Map.new<str, K8sServiceMeta>()
+    let continue_token: str = ""
+    let page: u64 = 0u64
+    let items_seen: u64 = 0u64
+    loop {
+        if page >= K8S_LIST_MAX_PAGES {
+            return .None
+        }
+        let url: str = k8s_build_list_url_paged(
+            conn.api_server,
+            K8sRole.Service,
+            ns,
+            "",
+            "",
+            K8S_LIST_PAGE_LIMIT,
+            continue_token,
+        )
+        let body_res: Result<Vec<u8>, ScrapeError> = try {
+            .Ok(k8s_fetch_get_body(url, conn.bearer_token, K8S_LIST_TIMEOUT_MS, DEFAULT_BODY_SIZE_LIMIT)?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(body) = body_res else {
+            return .None
+        }
+        let parse_res: Result<str, ScrapeError> = try {
+            .Ok(k8s_parse_service_meta_page(body.view_of(), mut next_meta, mut items_seen, K8S_LIST_MAX_OBJECTS)?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(next_tok) = parse_res else {
+            return .None
+        }
+        page += 1u64
+        if next_tok.is_empty() {
+            return .Some(move next_meta)
+        }
+        if next_tok == continue_token {
+            return .None
+        }
+        continue_token = next_tok
+    }
+}
+
+/// Performs paginated HTTP GET Kubernetes list request(s) (`limit=500`, following `metadata.continue`
+/// up to `K8S_LIST_MAX_PAGES` pages / `K8S_LIST_MAX_OBJECTS` objects) and atomically replaces `cache`.
+/// For `Endpoints` and `EndpointSlice`, also performs a best-effort Service list to enrich targets
+/// with `__meta_kubernetes_service_*` labels (tolerating RBAC denial gracefully).
+/// Always closes every linear `http.BodyHandle` on every exit path.
+pub fn k8s_list_once(
+    conn: K8sResolvedConn,
+    cfg: K8sSdConfig,
+    ns: str,
+    mut cache: K8sDiscoveryCache,
+) -> u64 needs { http.Client } fails { ScrapeError } {
+    let fetched_svc_meta: Option<std.Map<str, K8sServiceMeta>> = match cfg.role {
+        K8sRole.Endpoints | K8sRole.EndpointSlice => k8s_fetch_services_meta_best_effort(conn, ns),
+        _ => .None,
+    }
+    let active_svc_meta: std.Map<str, K8sServiceMeta> = match fetched_svc_meta {
+        .Some(sm) => sm,
+        .None => cache.svc_meta,
+    }
+
+    let next_objects: std.Map<str, Vec<DiscoveredGroup>> = std.Map.new<str, Vec<DiscoveredGroup>>()
+    let continue_token: str = ""
+    let final_rv: str = ""
+    let page: u64 = 0u64
+    let items_seen: u64 = 0u64
+    loop {
+        if page >= K8S_LIST_MAX_PAGES {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "kubernetes list exceeded page cap ($K8S_LIST_MAX_PAGES pages)",
+            }
+        }
+        let url: str = k8s_build_list_url_paged(
+            conn.api_server,
+            cfg.role,
+            ns,
+            cfg.label_selector,
+            cfg.field_selector,
+            K8S_LIST_PAGE_LIMIT,
+            continue_token,
+        )
+        let body: Vec<u8> =
+            k8s_fetch_get_body(url, conn.bearer_token, K8S_LIST_TIMEOUT_MS, DEFAULT_BODY_SIZE_LIMIT)?
+        let (page_rv, next_tok): (str, str) = k8s_parse_list_page(
+            cfg.role,
+            active_svc_meta,
+            body.view_of(),
+            mut next_objects,
+            mut items_seen,
+            K8S_LIST_MAX_OBJECTS,
+        )?
+        if final_rv.is_empty() && !page_rv.is_empty() {
+            final_rv = page_rv
+        }
+        page += 1u64
+        if next_tok.is_empty() {
+            break
+        }
+        if next_tok == continue_token {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.Parse,
+                msg: "kubernetes list pagination returned repeating continue token",
+            }
+        }
+        continue_token = next_tok
+    }
+
+    let count: u64 = next_objects.len()
+    cache.objects = move next_objects
+    cache.resource_version = final_rv
+    if fetched_svc_meta is .Some(sm) {
+        cache.svc_meta = move sm
+    }
+    count
+}
+
+priv fn k8s_process_watch_line(
+    line_raw: [u8],
+    mut cache: K8sDiscoveryCache,
+    mut events: u64,
+    mut changes: u64,
+    on_change: |[DiscoveredGroup], u64, i64| -> () from { on_change },
+) -> K8sLineAction needs { std.sys.Clock } fails { ScrapeError } {
+    let end: u64 = line_raw.len
+    if end > 0u64 && line_raw[end - 1u64] == 13u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return K8sLineAction.Continue
+    }
+    let line: [u8] = line_raw[0u64..end]
+    let kind: K8sWatchEventKind = cache.apply_watch_event_json(line)?
+    events += 1u64
+    match kind {
+        K8sWatchEventKind.GoneRelist => K8sLineAction.Relist,
+        K8sWatchEventKind.Changed => {
+            changes += 1u64
+            let snap: Vec<DiscoveredGroup> = cache.snapshot_groups()
+            let mono_ns: u64 = std.sys.Clock.now()
+            let wall_ns: i64 = std.sys.Clock.wall().ns
+            on_change(snap.view_of(), mono_ns, wall_ns)
+            K8sLineAction.Continue
+        },
+        K8sWatchEventKind.Unchanged => K8sLineAction.Continue,
+        K8sWatchEventKind.Bookmark => K8sLineAction.Continue,
+        K8sWatchEventKind.Error => {
+            let root: std.json.Cursor = std.json.Cursor.new(line)
+            let obj_opt: Option<std.json.Cursor> = k8s_json_field(root, "object")
+            K8sLineAction.Error { msg: k8s_extract_watch_error_msg(obj_opt) }
+        },
+    }
+}
+
+priv fn k8s_stream_watch(
+    mut handle: http.BodyHandle,
+    mut cache: K8sDiscoveryCache,
+    on_change: |[DiscoveredGroup], u64, i64| -> () from { on_change },
+) -> K8sWatchOutcome needs { http.Client, std.sys.Clock } fails { ScrapeError } {
+    let line_buf: Vec<u8> = []
+    let events: u64 = 0u64
+    let changes: u64 = 0u64
+    let empty_reads: u32 = 0u32
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, K8S_WATCH_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail k8s_map_client_error(err),
+        }
+        let data: [u8] = chunk.data.view_of()
+        if data.len > 0u64 {
+            empty_reads = 0u32
+            let i: u64 = 0u64
+            while i < data.len {
+                let b: u8 = data[i]
+                if b == 10u8 {
+                    let action: K8sLineAction = k8s_process_watch_line(
+                        line_buf.view_of(),
+                        mut cache,
+                        mut events,
+                        mut changes,
+                        on_change,
+                    )?
+                    line_buf.clear()
+                    match action {
+                        K8sLineAction.Continue => (),
+                        K8sLineAction.Relist => return K8sWatchOutcome.RelistRequired,
+                        K8sLineAction.Error { msg } => return K8sWatchOutcome.Error { msg: msg },
+                    }
+                } else {
+                    if line_buf.len() >= DEFAULT_MAX_LINE_BYTES {
+                        fail ScrapeError {
+                            kind: ScrapeErrorKind.BodyTooLarge,
+                            msg: "kubernetes watch NDJSON line exceeded limit ($DEFAULT_MAX_LINE_BYTES bytes)",
+                        }
+                    }
+                    line_buf.push(b)
+                }
+                i += 1u64
+            }
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= K8S_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "kubernetes watch stream stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            if !line_buf.is_empty() {
+                let action: K8sLineAction = k8s_process_watch_line(
+                    line_buf.view_of(),
+                    mut cache,
+                    mut events,
+                    mut changes,
+                    on_change,
+                )?
+                line_buf.clear()
+                match action {
+                    K8sLineAction.Continue => (),
+                    K8sLineAction.Relist => return K8sWatchOutcome.RelistRequired,
+                    K8sLineAction.Error { msg } => return K8sWatchOutcome.Error { msg: msg },
+                }
+            }
+            break
+        }
+    }
+    K8sWatchOutcome.Eof { events: events, changes: changes }
+}
+
+/// Opens a streaming Kubernetes NDJSON watch request, incrementally updates `cache`,
+/// invokes `on_change` with a deterministic snapshot plus live `(mono_ns, wall_ns)` timestamps
+/// on every changed object, returns `RelistRequired` on HTTP `410` or in-band `ERROR` code `410`,
+/// and returns `Error` on non-410 in-band `ERROR` watch events.
+/// Always closes the linear `http.BodyHandle` on every exit path.
+pub fn k8s_watch_once(
+    conn: K8sResolvedConn,
+    cfg: K8sSdConfig,
+    ns: str,
+    mut cache: K8sDiscoveryCache,
+    on_change: |[DiscoveredGroup], u64, i64| -> () from { on_change },
+) -> K8sWatchOutcome needs { http.Client, std.sys.Clock } fails { ScrapeError } {
+    let watch_timeout_secs: u64 = if cfg.watch_timeout_secs == 0u64 {
+        K8S_DEFAULT_WATCH_TIMEOUT_SECS
+    } else {
+        cfg.watch_timeout_secs
+    }
+    let timeout_ms: u64 = std.u64.saturating_mul(
+        std.u64.saturating_add(watch_timeout_secs, K8S_WATCH_TIMEOUT_GRACE_SECS),
+        1_000u64,
+    )
+    let url: str = k8s_build_watch_url(
+        conn.api_server,
+        cfg.role,
+        ns,
+        cfg.label_selector,
+        cfg.field_selector,
+        cache.resource_version(),
+        watch_timeout_secs,
+    )
+    let req: http.ClientRequest = k8s_build_get_request(url, conn.bearer_token, timeout_ms, 0u64)?
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail k8s_map_client_error(err),
+    }
+    let (status, _headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status == 410u16 {
+        k8s_close_body_quiet(move handle)
+        return K8sWatchOutcome.RelistRequired
+    }
+    if status != 200u16 {
+        k8s_close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "kubernetes watch request returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let outcome_res: Result<K8sWatchOutcome, ScrapeError> = try {
+        .Ok(k8s_stream_watch(mut handle, mut cache, on_change)?)
+    } catch {
+        err => .Err(err),
+    }
+    k8s_close_body_quiet(move handle)
+
+    match outcome_res {
+        .Ok(outcome) => outcome,
+        .Err(err) => fail err,
+    }
+}

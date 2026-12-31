@@ -1,0 +1,908 @@
+/// Shared typed columnar metric batch (`TypedMetricBatch`) across all 5 OTel metric families
+/// (`gauge`, `sum`, `histogram`, `exponential_histogram`, `summary`) sharing one `StringPool`.
+namespace bs_core
+
+/// OTel `DataPointFlags`: no special flag.
+pub const FLAG_NONE: u32 = 0u32
+
+/// OTel `AggregationTemporality` enum values matching ClickHouse `Int32` column.
+pub const TEMPORALITY_UNSPECIFIED: i32 = 0i32
+pub const TEMPORALITY_DELTA: i32 = 1i32
+pub const TEMPORALITY_CUMULATIVE: i32 = 2i32
+
+/// Prometheus canonical `StaleNaN` IEEE-754 bit pattern (`0x7ff0000000000002`).
+pub const PROM_STALE_NAN_BITS: u64 = 0x7ff0_0000_0000_0002u64
+
+/// Returns a `f64` carrying the canonical Prometheus `StaleNaN` bit pattern.
+pub fn stale_nan() -> f64 {
+    std.f64.from_bits(PROM_STALE_NAN_BITS)
+}
+
+/// True when `v` has the exact Prometheus `StaleNaN` bit pattern.
+pub fn is_stale_nan(v: f64) -> bool {
+    std.f64.to_bits(v) == PROM_STALE_NAN_BITS
+}
+
+/// Shared row-identity, timing, flag, and CSR attribute columns embedded in each metric family table.
+pub struct CommonMetricCols {
+    pub rows: u64
+    pub metric_name_ids: Vec<u32>
+    pub service_name_ids: Vec<u32>
+    pub instance_ids: Vec<u32>
+    pub description_ids: Vec<u32>
+    pub unit_ids: Vec<u32>
+    pub start_time_ns: Vec<i64>
+    pub time_ns: Vec<i64>
+    pub flags: Vec<u32>
+    pub attr_offsets: Vec<u32>
+    pub attr_key_ids: Vec<u32>
+    pub attr_val_ids: Vec<u32>
+    pub res_attr_offsets: Vec<u32>
+    pub res_attr_key_ids: Vec<u32>
+    pub res_attr_val_ids: Vec<u32>
+}
+
+pub fn CommonMetricCols.new() -> CommonMetricCols {
+    CommonMetricCols.with_capacity(0u64)
+}
+
+pub fn CommonMetricCols.with_capacity(cap: u64) -> CommonMetricCols {
+    CommonMetricCols {
+        rows: 0u64
+        metric_name_ids: Vec.with_capacity(cap)
+        service_name_ids: Vec.with_capacity(cap)
+        instance_ids: Vec.with_capacity(cap)
+        description_ids: Vec.with_capacity(cap)
+        unit_ids: Vec.with_capacity(cap)
+        start_time_ns: Vec.with_capacity(cap)
+        time_ns: Vec.with_capacity(cap)
+        flags: Vec.with_capacity(cap)
+        attr_offsets: Vec.with_capacity(cap)
+        attr_key_ids: Vec.with_capacity(cap * 4u64)
+        attr_val_ids: Vec.with_capacity(cap * 4u64)
+        res_attr_offsets: Vec.with_capacity(cap)
+        res_attr_key_ids: Vec.with_capacity(cap * 2u64)
+        res_attr_val_ids: Vec.with_capacity(cap * 2u64)
+    }
+}
+
+pub fn CommonMetricCols.clear(mut c: CommonMetricCols) {
+    c.rows = 0u64
+    c.metric_name_ids.clear()
+    c.service_name_ids.clear()
+    c.instance_ids.clear()
+    c.description_ids.clear()
+    c.unit_ids.clear()
+    c.start_time_ns.clear()
+    c.time_ns.clear()
+    c.flags.clear()
+    c.attr_offsets.clear()
+    c.attr_key_ids.clear()
+    c.attr_val_ids.clear()
+    c.res_attr_offsets.clear()
+    c.res_attr_key_ids.clear()
+    c.res_attr_val_ids.clear()
+}
+
+pub fn CommonMetricCols.approx_bytes(c: CommonMetricCols) -> u64 {
+    // 5*u32 + 2*i64 + u32 + 2*u32 = 48 bytes per row + CSR attribute IDs
+    let fixed: u64 = std.u64.saturating_mul(c.rows, 48u64)
+    let id_count: u64 = c.attr_key_ids.len() + c.attr_val_ids.len()
+        + c.res_attr_key_ids.len() + c.res_attr_val_ids.len()
+    std.u64.saturating_add(fixed, std.u64.saturating_mul(id_count, 4u64))
+}
+
+pub fn CommonMetricCols.attr_range(c: CommonMetricCols, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { c.attr_offsets[row - 1u64].to_u64() }
+    (start, c.attr_offsets[row].to_u64())
+}
+
+pub fn CommonMetricCols.res_attr_range(c: CommonMetricCols, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { c.res_attr_offsets[row - 1u64].to_u64() }
+    (start, c.res_attr_offsets[row].to_u64())
+}
+
+/// Discriminator identifying one of the 5 OTel metric ClickHouse tables.
+@derive(Copy, Eq, Show)
+pub enum MetricTableKind {
+    Gauge
+    Sum
+    Histogram
+    ExpHistogram
+    Summary
+}
+
+/// Returns the canonical lowercase suffix/name for `k`.
+pub fn MetricTableKind.as_str(k: MetricTableKind) -> str {
+    match k {
+        MetricTableKind.Gauge => "gauge",
+        MetricTableKind.Sum => "sum",
+        MetricTableKind.Histogram => "histogram",
+        MetricTableKind.ExpHistogram => "exponential_histogram",
+        MetricTableKind.Summary => "summary",
+    }
+}
+
+/// Returns the default ClickHouse table name for `k`.
+pub fn MetricTableKind.default_table_name(k: MetricTableKind) -> str {
+    match k {
+        MetricTableKind.Gauge => "otel_metrics_gauge",
+        MetricTableKind.Sum => "otel_metrics_sum",
+        MetricTableKind.Histogram => "otel_metrics_histogram",
+        MetricTableKind.ExpHistogram => "otel_metrics_exponential_histogram",
+        MetricTableKind.Summary => "otel_metrics_summary",
+    }
+}
+
+/// Metadata header describing one metric row to push into any family table.
+@derive(Copy, Eq, Show)
+pub struct RowHeaderIds {
+    pub metric_name_id: u32
+    pub service_name_id: u32
+    pub instance_id: u32
+    pub description_id: u32
+    pub unit_id: u32
+    pub start_time_ns: i64
+    pub time_ns: i64
+    pub flags: u32
+}
+
+priv fn push_common_ids(
+    mut c: CommonMetricCols,
+    hdr: RowHeaderIds,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+) {
+    c.metric_name_ids.push(hdr.metric_name_id)
+    c.service_name_ids.push(hdr.service_name_id)
+    c.instance_ids.push(hdr.instance_id)
+    c.description_ids.push(hdr.description_id)
+    c.unit_ids.push(hdr.unit_id)
+    c.start_time_ns.push(hdr.start_time_ns)
+    c.time_ns.push(hdr.time_ns)
+    c.flags.push(hdr.flags)
+
+    let attr_n: u64 = std.num.min<u64>(attr_key_ids.len(), attr_val_ids.len())
+    assert attr_n <= std.u64.saturating_sub(MAX_POOL_BYTES, c.attr_key_ids.len())
+    let i: u64 = 0u64
+    while i < attr_n {
+        c.attr_key_ids.push(attr_key_ids[i])
+        c.attr_val_ids.push(attr_val_ids[i])
+        i += 1u64
+    }
+    c.attr_offsets.push(c.attr_key_ids.len().to_u32())
+
+    let res_n: u64 = std.num.min<u64>(res_key_ids.len(), res_val_ids.len())
+    assert res_n <= std.u64.saturating_sub(MAX_POOL_BYTES, c.res_attr_key_ids.len())
+    let j: u64 = 0u64
+    while j < res_n {
+        c.res_attr_key_ids.push(res_key_ids[j])
+        c.res_attr_val_ids.push(res_val_ids[j])
+        j += 1u64
+    }
+    c.res_attr_offsets.push(c.res_attr_key_ids.len().to_u32())
+    c.rows += 1u64
+}
+
+priv fn append_common_remapped(
+    mut dst: CommonMetricCols,
+    src: CommonMetricCols,
+    remap: [u32],
+    identity: bool,
+) {
+    if src.rows == 0u64 { return }
+    assert src.attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.attr_key_ids.len())
+    assert src.res_attr_key_ids.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, dst.res_attr_key_ids.len())
+    let attr_base: u32 = dst.attr_key_ids.len().to_u32()
+    let res_base: u32 = dst.res_attr_key_ids.len().to_u32()
+
+    let i: u64 = 0u64
+    while i < src.rows {
+        if identity {
+            dst.metric_name_ids.push(src.metric_name_ids[i])
+            dst.service_name_ids.push(src.service_name_ids[i])
+            dst.instance_ids.push(src.instance_ids[i])
+            dst.description_ids.push(src.description_ids[i])
+            dst.unit_ids.push(src.unit_ids[i])
+        } else {
+            dst.metric_name_ids.push(remap[src.metric_name_ids[i].to_u64()])
+            dst.service_name_ids.push(remap[src.service_name_ids[i].to_u64()])
+            dst.instance_ids.push(remap[src.instance_ids[i].to_u64()])
+            dst.description_ids.push(remap[src.description_ids[i].to_u64()])
+            dst.unit_ids.push(remap[src.unit_ids[i].to_u64()])
+        }
+        dst.start_time_ns.push(src.start_time_ns[i])
+        dst.time_ns.push(src.time_ns[i])
+        dst.flags.push(src.flags[i])
+        dst.attr_offsets.push(attr_base + src.attr_offsets[i])
+        dst.res_attr_offsets.push(res_base + src.res_attr_offsets[i])
+        i += 1u64
+    }
+
+    let a: u64 = 0u64
+    while a < src.attr_key_ids.len() {
+        if identity {
+            dst.attr_key_ids.push(src.attr_key_ids[a])
+            dst.attr_val_ids.push(src.attr_val_ids[a])
+        } else {
+            dst.attr_key_ids.push(remap[src.attr_key_ids[a].to_u64()])
+            dst.attr_val_ids.push(remap[src.attr_val_ids[a].to_u64()])
+        }
+        a += 1u64
+    }
+
+    let r: u64 = 0u64
+    while r < src.res_attr_key_ids.len() {
+        if identity {
+            dst.res_attr_key_ids.push(src.res_attr_key_ids[r])
+            dst.res_attr_val_ids.push(src.res_attr_val_ids[r])
+        } else {
+            dst.res_attr_key_ids.push(remap[src.res_attr_key_ids[r].to_u64()])
+            dst.res_attr_val_ids.push(remap[src.res_attr_val_ids[r].to_u64()])
+        }
+        r += 1u64
+    }
+
+    dst.rows += src.rows
+}
+
+/// Gauge rows targeting `otel_metrics_gauge`.
+pub struct GaugeRows {
+    pub common: CommonMetricCols
+    pub values: Vec<f64>
+}
+
+pub fn GaugeRows.new() -> GaugeRows {
+    GaugeRows { common: CommonMetricCols.new(), values: [] }
+}
+
+pub fn GaugeRows.clear(mut g: GaugeRows) {
+    g.common.clear()
+    g.values.clear()
+}
+
+pub fn GaugeRows.approx_bytes(g: GaugeRows) -> u64 {
+    std.u64.saturating_add(g.common.approx_bytes(), std.u64.saturating_mul(g.values.len(), 8u64))
+}
+
+/// Counter / sum rows targeting `otel_metrics_sum`.
+pub struct SumRows {
+    pub common: CommonMetricCols
+    pub values: Vec<f64>
+    pub aggregation_temporality: Vec<i32>
+    pub is_monotonic: Vec<bool>
+}
+
+pub fn SumRows.new() -> SumRows {
+    SumRows {
+        common: CommonMetricCols.new()
+        values: []
+        aggregation_temporality: []
+        is_monotonic: []
+    }
+}
+
+pub fn SumRows.clear(mut s: SumRows) {
+    s.common.clear()
+    s.values.clear()
+    s.aggregation_temporality.clear()
+    s.is_monotonic.clear()
+}
+
+pub fn SumRows.approx_bytes(s: SumRows) -> u64 {
+    std.u64.saturating_add(s.common.approx_bytes(), std.u64.saturating_mul(s.values.len(), 13u64))
+}
+
+/// Classic explicit-bucket histogram rows targeting `otel_metrics_histogram`.
+/// `bucket_counts` stores per-bucket (non-cumulative) counts with `len == explicit_bounds.len + 1`.
+pub struct HistogramRows {
+    pub common: CommonMetricCols
+    pub counts: Vec<u64>
+    pub sums: Vec<f64>
+    pub bucket_offsets: Vec<u32>
+    pub bucket_counts: Vec<u64>
+    pub bounds_offsets: Vec<u32>
+    pub explicit_bounds: Vec<f64>
+    pub mins: Vec<f64>
+    pub maxs: Vec<f64>
+    pub aggregation_temporality: Vec<i32>
+}
+
+pub fn HistogramRows.new() -> HistogramRows {
+    HistogramRows {
+        common: CommonMetricCols.new()
+        counts: []
+        sums: []
+        bucket_offsets: []
+        bucket_counts: []
+        bounds_offsets: []
+        explicit_bounds: []
+        mins: []
+        maxs: []
+        aggregation_temporality: []
+    }
+}
+
+pub fn HistogramRows.clear(mut h: HistogramRows) {
+    h.common.clear()
+    h.counts.clear()
+    h.sums.clear()
+    h.bucket_offsets.clear()
+    h.bucket_counts.clear()
+    h.bounds_offsets.clear()
+    h.explicit_bounds.clear()
+    h.mins.clear()
+    h.maxs.clear()
+    h.aggregation_temporality.clear()
+}
+
+pub fn HistogramRows.bucket_range(h: HistogramRows, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { h.bucket_offsets[row - 1u64].to_u64() }
+    (start, h.bucket_offsets[row].to_u64())
+}
+
+pub fn HistogramRows.bounds_range(h: HistogramRows, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { h.bounds_offsets[row - 1u64].to_u64() }
+    (start, h.bounds_offsets[row].to_u64())
+}
+
+pub fn HistogramRows.approx_bytes(h: HistogramRows) -> u64 {
+    let row_extra: u64 = std.u64.saturating_mul(h.common.rows, 44u64)
+    let arr_extra: u64 = std.u64.saturating_mul(h.bucket_counts.len() + h.explicit_bounds.len(), 8u64)
+    std.u64.saturating_add(h.common.approx_bytes(), std.u64.saturating_add(row_extra, arr_extra))
+}
+
+/// Native / exponential histogram rows targeting `otel_metrics_exponential_histogram`.
+pub struct ExpHistogramRows {
+    pub common: CommonMetricCols
+    pub counts: Vec<u64>
+    pub sums: Vec<f64>
+    pub scales: Vec<i32>
+    pub zero_counts: Vec<u64>
+    pub positive_offsets: Vec<i32>
+    pub pos_bucket_offsets: Vec<u32>
+    pub pos_bucket_counts: Vec<u64>
+    pub negative_offsets: Vec<i32>
+    pub neg_bucket_offsets: Vec<u32>
+    pub neg_bucket_counts: Vec<u64>
+    pub mins: Vec<f64>
+    pub maxs: Vec<f64>
+    pub aggregation_temporality: Vec<i32>
+}
+
+pub fn ExpHistogramRows.new() -> ExpHistogramRows {
+    ExpHistogramRows {
+        common: CommonMetricCols.new()
+        counts: []
+        sums: []
+        scales: []
+        zero_counts: []
+        positive_offsets: []
+        pos_bucket_offsets: []
+        pos_bucket_counts: []
+        negative_offsets: []
+        neg_bucket_offsets: []
+        neg_bucket_counts: []
+        mins: []
+        maxs: []
+        aggregation_temporality: []
+    }
+}
+
+pub fn ExpHistogramRows.clear(mut e: ExpHistogramRows) {
+    e.common.clear()
+    e.counts.clear()
+    e.sums.clear()
+    e.scales.clear()
+    e.zero_counts.clear()
+    e.positive_offsets.clear()
+    e.pos_bucket_offsets.clear()
+    e.pos_bucket_counts.clear()
+    e.negative_offsets.clear()
+    e.neg_bucket_offsets.clear()
+    e.neg_bucket_counts.clear()
+    e.mins.clear()
+    e.maxs.clear()
+    e.aggregation_temporality.clear()
+}
+
+pub fn ExpHistogramRows.pos_range(e: ExpHistogramRows, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { e.pos_bucket_offsets[row - 1u64].to_u64() }
+    (start, e.pos_bucket_offsets[row].to_u64())
+}
+
+pub fn ExpHistogramRows.neg_range(e: ExpHistogramRows, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { e.neg_bucket_offsets[row - 1u64].to_u64() }
+    (start, e.neg_bucket_offsets[row].to_u64())
+}
+
+pub fn ExpHistogramRows.approx_bytes(e: ExpHistogramRows) -> u64 {
+    let row_extra: u64 = std.u64.saturating_mul(e.common.rows, 64u64)
+    let arr_extra: u64 = std.u64.saturating_mul(e.pos_bucket_counts.len() + e.neg_bucket_counts.len(), 8u64)
+    std.u64.saturating_add(e.common.approx_bytes(), std.u64.saturating_add(row_extra, arr_extra))
+}
+
+/// Summary rows targeting `otel_metrics_summary`.
+pub struct SummaryRows {
+    pub common: CommonMetricCols
+    pub counts: Vec<u64>
+    pub sums: Vec<f64>
+    pub quantile_offsets: Vec<u32>
+    pub quantiles: Vec<f64>
+    pub quantile_values: Vec<f64>
+}
+
+pub fn SummaryRows.new() -> SummaryRows {
+    SummaryRows {
+        common: CommonMetricCols.new()
+        counts: []
+        sums: []
+        quantile_offsets: []
+        quantiles: []
+        quantile_values: []
+    }
+}
+
+pub fn SummaryRows.clear(mut s: SummaryRows) {
+    s.common.clear()
+    s.counts.clear()
+    s.sums.clear()
+    s.quantile_offsets.clear()
+    s.quantiles.clear()
+    s.quantile_values.clear()
+}
+
+pub fn SummaryRows.quantile_range(s: SummaryRows, row: u64) -> (u64, u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { s.quantile_offsets[row - 1u64].to_u64() }
+    (start, s.quantile_offsets[row].to_u64())
+}
+
+pub fn SummaryRows.approx_bytes(s: SummaryRows) -> u64 {
+    let row_extra: u64 = std.u64.saturating_mul(s.common.rows, 20u64)
+    let arr_extra: u64 = std.u64.saturating_mul(s.quantiles.len() + s.quantile_values.len(), 8u64)
+    std.u64.saturating_add(s.common.approx_bytes(), std.u64.saturating_add(row_extra, arr_extra))
+}
+
+/// Unified typed columnar batch produced by both `bs_scrape` and `bs_prw`.
+/// All 5 metric families share one deduplicated `StringPool`.
+pub struct TypedMetricBatch {
+    pub strings: StringPool
+    pub gauges: GaugeRows
+    pub sums: SumRows
+    pub histograms: HistogramRows
+    pub exp_histograms: ExpHistogramRows
+    pub summaries: SummaryRows
+    pub expanded_str_bytes: u64
+    pub incompatible_native_histograms: u64
+    pub incomplete_families: u64
+    pub exemplars_count: u64
+}
+
+pub fn TypedMetricBatch.new() -> TypedMetricBatch {
+    TypedMetricBatch {
+        strings: StringPool.new()
+        gauges: GaugeRows.new()
+        sums: SumRows.new()
+        histograms: HistogramRows.new()
+        exp_histograms: ExpHistogramRows.new()
+        summaries: SummaryRows.new()
+        expanded_str_bytes: 0u64
+        incompatible_native_histograms: 0u64
+        incomplete_families: 0u64
+        exemplars_count: 0u64
+    }
+}
+
+pub fn TypedMetricBatch.total_rows(b: TypedMetricBatch) -> u64 {
+    b.gauges.common.rows
+        + b.sums.common.rows
+        + b.histograms.common.rows
+        + b.exp_histograms.common.rows
+        + b.summaries.common.rows
+}
+
+pub fn TypedMetricBatch.table_rows(b: TypedMetricBatch, kind: MetricTableKind) -> u64 {
+    match kind {
+        MetricTableKind.Gauge => b.gauges.common.rows,
+        MetricTableKind.Sum => b.sums.common.rows,
+        MetricTableKind.Histogram => b.histograms.common.rows,
+        MetricTableKind.ExpHistogram => b.exp_histograms.common.rows,
+        MetricTableKind.Summary => b.summaries.common.rows,
+    }
+}
+
+pub fn TypedMetricBatch.is_empty(b: TypedMetricBatch) -> bool {
+    b.total_rows() == 0u64
+}
+
+pub fn TypedMetricBatch.freeze(mut b: TypedMetricBatch) {
+    b.strings.freeze()
+}
+
+pub fn TypedMetricBatch.clear(mut b: TypedMetricBatch) {
+    b.strings.clear()
+    b.gauges.clear()
+    b.sums.clear()
+    b.histograms.clear()
+    b.exp_histograms.clear()
+    b.summaries.clear()
+    b.expanded_str_bytes = 0u64
+    b.incompatible_native_histograms = 0u64
+    b.incomplete_families = 0u64
+    b.exemplars_count = 0u64
+}
+
+pub fn TypedMetricBatch.approx_bytes(b: TypedMetricBatch) -> u64 {
+    let total: u64 = std.u64.saturating_add(
+        b.strings.bytes.len(),
+        std.u64.saturating_mul(b.strings.offsets.len(), 4u64),
+    )
+    total = std.u64.saturating_add(total, b.gauges.approx_bytes())
+    total = std.u64.saturating_add(total, b.sums.approx_bytes())
+    total = std.u64.saturating_add(total, b.histograms.approx_bytes())
+    total = std.u64.saturating_add(total, b.exp_histograms.approx_bytes())
+    total = std.u64.saturating_add(total, b.summaries.approx_bytes())
+    total
+}
+
+/// Estimated wire-expanded byte footprint including repeated non-LC string values.
+pub fn TypedMetricBatch.expanded_bytes(b: TypedMetricBatch) -> u64 {
+    std.u64.saturating_add(b.approx_bytes(), b.expanded_str_bytes)
+}
+
+/// Pushes one gauge row using pre-interned string IDs from `b.strings`.
+pub fn TypedMetricBatch.push_gauge_ids(
+    mut b: TypedMetricBatch,
+    hdr: RowHeaderIds,
+    value: f64,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    row_expanded_str_bytes: u64,
+) {
+    push_common_ids(mut b.gauges.common, hdr, attr_key_ids, attr_val_ids, res_key_ids, res_val_ids)
+    b.gauges.values.push(value)
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, row_expanded_str_bytes)
+}
+
+/// Pushes one sum/counter row using pre-interned string IDs from `b.strings`.
+pub fn TypedMetricBatch.push_sum_ids(
+    mut b: TypedMetricBatch,
+    hdr: RowHeaderIds,
+    value: f64,
+    aggregation_temporality: i32,
+    is_monotonic: bool,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    row_expanded_str_bytes: u64,
+) {
+    push_common_ids(mut b.sums.common, hdr, attr_key_ids, attr_val_ids, res_key_ids, res_val_ids)
+    b.sums.values.push(value)
+    b.sums.aggregation_temporality.push(aggregation_temporality)
+    b.sums.is_monotonic.push(is_monotonic)
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, row_expanded_str_bytes)
+}
+
+/// Pushes one classic explicit-bucket histogram row using pre-interned string IDs.
+pub fn TypedMetricBatch.push_histogram_ids(
+    mut b: TypedMetricBatch,
+    hdr: RowHeaderIds,
+    count: u64,
+    sum: f64,
+    bucket_counts: [u64],
+    explicit_bounds: [f64],
+    min_val: f64,
+    max_val: f64,
+    aggregation_temporality: i32,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    row_expanded_str_bytes: u64,
+) {
+    push_common_ids(mut b.histograms.common, hdr, attr_key_ids, attr_val_ids, res_key_ids, res_val_ids)
+    b.histograms.counts.push(count)
+    b.histograms.sums.push(sum)
+    assert bucket_counts.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.histograms.bucket_counts.len())
+    let bi: u64 = 0u64
+    while bi < bucket_counts.len() {
+        b.histograms.bucket_counts.push(bucket_counts[bi])
+        bi += 1u64
+    }
+    b.histograms.bucket_offsets.push(b.histograms.bucket_counts.len().to_u32())
+
+    assert explicit_bounds.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.histograms.explicit_bounds.len())
+    let ei: u64 = 0u64
+    while ei < explicit_bounds.len() {
+        b.histograms.explicit_bounds.push(explicit_bounds[ei])
+        ei += 1u64
+    }
+    b.histograms.bounds_offsets.push(b.histograms.explicit_bounds.len().to_u32())
+
+    b.histograms.mins.push(min_val)
+    b.histograms.maxs.push(max_val)
+    b.histograms.aggregation_temporality.push(aggregation_temporality)
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, row_expanded_str_bytes)
+}
+
+/// Pushes one exponential/native histogram row using pre-interned string IDs.
+pub fn TypedMetricBatch.push_exp_histogram_ids(
+    mut b: TypedMetricBatch,
+    hdr: RowHeaderIds,
+    count: u64,
+    sum: f64,
+    scale: i32,
+    zero_count: u64,
+    positive_offset: i32,
+    pos_bucket_counts: [u64],
+    negative_offset: i32,
+    neg_bucket_counts: [u64],
+    min_val: f64,
+    max_val: f64,
+    aggregation_temporality: i32,
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    row_expanded_str_bytes: u64,
+) {
+    push_common_ids(mut b.exp_histograms.common, hdr, attr_key_ids, attr_val_ids, res_key_ids, res_val_ids)
+    b.exp_histograms.counts.push(count)
+    b.exp_histograms.sums.push(sum)
+    b.exp_histograms.scales.push(scale)
+    b.exp_histograms.zero_counts.push(zero_count)
+    b.exp_histograms.positive_offsets.push(positive_offset)
+
+    assert pos_bucket_counts.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.exp_histograms.pos_bucket_counts.len())
+    let pi: u64 = 0u64
+    while pi < pos_bucket_counts.len() {
+        b.exp_histograms.pos_bucket_counts.push(pos_bucket_counts[pi])
+        pi += 1u64
+    }
+    b.exp_histograms.pos_bucket_offsets.push(b.exp_histograms.pos_bucket_counts.len().to_u32())
+
+    b.exp_histograms.negative_offsets.push(negative_offset)
+    assert neg_bucket_counts.len() <= std.u64.saturating_sub(MAX_POOL_BYTES, b.exp_histograms.neg_bucket_counts.len())
+    let ni: u64 = 0u64
+    while ni < neg_bucket_counts.len() {
+        b.exp_histograms.neg_bucket_counts.push(neg_bucket_counts[ni])
+        ni += 1u64
+    }
+    b.exp_histograms.neg_bucket_offsets.push(b.exp_histograms.neg_bucket_counts.len().to_u32())
+
+    b.exp_histograms.mins.push(min_val)
+    b.exp_histograms.maxs.push(max_val)
+    b.exp_histograms.aggregation_temporality.push(aggregation_temporality)
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, row_expanded_str_bytes)
+}
+
+/// Pushes one summary row using pre-interned string IDs.
+pub fn TypedMetricBatch.push_summary_ids(
+    mut b: TypedMetricBatch,
+    hdr: RowHeaderIds,
+    count: u64,
+    sum: f64,
+    quantiles: [f64],
+    quantile_values: [f64],
+    attr_key_ids: [u32],
+    attr_val_ids: [u32],
+    res_key_ids: [u32],
+    res_val_ids: [u32],
+    row_expanded_str_bytes: u64,
+) {
+    push_common_ids(mut b.summaries.common, hdr, attr_key_ids, attr_val_ids, res_key_ids, res_val_ids)
+    b.summaries.counts.push(count)
+    b.summaries.sums.push(sum)
+    let qn: u64 = std.num.min<u64>(quantiles.len(), quantile_values.len())
+    assert qn <= std.u64.saturating_sub(MAX_POOL_BYTES, b.summaries.quantiles.len())
+    let qi: u64 = 0u64
+    while qi < qn {
+        b.summaries.quantiles.push(quantiles[qi])
+        b.summaries.quantile_values.push(quantile_values[qi])
+        qi += 1u64
+    }
+    b.summaries.quantile_offsets.push(b.summaries.quantiles.len().to_u32())
+    b.expanded_str_bytes = std.u64.saturating_add(b.expanded_str_bytes, row_expanded_str_bytes)
+}
+
+/// Appends all 5 metric tables from `src` into `dst`, remapping `src.strings` once (or bulk-copying
+/// with identity IDs when `dst` is empty).
+pub fn TypedMetricBatch.append_from(mut dst: TypedMetricBatch, src: TypedMetricBatch) {
+    if src.is_empty() {
+        dst.incompatible_native_histograms += src.incompatible_native_histograms
+        dst.incomplete_families += src.incomplete_families
+        dst.exemplars_count += src.exemplars_count
+        return
+    }
+
+    let identity: bool = dst.is_empty() && dst.strings.len() <= 1u64
+    let remap: Vec<u32> = []
+    if identity {
+        dst.strings.bytes.clear()
+        dst.strings.bytes.push_bytes(src.strings.bytes.view_of())
+        dst.strings.offsets.clear()
+        let oi: u64 = 0u64
+        while oi < src.strings.offsets.len() {
+            dst.strings.offsets.push(src.strings.offsets[oi])
+            oi += 1u64
+        }
+        dst.strings.freeze()
+    } else {
+        let src_pool_len: u64 = src.strings.len()
+        remap = Vec.with_capacity(src_pool_len)
+        if src_pool_len > 0u64 {
+            remap.push(0u32)
+            let sid: u64 = 1u64
+            while sid < src_pool_len {
+                let raw: [u8] = src.strings.get_bytes(sid.to_u32())
+                remap.push(dst.strings.intern_bytes(raw))
+                sid += 1u64
+            }
+        }
+    }
+
+    // Gauges
+    if src.gauges.common.rows > 0u64 {
+        append_common_remapped(mut dst.gauges.common, src.gauges.common, remap.view_of(), identity)
+        let i: u64 = 0u64
+        while i < src.gauges.values.len() {
+            dst.gauges.values.push(src.gauges.values[i])
+            i += 1u64
+        }
+    }
+
+    // Sums
+    if src.sums.common.rows > 0u64 {
+        append_common_remapped(mut dst.sums.common, src.sums.common, remap.view_of(), identity)
+        let i: u64 = 0u64
+        while i < src.sums.values.len() {
+            dst.sums.values.push(src.sums.values[i])
+            dst.sums.aggregation_temporality.push(src.sums.aggregation_temporality[i])
+            dst.sums.is_monotonic.push(src.sums.is_monotonic[i])
+            i += 1u64
+        }
+    }
+
+    // Classic Histograms
+    if src.histograms.common.rows > 0u64 {
+        append_common_remapped(mut dst.histograms.common, src.histograms.common, remap.view_of(), identity)
+        let b_base: u32 = dst.histograms.bucket_counts.len().to_u32()
+        let e_base: u32 = dst.histograms.explicit_bounds.len().to_u32()
+        let i: u64 = 0u64
+        while i < src.histograms.counts.len() {
+            dst.histograms.counts.push(src.histograms.counts[i])
+            dst.histograms.sums.push(src.histograms.sums[i])
+            dst.histograms.bucket_offsets.push(b_base + src.histograms.bucket_offsets[i])
+            dst.histograms.bounds_offsets.push(e_base + src.histograms.bounds_offsets[i])
+            dst.histograms.mins.push(src.histograms.mins[i])
+            dst.histograms.maxs.push(src.histograms.maxs[i])
+            dst.histograms.aggregation_temporality.push(src.histograms.aggregation_temporality[i])
+            i += 1u64
+        }
+        let bi: u64 = 0u64
+        while bi < src.histograms.bucket_counts.len() {
+            dst.histograms.bucket_counts.push(src.histograms.bucket_counts[bi])
+            bi += 1u64
+        }
+        let ei: u64 = 0u64
+        while ei < src.histograms.explicit_bounds.len() {
+            dst.histograms.explicit_bounds.push(src.histograms.explicit_bounds[ei])
+            ei += 1u64
+        }
+    }
+
+    // Exponential / Native Histograms
+    if src.exp_histograms.common.rows > 0u64 {
+        append_common_remapped(mut dst.exp_histograms.common, src.exp_histograms.common, remap.view_of(), identity)
+        let p_base: u32 = dst.exp_histograms.pos_bucket_counts.len().to_u32()
+        let n_base: u32 = dst.exp_histograms.neg_bucket_counts.len().to_u32()
+        let i: u64 = 0u64
+        while i < src.exp_histograms.counts.len() {
+            dst.exp_histograms.counts.push(src.exp_histograms.counts[i])
+            dst.exp_histograms.sums.push(src.exp_histograms.sums[i])
+            dst.exp_histograms.scales.push(src.exp_histograms.scales[i])
+            dst.exp_histograms.zero_counts.push(src.exp_histograms.zero_counts[i])
+            dst.exp_histograms.positive_offsets.push(src.exp_histograms.positive_offsets[i])
+            dst.exp_histograms.pos_bucket_offsets.push(p_base + src.exp_histograms.pos_bucket_offsets[i])
+            dst.exp_histograms.negative_offsets.push(src.exp_histograms.negative_offsets[i])
+            dst.exp_histograms.neg_bucket_offsets.push(n_base + src.exp_histograms.neg_bucket_offsets[i])
+            dst.exp_histograms.mins.push(src.exp_histograms.mins[i])
+            dst.exp_histograms.maxs.push(src.exp_histograms.maxs[i])
+            dst.exp_histograms.aggregation_temporality.push(src.exp_histograms.aggregation_temporality[i])
+            i += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < src.exp_histograms.pos_bucket_counts.len() {
+            dst.exp_histograms.pos_bucket_counts.push(src.exp_histograms.pos_bucket_counts[pi])
+            pi += 1u64
+        }
+        let ni: u64 = 0u64
+        while ni < src.exp_histograms.neg_bucket_counts.len() {
+            dst.exp_histograms.neg_bucket_counts.push(src.exp_histograms.neg_bucket_counts[ni])
+            ni += 1u64
+        }
+    }
+
+    // Summaries
+    if src.summaries.common.rows > 0u64 {
+        append_common_remapped(mut dst.summaries.common, src.summaries.common, remap.view_of(), identity)
+        let q_base: u32 = dst.summaries.quantiles.len().to_u32()
+        let i: u64 = 0u64
+        while i < src.summaries.counts.len() {
+            dst.summaries.counts.push(src.summaries.counts[i])
+            dst.summaries.sums.push(src.summaries.sums[i])
+            dst.summaries.quantile_offsets.push(q_base + src.summaries.quantile_offsets[i])
+            i += 1u64
+        }
+        let qi: u64 = 0u64
+        while qi < src.summaries.quantiles.len() {
+            dst.summaries.quantiles.push(src.summaries.quantiles[qi])
+            dst.summaries.quantile_values.push(src.summaries.quantile_values[qi])
+            qi += 1u64
+        }
+    }
+
+    dst.expanded_str_bytes = std.u64.saturating_add(dst.expanded_str_bytes, src.expanded_str_bytes)
+    dst.incompatible_native_histograms += src.incompatible_native_histograms
+    dst.incomplete_families += src.incomplete_families
+    dst.exemplars_count += src.exemplars_count
+}
+
+/// Returns an owned deep clone of `b` for multi-destination fan-out.
+pub fn TypedMetricBatch.clone_batch(b: TypedMetricBatch) -> TypedMetricBatch {
+    let dst: TypedMetricBatch = TypedMetricBatch.new()
+    dst.append_from(b)
+    dst
+}
+
+/// Converts a legacy gauge-only `SampleBatch` into a `TypedMetricBatch` (populating `gauges`).
+pub fn TypedMetricBatch.from_sample_batch(src: SampleBatch) -> TypedMetricBatch {
+    let out: TypedMetricBatch = TypedMetricBatch.new()
+    if src.rows == 0u64 { return out }
+    out.strings.bytes.clear()
+    out.strings.bytes.push_bytes(src.strings.bytes.view_of())
+    out.strings.offsets.clear()
+    let oi: u64 = 0u64
+    while oi < src.strings.offsets.len() {
+        out.strings.offsets.push(src.strings.offsets[oi])
+        oi += 1u64
+    }
+    out.strings.freeze()
+
+    let i: u64 = 0u64
+    while i < src.rows {
+        out.gauges.common.metric_name_ids.push(src.metric_name_ids[i])
+        out.gauges.common.service_name_ids.push(src.service_name_ids[i])
+        out.gauges.common.instance_ids.push(src.instance_ids[i])
+        out.gauges.common.description_ids.push(src.description_ids[i])
+        out.gauges.common.unit_ids.push(src.unit_ids[i])
+        out.gauges.common.start_time_ns.push(src.start_time_ns[i])
+        out.gauges.common.time_ns.push(src.time_ns[i])
+        out.gauges.common.flags.push(src.flags[i])
+        out.gauges.common.attr_offsets.push(src.attr_offsets[i])
+        out.gauges.common.res_attr_offsets.push(src.res_attr_offsets[i])
+        out.gauges.values.push(src.values[i])
+        i += 1u64
+    }
+    let a: u64 = 0u64
+    while a < src.attr_key_ids.len() {
+        out.gauges.common.attr_key_ids.push(src.attr_key_ids[a])
+        out.gauges.common.attr_val_ids.push(src.attr_val_ids[a])
+        a += 1u64
+    }
+    let r: u64 = 0u64
+    while r < src.res_attr_key_ids.len() {
+        out.gauges.common.res_attr_key_ids.push(src.res_attr_key_ids[r])
+        out.gauges.common.res_attr_val_ids.push(src.res_attr_val_ids[r])
+        r += 1u64
+    }
+    out.gauges.common.rows = src.rows
+    out.expanded_str_bytes = src.expanded_str_bytes
+    out.exemplars_count = src.exemplars_count
+    out
+}

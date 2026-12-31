@@ -1,0 +1,334 @@
+/// Unit tests for `TypedMetricBatch` typed columnar storage across all 5 OTel metric tables.
+namespace bs_core
+
+test "stale_nan round-trips exact Prometheus StaleNaN bit pattern" {
+    let s: f64 = stale_nan()
+    assert is_stale_nan(s)
+    assert s != s
+    assert !is_stale_nan(0.0f64)
+    assert !is_stale_nan(1.0f64 / 0.0f64)
+    let normal_nan: f64 = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    assert !is_stale_nan(normal_nan)
+}
+
+test "TypedMetricBatch pushes all 5 metric families and preserves CSR ranges" {
+    let b: TypedMetricBatch = TypedMetricBatch.new()
+    let svc_id: u32 = b.strings.intern("checkout")
+    let inst_id: u32 = b.strings.intern("10.0.0.1:9100")
+    let rk_svc: u32 = b.strings.intern("service.name")
+    let rk_inst: u32 = b.strings.intern("service.instance.id")
+    let ak_env: u32 = b.strings.intern("env")
+    let av_prod: u32 = b.strings.intern("prod")
+
+    let g_name: u32 = b.strings.intern("mem_bytes")
+    let g_desc: u32 = b.strings.intern("Memory usage")
+    let g_unit: u32 = b.strings.intern("By")
+    b.push_gauge_ids(
+        RowHeaderIds {
+            metric_name_id: g_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: g_desc
+            unit_id: g_unit
+            start_time_ns: 0i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: FLAG_NONE
+        },
+        42.5f64,
+        [ak_env],
+        [av_prod],
+        [rk_svc, rk_inst],
+        [svc_id, inst_id],
+        64u64,
+    )
+
+    let s_name: u32 = b.strings.intern("http_requests_total")
+    b.push_sum_ids(
+        RowHeaderIds {
+            metric_name_id: s_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1_699_999_000_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: FLAG_NONE
+        },
+        120.0f64,
+        TEMPORALITY_CUMULATIVE,
+        true,
+        [ak_env],
+        [av_prod],
+        [rk_svc],
+        [svc_id],
+        48u64,
+    )
+
+    let h_name: u32 = b.strings.intern("http_duration_seconds")
+    b.push_histogram_ids(
+        RowHeaderIds {
+            metric_name_id: h_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1_699_999_000_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: FLAG_NONE
+        },
+        10u64,
+        3.5f64,
+        [2u64, 5u64, 3u64],
+        [0.1f64, 0.5f64],
+        0.0f64,
+        0.0f64,
+        TEMPORALITY_CUMULATIVE,
+        [ak_env],
+        [av_prod],
+        [rk_svc],
+        [svc_id],
+        80u64,
+    )
+
+    let eh_name: u32 = b.strings.intern("rpc_latency_seconds")
+    b.push_exp_histogram_ids(
+        RowHeaderIds {
+            metric_name_id: eh_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1_699_999_000_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: FLAG_NONE
+        },
+        12u64,
+        4.25f64,
+        3i32,
+        2u64,
+        -1i32,
+        [4u64, 6u64],
+        0i32,
+        [],
+        0.0f64,
+        0.0f64,
+        TEMPORALITY_CUMULATIVE,
+        [ak_env],
+        [av_prod],
+        [rk_svc],
+        [svc_id],
+        80u64,
+    )
+
+    let sum_name: u32 = b.strings.intern("gc_pause_seconds")
+    b.push_summary_ids(
+        RowHeaderIds {
+            metric_name_id: sum_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1_699_999_000_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: FLAG_NONE
+        },
+        50u64,
+        1.25f64,
+        [0.5f64, 0.99f64],
+        [0.01f64, 0.08f64],
+        [ak_env],
+        [av_prod],
+        [rk_svc],
+        [svc_id],
+        64u64,
+    )
+
+    assert b.total_rows() == 5u64
+    assert b.table_rows(MetricTableKind.Gauge) == 1u64
+    assert b.table_rows(MetricTableKind.Sum) == 1u64
+    assert b.table_rows(MetricTableKind.Histogram) == 1u64
+    assert b.table_rows(MetricTableKind.ExpHistogram) == 1u64
+    assert b.table_rows(MetricTableKind.Summary) == 1u64
+    assert b.approx_bytes() > 0u64
+    assert b.expanded_bytes() == b.approx_bytes() + 336u64
+
+    assert b.strings.get_str(b.gauges.common.metric_name_ids[0]) == "mem_bytes"
+    assert b.gauges.values[0] == 42.5f64
+    assert b.sums.is_monotonic[0] == true
+    assert b.sums.aggregation_temporality[0] == TEMPORALITY_CUMULATIVE
+    assert b.histograms.bucket_range(0u64) == (0u64, 3u64)
+    assert b.histograms.bounds_range(0u64) == (0u64, 2u64)
+    assert b.exp_histograms.pos_range(0u64) == (0u64, 2u64)
+    assert b.exp_histograms.neg_range(0u64) == (0u64, 0u64)
+    assert b.summaries.quantile_range(0u64) == (0u64, 2u64)
+    assert b.summaries.quantiles[1] == 0.99f64
+    assert b.summaries.quantile_values[1] == 0.08f64
+}
+
+test "TypedMetricBatch.append_from supports identity copy and string pool remapping across all 5 tables" {
+    let b1: TypedMetricBatch = TypedMetricBatch.new()
+    let svc1: u32 = b1.strings.intern("svc-a")
+    let h1: u32 = b1.strings.intern("latency")
+    let k1: u32 = b1.strings.intern("method")
+    let v1: u32 = b1.strings.intern("GET")
+    b1.push_histogram_ids(
+        RowHeaderIds {
+            metric_name_id: h1
+            service_name_id: svc1
+            instance_id: 0u32
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 100i64
+            time_ns: 200i64
+            flags: FLAG_NONE
+        },
+        3u64,
+        1.5f64,
+        [1u64, 2u64],
+        [0.5f64],
+        0.0f64,
+        0.0f64,
+        TEMPORALITY_CUMULATIVE,
+        [k1],
+        [v1],
+        [],
+        [],
+        32u64,
+    )
+    b1.push_summary_ids(
+        RowHeaderIds {
+            metric_name_id: b1.strings.intern("rpc_summary")
+            service_name_id: svc1
+            instance_id: 0u32
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 100i64
+            time_ns: 200i64
+            flags: FLAG_NONE
+        },
+        4u64,
+        2.0f64,
+        [0.5f64],
+        [0.25f64],
+        [],
+        [],
+        [],
+        [],
+        24u64,
+    )
+    b1.freeze()
+
+    let b2: TypedMetricBatch = TypedMetricBatch.new()
+    let v2: u32 = b2.strings.intern("POST")
+    let k2: u32 = b2.strings.intern("method")
+    let h2: u32 = b2.strings.intern("latency")
+    let svc2: u32 = b2.strings.intern("svc-b")
+    b2.push_histogram_ids(
+        RowHeaderIds {
+            metric_name_id: h2
+            service_name_id: svc2
+            instance_id: 0u32
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 300i64
+            time_ns: 400i64
+            flags: FLAG_NONE
+        },
+        5u64,
+        4.0f64,
+        [2u64, 2u64, 1u64],
+        [0.1f64, 1.0f64],
+        0.0f64,
+        0.0f64,
+        TEMPORALITY_CUMULATIVE,
+        [k2],
+        [v2],
+        [],
+        [],
+        40u64,
+    )
+    b2.push_sum_ids(
+        RowHeaderIds {
+            metric_name_id: b2.strings.intern("req_total")
+            service_name_id: svc2
+            instance_id: 0u32
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 300i64
+            time_ns: 400i64
+            flags: FLAG_NO_RECORDED_VALUE
+        },
+        stale_nan(),
+        TEMPORALITY_CUMULATIVE,
+        true,
+        [],
+        [],
+        [],
+        [],
+        20u64,
+    )
+    b2.incompatible_native_histograms = 2u64
+    b2.incomplete_families = 1u64
+    b2.freeze()
+
+    let dst: TypedMetricBatch = TypedMetricBatch.new()
+    dst.append_from(b1)
+    dst.append_from(b2)
+
+    assert dst.total_rows() == 4u64
+    assert dst.histograms.common.rows == 2u64
+    assert dst.summaries.common.rows == 1u64
+    assert dst.sums.common.rows == 1u64
+    assert dst.incompatible_native_histograms == 2u64
+    assert dst.incomplete_families == 1u64
+
+    // Row 0 histogram
+    assert dst.strings.get_str(dst.histograms.common.service_name_ids[0]) == "svc-a"
+    assert dst.strings.get_str(dst.histograms.common.metric_name_ids[0]) == "latency"
+    let (a0s, a0e): (u64, u64) = dst.histograms.common.attr_range(0u64)
+    assert a0e - a0s == 1u64
+    assert dst.strings.get_str(dst.histograms.common.attr_key_ids[a0s]) == "method"
+    assert dst.strings.get_str(dst.histograms.common.attr_val_ids[a0s]) == "GET"
+    assert dst.histograms.bucket_range(0u64) == (0u64, 2u64)
+    assert dst.histograms.bounds_range(0u64) == (0u64, 1u64)
+
+    // Row 1 histogram (remapped!)
+    assert dst.strings.get_str(dst.histograms.common.service_name_ids[1]) == "svc-b"
+    assert dst.strings.get_str(dst.histograms.common.metric_name_ids[1]) == "latency"
+    assert dst.histograms.common.metric_name_ids[0] == dst.histograms.common.metric_name_ids[1]
+    let (a1s, a1e): (u64, u64) = dst.histograms.common.attr_range(1u64)
+    assert a1e - a1s == 1u64
+    assert dst.strings.get_str(dst.histograms.common.attr_key_ids[a1s]) == "method"
+    assert dst.strings.get_str(dst.histograms.common.attr_val_ids[a1s]) == "POST"
+    assert dst.histograms.bucket_range(1u64) == (2u64, 5u64)
+    assert dst.histograms.bounds_range(1u64) == (1u64, 3u64)
+
+    // Sum staleness marker preserved
+    assert dst.sums.common.flags[0] == FLAG_NO_RECORDED_VALUE
+    assert is_stale_nan(dst.sums.values[0])
+}
+
+test "TypedMetricBatch.from_sample_batch converts legacy gauge SampleBatch losslessly" {
+    let sb: SampleBatch = SampleBatch.new()
+    sb.push_sample(
+        "cpu_usage",
+        "node",
+        "10.0.0.2:9100",
+        "CPU usage ratio",
+        "1",
+        0i64,
+        1_700_000_000_000_000_000i64,
+        0.75f64,
+        FLAG_NONE,
+        ["core"],
+        ["0"],
+        ["service.name"],
+        ["node"],
+    )
+    let mb: TypedMetricBatch = TypedMetricBatch.from_sample_batch(sb)
+    assert mb.total_rows() == 1u64
+    assert mb.gauges.common.rows == 1u64
+    assert mb.strings.get_str(mb.gauges.common.metric_name_ids[0]) == "cpu_usage"
+    assert mb.strings.get_str(mb.gauges.common.service_name_ids[0]) == "node"
+    assert mb.gauges.values[0] == 0.75f64
+}

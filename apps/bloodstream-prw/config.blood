@@ -59,6 +59,7 @@ pub struct AppConfig {
     pub ch_wait_for_async_insert: bool
     pub ch_timeout_ms: u64
     pub ch_allow_private_ips: bool
+    pub gauge_only: bool = false
 }
 
 pub fn AppConfig.default() -> AppConfig {
@@ -89,6 +90,7 @@ pub fn AppConfig.default() -> AppConfig {
         ch_wait_for_async_insert: true
         ch_timeout_ms: 15_000u64
         ch_allow_private_ips: false
+        gauge_only: false
     }
 }
 
@@ -219,6 +221,7 @@ pub fn parse_toml_config(src: str, base: AppConfig) -> AppConfig fails { ConfigE
         toml.Error { line, col, msg } => fail ConfigError { msg: "invalid TOML at line $line, column $col: $msg" },
     }
     let cfg = base.clone()
+    if cfg_toml_bool(root, "gauge_only")? is .Some(v) { cfg.gauge_only = v }
     cfg_apply_server(mut cfg, root)?
     cfg_apply_pipeline(mut cfg, root)?
     cfg_apply_sink(mut cfg, root)?
@@ -312,6 +315,9 @@ pub fn apply_env_overrides(cfg: AppConfig) -> AppConfig needs { std.sys.Env } fa
     if std.sys.Env.var("BLOODSTREAM_ALLOW_PRIVATE_IPS") is .Some(v) {
         out.ch_allow_private_ips = cfg_env_bool("BLOODSTREAM_ALLOW_PRIVATE_IPS", v)?
     }
+    if std.sys.Env.var("BLOODSTREAM_GAUGE_ONLY") is .Some(v) {
+        out.gauge_only = cfg_env_bool("BLOODSTREAM_GAUGE_ONLY", v)?
+    }
     out
 }
 
@@ -342,6 +348,22 @@ pub fn parse_config_path_arg(args: [str]) -> Option<str> fails { ConfigError } {
         } else {
             i += 1
         }
+    }
+    found
+}
+
+/// Find the gauge-only mode flag in command-line arguments (`--gauge-only` or `--no-gauge-only`).
+pub fn parse_gauge_only_arg(args: [str]) -> Option<bool> {
+    let found: Option<bool> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--gauge-only" {
+            found = .Some(true)
+        } else if a == "--no-gauge-only" {
+            found = .Some(false)
+        }
+        i += 1
     }
     found
 }
@@ -434,6 +456,9 @@ pub fn load_config(args: [str]) -> AppConfig needs { std.sys.Env, std.sys.Fs } f
         .None => AppConfig.default(),
     }
     let cfg = apply_env_overrides(cfg)?
+    if parse_gauge_only_arg(args) is .Some(v) {
+        cfg.gauge_only = v
+    }
     cfg_validate(cfg)?
     cfg
 }

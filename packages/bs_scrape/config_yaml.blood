@@ -1,0 +1,928 @@
+/// Prometheus-style YAML configuration parser and format-aware config file loader for `bs_scrape`.
+namespace bs_scrape
+
+priv fn yaml_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len < bb.len
+}
+
+priv fn yaml_sort_labels(mut labels: Vec<(str, str)>) {
+    let n: u64 = labels.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let (pk_v, pv_v): (str, str) = labels[j - 1u64]
+            let (ck_v, cv_v): (str, str) = labels[j]
+            let pk: str = pk_v.clone()
+            let pv: str = pv_v.clone()
+            let ck: str = ck_v.clone()
+            let cv: str = cv_v.clone()
+            if yaml_str_less(ck, pk) {
+                labels[j - 1u64] = (ck, cv)
+                labels[j] = (pk, pv)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn yaml_upsert_label(mut labels: Vec<(str, str)>, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let (ek, _): (str, str) = labels[i]
+        if ek == key {
+            labels[i] = (key.clone(), val.clone())
+            return
+        }
+        i += 1u64
+    }
+    labels.push((key.clone(), val.clone()))
+}
+
+priv fn yaml_resolve(doc: yaml.Doc, id: yaml.NodeId, ctx: str) -> yaml.NodeId fails { ConfigError } {
+    match doc.resolve(id) {
+        .Some(rid) => rid,
+        .None => fail ConfigError { msg: "YAML option `$ctx` contains an unresolved alias" },
+    }
+}
+
+priv fn yaml_get_resolved(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> fails { ConfigError } {
+    let .Some(raw_id) = doc.get(map_id, key) else { return .None }
+    .Some(yaml_resolve(doc, raw_id, key)?)
+}
+
+priv fn yaml_scalar_as_str(doc: yaml.Doc, vid: yaml.NodeId, ctx: str) -> str fails { ConfigError } {
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$ctx` must be a string" }
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid)
+            || doc.as_bool(vid) is .Some(_)
+            || doc.as_i64(vid) is .Some(_)
+            || doc.as_u64(vid) is .Some(_)
+            || doc.as_f64(vid) is .Some(_)
+        {
+            fail ConfigError { msg: "YAML option `$ctx` must be a string" }
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => s,
+        .None => fail ConfigError { msg: "YAML option `$ctx` must be a valid UTF-8 string" },
+    }
+}
+
+priv fn yaml_str(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    .Some(yaml_scalar_as_str(doc, vid, key)?)
+}
+
+priv fn yaml_bool(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<bool> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$key` must be a boolean" }
+    }
+    match doc.as_bool(vid) {
+        .Some(v) => .Some(v),
+        .None => fail ConfigError { msg: "YAML option `$key` must be a boolean" },
+    }
+}
+
+priv fn yaml_u64(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$key` must be a non-negative integer" }
+    }
+    if doc.as_u64(vid) is .Some(v) {
+        return .Some(v)
+    }
+    if doc.as_i64(vid) is .Some(_) {
+        fail ConfigError { msg: "YAML option `$key` must be a non-negative integer" }
+    }
+    fail ConfigError { msg: "YAML option `$key` must be a non-negative integer" }
+}
+
+priv fn yaml_u16(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u16> fails { ConfigError } {
+    let .Some(v) = yaml_u64(doc, map_id, key)? else { return .None }
+    if v > 65535u64 {
+        fail ConfigError { msg: "YAML option `$key` must be at most 65535" }
+    }
+    .Some(v.to_u16())
+}
+
+priv fn yaml_duration_ms(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$key` must be a duration string or non-negative integer milliseconds" }
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid) || doc.as_bool(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a duration string or non-negative integer milliseconds" }
+        }
+        if doc.as_u64(vid) is .Some(n) {
+            return .Some(n)
+        }
+        if doc.as_i64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a non-negative integer milliseconds or duration string" }
+        }
+        if doc.as_f64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a duration string or non-negative integer milliseconds" }
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => .Some(parse_duration_ms(s)?),
+        .None => fail ConfigError { msg: "YAML option `$key` must be a duration string or non-negative integer milliseconds" },
+    }
+}
+
+priv fn yaml_size_bytes(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$key` must be a byte size string or non-negative integer" }
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid) || doc.as_bool(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a byte size string or non-negative integer" }
+        }
+        if doc.as_u64(vid) is .Some(n) {
+            return .Some(n)
+        }
+        if doc.as_i64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a non-negative integer or byte size string" }
+        }
+        if doc.as_f64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$key` must be a byte size string or non-negative integer" }
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => .Some(parse_size_bytes(s)?),
+        .None => fail ConfigError { msg: "YAML option `$key` must be a byte size string or non-negative integer" },
+    }
+}
+
+priv fn yaml_opt_map(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.is_null(vid) { return .None }
+    if doc.kind(vid) != .Map {
+        fail ConfigError { msg: "YAML section `$key` must be a mapping" }
+    }
+    .Some(vid)
+}
+
+priv fn yaml_opt_seq(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, key)? else { return .None }
+    if doc.is_null(vid) { return .None }
+    if doc.kind(vid) != .Seq {
+        fail ConfigError { msg: "YAML option `$key` must be a sequence" }
+    }
+    .Some(vid)
+}
+
+priv fn yaml_is_unsupported_prom_key(key: str) -> bool {
+    key == "authorization"
+        || key == "params"
+        || key == "remote_write"
+        || key == "oauth2"
+        || key == "proxy_url"
+        || key == "follow_redirects"
+        || key == "scrape_protocols"
+        || key == "external_labels"
+        || key == "consul_sd_configs"
+        || key == "dns_sd_configs"
+        || key == "ec2_sd_configs"
+        || key == "azure_sd_configs"
+        || key == "gce_sd_configs"
+}
+
+priv fn yaml_key_in_list(key: str, allowed: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < allowed.len {
+        if allowed[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn yaml_check_allowed_keys(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    section: str,
+    allowed: [str],
+) fails { ConfigError } {
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(map_id)
+    while cur_opt is .Some(key_raw) {
+        let .Some(val_raw) = doc.next_child(map_id, key_raw) else {
+            fail ConfigError { msg: "$section: YAML mapping is missing a value" }
+        }
+        let next_opt: Option<yaml.NodeId> = doc.next_child(map_id, val_raw)
+        let key_id: yaml.NodeId = yaml_resolve(doc, key_raw, "$section key")?
+        let k: str = yaml_scalar_as_str(doc, key_id, "$section key")?
+        if !yaml_key_in_list(k, allowed) {
+            if yaml_is_unsupported_prom_key(k) {
+                fail ConfigError { msg: "$section: option `$k` is not supported yet (refusing to silently ignore)" }
+            }
+            fail ConfigError { msg: "$section: unknown config key `$k`" }
+        }
+        cur_opt = next_opt
+    }
+}
+
+priv fn yaml_apply_global(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = yaml_opt_map(doc, root, "global")? else { return }
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        "global",
+        [
+            "scrape_interval",
+            "scrape_timeout",
+            "max_concurrent_scrapes",
+            "listen_addr",
+            "listen_port",
+            "drain_ms",
+            "workers",
+            "queue_size",
+            "batch_max_rows",
+            "batch_max_bytes",
+            "batch_flush_ms",
+            "sink",
+        ],
+    )?
+    let global_timeout_explicit: bool = false
+    if yaml_duration_ms(doc, t, "scrape_interval")? is .Some(v) { cfg.default_scrape_interval_ms = v }
+    if yaml_duration_ms(doc, t, "scrape_timeout")? is .Some(v) {
+        cfg.default_scrape_timeout_ms = v
+        global_timeout_explicit = true
+    }
+    if yaml_u64(doc, t, "max_concurrent_scrapes")? is .Some(v) { cfg.max_concurrent_scrapes = v }
+    if yaml_str(doc, t, "listen_addr")? is .Some(v) { cfg.listen_addr = v }
+    if yaml_u16(doc, t, "listen_port")? is .Some(v) { cfg.listen_port = v }
+    if yaml_duration_ms(doc, t, "drain_ms")? is .Some(v) { cfg.drain_ms = v }
+    if yaml_u64(doc, t, "workers")? is .Some(v) { cfg.workers = v }
+    if yaml_u64(doc, t, "queue_size")? is .Some(v) { cfg.queue_size = v }
+    if yaml_u64(doc, t, "batch_max_rows")? is .Some(v) { cfg.batch_max_rows = v }
+    if yaml_size_bytes(doc, t, "batch_max_bytes")? is .Some(v) { cfg.batch_max_bytes = v }
+    if yaml_duration_ms(doc, t, "batch_flush_ms")? is .Some(v) { cfg.batch_flush_ms = v }
+    if yaml_str(doc, t, "sink")? is .Some(v) { cfg.sink = v }
+    if !global_timeout_explicit && cfg.default_scrape_timeout_ms > cfg.default_scrape_interval_ms {
+        cfg.default_scrape_timeout_ms = cfg.default_scrape_interval_ms
+    }
+}
+
+priv fn yaml_apply_clickhouse(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = yaml_opt_map(doc, root, "clickhouse")? else { return }
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        "clickhouse",
+        [
+            "url",
+            "database",
+            "table",
+            "username",
+            "password",
+            "scope_name",
+            "scope_version",
+            "format",
+            "compression",
+            "async_insert",
+            "wait_for_async_insert",
+            "timeout",
+            "timeout_ms",
+            "allow_private_ips",
+            "retry_max_attempts",
+            "retry_initial_ms",
+            "retry_max_ms",
+        ],
+    )?
+    if yaml_str(doc, t, "url")? is .Some(v) { cfg.clickhouse.url = v }
+    if yaml_str(doc, t, "database")? is .Some(v) { cfg.clickhouse.database = v }
+    if yaml_str(doc, t, "table")? is .Some(v) { cfg.clickhouse.table = v }
+    if yaml_str(doc, t, "username")? is .Some(v) { cfg.clickhouse.username = v }
+    if yaml_str(doc, t, "password")? is .Some(v) { cfg.clickhouse.password = v }
+    if yaml_str(doc, t, "scope_name")? is .Some(v) { cfg.clickhouse.scope_name = v }
+    if yaml_str(doc, t, "scope_version")? is .Some(v) { cfg.clickhouse.scope_version = v }
+    if yaml_str(doc, t, "format")? is .Some(v) { cfg.clickhouse.format = v }
+    if yaml_str(doc, t, "compression")? is .Some(v) { cfg.clickhouse.compression = v }
+    if yaml_bool(doc, t, "async_insert")? is .Some(v) { cfg.clickhouse.async_insert = v }
+    if yaml_bool(doc, t, "wait_for_async_insert")? is .Some(v) { cfg.clickhouse.wait_for_async_insert = v }
+    if yaml_duration_ms(doc, t, "timeout")? is .Some(v) { cfg.clickhouse.timeout_ms = v }
+    if yaml_duration_ms(doc, t, "timeout_ms")? is .Some(v) { cfg.clickhouse.timeout_ms = v }
+    if yaml_bool(doc, t, "allow_private_ips")? is .Some(v) { cfg.clickhouse.allow_private_ips = v }
+    if yaml_u64(doc, t, "retry_max_attempts")? is .Some(v) { cfg.clickhouse.retry_max_attempts = v }
+    if yaml_u64(doc, t, "retry_initial_ms")? is .Some(v) { cfg.clickhouse.retry_initial_ms = v }
+    if yaml_u64(doc, t, "retry_max_ms")? is .Some(v) { cfg.clickhouse.retry_max_ms = v }
+}
+
+priv fn yaml_parse_basic_auth(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> BasicAuthConfig fails { ConfigError } {
+    yaml_check_allowed_keys(doc, map_id, section, ["username", "password", "password_file"])?
+    let ba: BasicAuthConfig = BasicAuthConfig {}
+    if yaml_str(doc, map_id, "username")? is .Some(v) { ba.username = v }
+    if yaml_str(doc, map_id, "password")? is .Some(v) { ba.password = v }
+    if yaml_str(doc, map_id, "password_file")? is .Some(v) { ba.password_file = v }
+    ba
+}
+
+priv fn yaml_parse_tls_config(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> TlsClientConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        ["ca_file", "cert_file", "key_file", "server_name", "insecure_skip_verify"],
+    )?
+    let tls: TlsClientConfig = TlsClientConfig.default()
+    if yaml_str(doc, map_id, "ca_file")? is .Some(v) { tls.ca_file = v }
+    if yaml_str(doc, map_id, "cert_file")? is .Some(v) { tls.cert_file = v }
+    if yaml_str(doc, map_id, "key_file")? is .Some(v) { tls.key_file = v }
+    if yaml_str(doc, map_id, "server_name")? is .Some(v) { tls.server_name = v }
+    if yaml_bool(doc, map_id, "insecure_skip_verify")? is .Some(v) { tls.insecure_skip_verify = v }
+    tls
+}
+
+priv fn yaml_parse_labels(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, str)> fails { ConfigError } {
+    let labels: Vec<(str, str)> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(map_id)
+    while cur_opt is .Some(key_raw) {
+        let .Some(val_raw) = doc.next_child(map_id, key_raw) else {
+            fail ConfigError { msg: "YAML labels mapping is missing a value" }
+        }
+        let next_opt: Option<yaml.NodeId> = doc.next_child(map_id, val_raw)
+        let key_id: yaml.NodeId = yaml_resolve(doc, key_raw, "labels key")?
+        let val_id: yaml.NodeId = yaml_resolve(doc, val_raw, "labels value")?
+        let k: str = yaml_scalar_as_str(doc, key_id, "labels key")?
+        let v: str = yaml_scalar_as_str(doc, val_id, "labels.$k")?
+        yaml_upsert_label(mut labels, k, v)
+        cur_opt = next_opt
+    }
+    yaml_sort_labels(mut labels)
+    labels
+}
+
+priv fn yaml_apply_sharding(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = yaml_opt_map(doc, root, "sharding")? else { return }
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        "sharding",
+        [
+            "mode",
+            "shard_id",
+            "total_shards",
+            "target_allocator_url",
+            "collector_id",
+            "refresh_interval",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "replica_id",
+            "replica_label",
+            "cluster",
+            "cluster_label",
+            "external_labels",
+        ],
+    )?
+    if yaml_str(doc, t, "mode")? is .Some(v) { cfg.sharding.mode = parse_sharding_mode(v)? }
+    if yaml_u64(doc, t, "shard_id")? is .Some(v) { cfg.sharding.shard_id = v }
+    if yaml_u64(doc, t, "total_shards")? is .Some(v) { cfg.sharding.total_shards = v }
+    if yaml_str(doc, t, "target_allocator_url")? is .Some(v) { cfg.sharding.target_allocator_url = v }
+    if yaml_str(doc, t, "collector_id")? is .Some(v) { cfg.sharding.collector_id = v }
+    if yaml_duration_ms(doc, t, "refresh_interval")? is .Some(v) { cfg.sharding.refresh_interval_ms = v }
+    if yaml_duration_ms(doc, t, "timeout")? is .Some(v) { cfg.sharding.timeout_ms = v }
+    if yaml_str(doc, t, "bearer_token")? is .Some(v) { cfg.sharding.bearer_token = v }
+    if yaml_str(doc, t, "bearer_token_file")? is .Some(v) { cfg.sharding.bearer_token_file = v }
+    if yaml_opt_map(doc, t, "basic_auth")? is .Some(ba_id) {
+        cfg.sharding.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "sharding.basic_auth")?)
+    }
+    if yaml_opt_map(doc, t, "tls_config")? is .Some(tls_id) {
+        cfg.sharding.tls_config = yaml_parse_tls_config(doc, tls_id, "sharding.tls_config")?
+    }
+    if yaml_bool(doc, t, "allow_private_ips")? is .Some(v) { cfg.sharding.allow_private_ips = v }
+    if yaml_str(doc, t, "replica_id")? is .Some(v) { cfg.sharding.replica_id = v }
+    if yaml_str(doc, t, "replica_label")? is .Some(v) { cfg.sharding.replica_label = v }
+    if yaml_str(doc, t, "cluster")? is .Some(v) { cfg.sharding.cluster = v }
+    if yaml_str(doc, t, "cluster_label")? is .Some(v) { cfg.sharding.cluster_label = v }
+    if yaml_opt_map(doc, t, "external_labels")? is .Some(ext_id) {
+        cfg.sharding.external_labels = yaml_parse_labels(doc, ext_id)?
+    }
+}
+
+priv fn yaml_parse_static_group(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> StaticTargetGroup fails { ConfigError } {
+    yaml_check_allowed_keys(doc, map_id, section, ["targets", "labels"])?
+    let group: StaticTargetGroup = StaticTargetGroup {}
+    if yaml_opt_seq(doc, map_id, "targets")? is .Some(seq_id) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "static_configs.targets[]")?
+            group.targets.push(yaml_scalar_as_str(doc, elem_id, "static_configs.targets[]")?)
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_map(doc, map_id, "labels")? is .Some(labels_id) {
+        group.labels = yaml_parse_labels(doc, labels_id)?
+    }
+    group
+}
+
+priv fn yaml_parse_str_seq(doc: yaml.Doc, seq_id: yaml.NodeId, ctx: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, ctx)?
+        out.push(yaml_scalar_as_str(doc, elem_id, ctx)?)
+        cur_opt = next_opt
+    }
+    out
+}
+
+/// Parses `regex` inside a relabel rule. Accepts plain YAML booleans (`"true"`/`"false"`) and
+/// integers converted to decimal strings so common Prometheus expressions like `regex: true`
+/// or `regex: 9090` do not fail type checking.
+priv fn yaml_relabel_regex(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> Option<str> fails { ConfigError } {
+    let .Some(vid) = yaml_get_resolved(doc, map_id, "regex")? else { return .None }
+    if doc.kind(vid) != .Scalar {
+        fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+    }
+    if doc.scalar_style(vid) == .Plain {
+        if doc.is_null(vid) {
+            fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+        }
+        if doc.as_bool(vid) is .Some(b) {
+            return .Some(if b { "true" } else { "false" })
+        }
+        if doc.as_u64(vid) is .Some(u) {
+            let s: str = ""
+            std.text.push_u64(mut s, u)
+            return .Some(s)
+        }
+        if doc.as_i64(vid) is .Some(n) {
+            let s: str = ""
+            std.text.push_i64(mut s, n)
+            return .Some(s)
+        }
+        if doc.as_f64(vid) is .Some(_) {
+            fail ConfigError { msg: "YAML option `$section.regex` must be a string, boolean, or integer" }
+        }
+    }
+    match doc.as_str(vid) {
+        .Some(s) => .Some(s),
+        .None => fail ConfigError { msg: "YAML option `$section.regex` must be a valid UTF-8 string" },
+    }
+}
+
+priv fn yaml_parse_relabel_rule(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> RelabelConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        ["source_labels", "separator", "target_label", "regex", "modulus", "replacement", "action"],
+    )?
+    let rule: RelabelConfig = RelabelConfig.default()
+    if yaml_opt_seq(doc, map_id, "source_labels")? is .Some(seq_id) {
+        rule.source_labels = yaml_parse_str_seq(doc, seq_id, "$section.source_labels[]")?
+    }
+    if yaml_str(doc, map_id, "separator")? is .Some(v) { rule.separator = v }
+    if yaml_str(doc, map_id, "target_label")? is .Some(v) { rule.target_label = v }
+    if yaml_relabel_regex(doc, map_id, section)? is .Some(v) { rule.regex = v }
+    if yaml_u64(doc, map_id, "modulus")? is .Some(v) { rule.modulus = v }
+    if yaml_str(doc, map_id, "replacement")? is .Some(v) { rule.replacement = v }
+    if yaml_str(doc, map_id, "action")? is .Some(v) { rule.action = parse_relabel_action(v)? }
+    rule
+}
+
+priv fn yaml_parse_file_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> FileSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(doc, map_id, section, ["files", "refresh_interval"])?
+    let fsd: FileSdConfig = FileSdConfig {}
+    if yaml_opt_seq(doc, map_id, "files")? is .Some(seq_id) {
+        fsd.files = yaml_parse_str_seq(doc, seq_id, "$section.files[]")?
+    }
+    if yaml_duration_ms(doc, map_id, "refresh_interval")? is .Some(v) { fsd.refresh_interval_ms = v }
+    fsd
+}
+
+priv fn yaml_parse_http_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> HttpSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        [
+            "url",
+            "refresh_interval",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "max_response_bytes",
+        ],
+    )?
+    let hsd: HttpSdConfig = HttpSdConfig {}
+    if yaml_str(doc, map_id, "url")? is .Some(v) { hsd.url = v }
+    if yaml_duration_ms(doc, map_id, "refresh_interval")? is .Some(v) { hsd.refresh_interval_ms = v }
+    if yaml_duration_ms(doc, map_id, "timeout")? is .Some(v) { hsd.timeout_ms = v }
+    if yaml_str(doc, map_id, "bearer_token")? is .Some(v) { hsd.bearer_token = v }
+    if yaml_str(doc, map_id, "bearer_token_file")? is .Some(v) { hsd.bearer_token_file = v }
+    if yaml_opt_map(doc, map_id, "basic_auth")? is .Some(ba_id) {
+        hsd.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "$section.basic_auth")?)
+    }
+    if yaml_opt_map(doc, map_id, "tls_config")? is .Some(tls_id) {
+        hsd.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_bool(doc, map_id, "allow_private_ips")? is .Some(v) { hsd.allow_private_ips = v }
+    if yaml_size_bytes(doc, map_id, "max_response_bytes")? is .Some(v) { hsd.max_response_bytes = v }
+    hsd
+}
+
+priv fn yaml_parse_k8s_sd(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> K8sSdConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        [
+            "role",
+            "api_server",
+            "namespaces",
+            "label_selector",
+            "field_selector",
+            "bearer_token",
+            "bearer_token_file",
+            "tls_config",
+            "watch_timeout_secs",
+            "resync_interval",
+            "allow_private_ips",
+        ],
+    )?
+    let ksd: K8sSdConfig = K8sSdConfig {}
+    if yaml_str(doc, map_id, "role")? is .Some(v) { ksd.role = parse_k8s_role(v)? }
+    if yaml_str(doc, map_id, "api_server")? is .Some(v) { ksd.api_server = v }
+    if yaml_get_resolved(doc, map_id, "namespaces")? is .Some(ns_id) {
+        if !doc.is_null(ns_id) {
+            if doc.kind(ns_id) == .Seq {
+                ksd.namespaces = yaml_parse_str_seq(doc, ns_id, "$section.namespaces[]")?
+            } else if doc.kind(ns_id) == .Map {
+                yaml_check_allowed_keys(doc, ns_id, "$section.namespaces", ["names"])?
+                if yaml_opt_seq(doc, ns_id, "names")? is .Some(names_seq) {
+                    ksd.namespaces = yaml_parse_str_seq(doc, names_seq, "$section.namespaces.names[]")?
+                }
+            } else {
+                fail ConfigError { msg: "YAML option `$section.namespaces` must be a sequence or a mapping with `names`" }
+            }
+        }
+    }
+    if yaml_str(doc, map_id, "label_selector")? is .Some(v) { ksd.label_selector = v }
+    if yaml_str(doc, map_id, "field_selector")? is .Some(v) { ksd.field_selector = v }
+    if yaml_str(doc, map_id, "bearer_token")? is .Some(v) { ksd.bearer_token = v }
+    if yaml_str(doc, map_id, "bearer_token_file")? is .Some(v) { ksd.bearer_token_file = v }
+    if yaml_opt_map(doc, map_id, "tls_config")? is .Some(tls_id) {
+        ksd.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_u64(doc, map_id, "watch_timeout_secs")? is .Some(v) { ksd.watch_timeout_secs = v }
+    if yaml_duration_ms(doc, map_id, "resync_interval")? is .Some(v) { ksd.resync_interval_ms = v }
+    if yaml_bool(doc, map_id, "allow_private_ips")? is .Some(v) { ksd.allow_private_ips = v }
+    ksd
+}
+
+priv fn yaml_parse_job(
+    doc: yaml.Doc,
+    map_id: yaml.NodeId,
+    section: str,
+    default_interval_ms: u64,
+    default_timeout_ms: u64,
+) -> ScrapeJobConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        map_id,
+        section,
+        [
+            "job_name",
+            "scrape_interval",
+            "scrape_timeout",
+            "metrics_path",
+            "scheme",
+            "honor_labels",
+            "honor_timestamps",
+            "body_size_limit",
+            "sample_limit",
+            "include_untyped_as_gauge",
+            "compression",
+            "bearer_token",
+            "bearer_token_file",
+            "allow_private_ips",
+            "basic_auth",
+            "tls_config",
+            "static_configs",
+            "file_sd_configs",
+            "http_sd_configs",
+            "kubernetes_sd_configs",
+            "relabel_configs",
+            "metric_relabel_configs",
+        ],
+    )?
+    let .Some(job_name) = yaml_str(doc, map_id, "job_name")? else {
+        fail ConfigError { msg: "$section is missing required `job_name`" }
+    }
+    let job: ScrapeJobConfig = ScrapeJobConfig.default(job_name)
+    job.scrape_interval_ms = default_interval_ms
+    job.scrape_timeout_ms = default_timeout_ms
+
+    let job_timeout_explicit: bool = false
+    if yaml_duration_ms(doc, map_id, "scrape_interval")? is .Some(v) { job.scrape_interval_ms = v }
+    if yaml_duration_ms(doc, map_id, "scrape_timeout")? is .Some(v) {
+        job.scrape_timeout_ms = v
+        job_timeout_explicit = true
+    }
+    if !job_timeout_explicit && job.scrape_timeout_ms > job.scrape_interval_ms {
+        job.scrape_timeout_ms = job.scrape_interval_ms
+    }
+    if yaml_str(doc, map_id, "metrics_path")? is .Some(v) { job.metrics_path = v }
+    if yaml_str(doc, map_id, "scheme")? is .Some(v) { job.scheme = v }
+    if yaml_bool(doc, map_id, "honor_labels")? is .Some(v) { job.honor_labels = v }
+    if yaml_bool(doc, map_id, "honor_timestamps")? is .Some(v) { job.honor_timestamps = v }
+    if yaml_size_bytes(doc, map_id, "body_size_limit")? is .Some(v) { job.body_size_limit = v }
+    if yaml_u64(doc, map_id, "sample_limit")? is .Some(v) { job.sample_limit = v }
+    if yaml_bool(doc, map_id, "include_untyped_as_gauge")? is .Some(v) { job.include_untyped_as_gauge = v }
+    if yaml_bool(doc, map_id, "compression")? is .Some(v) { job.compression = v }
+    if yaml_str(doc, map_id, "bearer_token")? is .Some(v) { job.bearer_token = v }
+    if yaml_str(doc, map_id, "bearer_token_file")? is .Some(v) { job.bearer_token_file = v }
+    if yaml_bool(doc, map_id, "allow_private_ips")? is .Some(v) { job.allow_private_ips = v }
+
+    if yaml_opt_map(doc, map_id, "basic_auth")? is .Some(ba_id) {
+        job.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "$section.basic_auth")?)
+    }
+    if yaml_opt_map(doc, map_id, "tls_config")? is .Some(tls_id) {
+        job.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_opt_seq(doc, map_id, "static_configs")? is .Some(sc_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(sc_seq)
+        let si: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(sc_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.static_configs[$si]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.static_configs[$si]` must be a mapping" }
+            }
+            job.static_configs.push(yaml_parse_static_group(doc, elem_id, "$section.static_configs[$si]")?)
+            si += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "file_sd_configs")? is .Some(fsd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(fsd_seq)
+        let fi: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(fsd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.file_sd_configs[$fi]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.file_sd_configs[$fi]` must be a mapping" }
+            }
+            job.file_sd_configs.push(yaml_parse_file_sd(doc, elem_id, "$section.file_sd_configs[$fi]")?)
+            fi += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "http_sd_configs")? is .Some(hsd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(hsd_seq)
+        let hi: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(hsd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.http_sd_configs[$hi]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.http_sd_configs[$hi]` must be a mapping" }
+            }
+            job.http_sd_configs.push(yaml_parse_http_sd(doc, elem_id, "$section.http_sd_configs[$hi]")?)
+            hi += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "kubernetes_sd_configs")? is .Some(ksd_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(ksd_seq)
+        let ki: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(ksd_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.kubernetes_sd_configs[$ki]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.kubernetes_sd_configs[$ki]` must be a mapping" }
+            }
+            job.kubernetes_sd_configs.push(yaml_parse_k8s_sd(doc, elem_id, "$section.kubernetes_sd_configs[$ki]")?)
+            ki += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "relabel_configs")? is .Some(rc_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(rc_seq)
+        let ri: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(rc_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.relabel_configs[$ri]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.relabel_configs[$ri]` must be a mapping" }
+            }
+            job.relabel_configs.push(yaml_parse_relabel_rule(doc, elem_id, "$section.relabel_configs[$ri]")?)
+            ri += 1u64
+            cur_opt = next_opt
+        }
+    }
+    if yaml_opt_seq(doc, map_id, "metric_relabel_configs")? is .Some(mrc_seq) {
+        let cur_opt: Option<yaml.NodeId> = doc.first_child(mrc_seq)
+        let mri: u64 = 0u64
+        while cur_opt is .Some(elem_raw) {
+            let next_opt: Option<yaml.NodeId> = doc.next_child(mrc_seq, elem_raw)
+            let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, "$section.metric_relabel_configs[$mri]")?
+            if doc.kind(elem_id) != .Map {
+                fail ConfigError { msg: "YAML option `$section.metric_relabel_configs[$mri]` must be a mapping" }
+            }
+            job.metric_relabel_configs.push(yaml_parse_relabel_rule(doc, elem_id, "$section.metric_relabel_configs[$mri]")?)
+            mri += 1u64
+            cur_opt = next_opt
+        }
+    }
+    job
+}
+
+priv fn yaml_apply_scrape_configs(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(seq_id) = yaml_opt_seq(doc, root, "scrape_configs")? else { return }
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    let ji: u64 = 0u64
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let section: str = "scrape_configs[$ji]"
+        let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, section)?
+        if doc.kind(elem_id) != .Map {
+            fail ConfigError { msg: "YAML option `$section` must be a mapping" }
+        }
+        let job: ScrapeJobConfig = yaml_parse_job(
+            doc,
+            elem_id,
+            section,
+            cfg.default_scrape_interval_ms,
+            cfg.default_scrape_timeout_ms,
+        )?
+        cfg.scrape_configs.push(job)
+        ji += 1u64
+        cur_opt = next_opt
+    }
+}
+
+priv fn yaml_parse_remote_write_dest(
+    doc: yaml.Doc,
+    t: yaml.NodeId,
+    section: str,
+) -> RemoteWriteDestConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        section,
+        [
+            "name",
+            "url",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "headers",
+            "queue_size",
+            "workers",
+            "batch_max_rows",
+            "batch_max_bytes",
+            "batch_flush_interval",
+            "retry_max_attempts",
+            "retry_initial",
+            "retry_max",
+        ],
+    )?
+    let rw: RemoteWriteDestConfig = RemoteWriteDestConfig.default()
+    if yaml_str(doc, t, "name")? is .Some(v) { rw.name = v }
+    if yaml_str(doc, t, "url")? is .Some(v) { rw.url = v }
+    if yaml_duration_ms(doc, t, "timeout")? is .Some(v) { rw.timeout_ms = v }
+    if yaml_str(doc, t, "bearer_token")? is .Some(v) { rw.bearer_token = v }
+    if yaml_str(doc, t, "bearer_token_file")? is .Some(v) { rw.bearer_token_file = v }
+    if yaml_opt_map(doc, t, "basic_auth")? is .Some(ba_id) {
+        rw.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "$section.basic_auth")?)
+    }
+    if yaml_opt_map(doc, t, "tls_config")? is .Some(tls_id) {
+        rw.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_bool(doc, t, "allow_private_ips")? is .Some(v) { rw.allow_private_ips = v }
+    if yaml_opt_map(doc, t, "headers")? is .Some(hdr_id) {
+        rw.headers = yaml_parse_labels(doc, hdr_id)?
+    }
+    if yaml_u64(doc, t, "queue_size")? is .Some(v) { rw.queue_size = v }
+    if yaml_u64(doc, t, "workers")? is .Some(v) { rw.workers = v }
+    if yaml_u64(doc, t, "batch_max_rows")? is .Some(v) { rw.batch_max_rows = v }
+    if yaml_size_bytes(doc, t, "batch_max_bytes")? is .Some(v) { rw.batch_max_bytes = v }
+    if yaml_duration_ms(doc, t, "batch_flush_interval")? is .Some(v) { rw.batch_flush_ms = v }
+    if yaml_u64(doc, t, "retry_max_attempts")? is .Some(v) { rw.retry_max_attempts = v }
+    if yaml_duration_ms(doc, t, "retry_initial")? is .Some(v) { rw.retry_initial_ms = v }
+    if yaml_duration_ms(doc, t, "retry_max")? is .Some(v) { rw.retry_max_ms = v }
+    rw
+}
+
+priv fn yaml_apply_remote_write(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(seq_id) = yaml_opt_seq(doc, root, "remote_write")? else { return }
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    let i: u64 = 0u64
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let section: str = "remote_write[$i]"
+        let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, section)?
+        if doc.kind(elem_id) != .Map {
+            fail ConfigError { msg: "YAML option `$section` must be a mapping" }
+        }
+        cfg.remote_write.push(yaml_parse_remote_write_dest(doc, elem_id, section)?)
+        i += 1u64
+        cur_opt = next_opt
+    }
+}
+
+/// Parses a Prometheus-style YAML configuration document into a validated `ScraperConfig`.
+pub fn parse_config_yaml(input: str) -> ScraperConfig fails { ConfigError } {
+    let doc: yaml.Doc = try { yaml.parse(input)? } catch {
+        yaml.Error { kind: _, line, col, offset: _, msg } => fail ConfigError {
+            msg: "invalid YAML at line $line, column $col: $msg",
+        },
+    }
+    let cfg: ScraperConfig = ScraperConfig.default()
+    if doc.root_id() is .Some(root_raw) {
+        let root: yaml.NodeId = yaml_resolve(doc, root_raw, "root")?
+        if !doc.is_null(root) {
+            if doc.kind(root) != .Map {
+                fail ConfigError { msg: "YAML config root must be a mapping" }
+            }
+            yaml_check_allowed_keys(doc, root, "root", ["global", "clickhouse", "remote_write", "sharding", "scrape_configs"])?
+            yaml_apply_global(doc, root, mut cfg)?
+            yaml_apply_clickhouse(doc, root, mut cfg)?
+            yaml_apply_remote_write(doc, root, mut cfg)?
+            yaml_apply_sharding(doc, root, mut cfg)?
+            yaml_apply_scrape_configs(doc, root, mut cfg)?
+        }
+    }
+    validate_scraper_config(cfg)?
+    cfg
+}
+
+priv fn yaml_ends_with_ascii_ci(s: str, suffix: str) -> bool {
+    let sb: [u8] = s
+    let xb: [u8] = suffix
+    if sb.len < xb.len { return false }
+    let off: u64 = sb.len - xb.len
+    let i: u64 = 0u64
+    while i < xb.len {
+        let ca: u8 = sb[off + i]
+        let cb: u8 = xb[i]
+        if ca >= 65u8 && ca <= 90u8 { ca += 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb += 32u8 }
+        if ca != cb { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Reads a configuration file from `path`, selects YAML or TOML parsing from `format_override`
+/// or the file extension (defaulting to YAML for unknown extensions), and returns a validated
+/// `ScraperConfig`.
+pub fn load_config_file(path: str, format_override: str) -> ScraperConfig needs { std.sys.Fs } fails { ConfigError } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind: _, path: _ } => fail ConfigError { msg: "failed to read config file `$path`" },
+    }
+    let text: str = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { at: _ } => fail ConfigError { msg: "config file `$path` is not valid UTF-8" },
+    }
+    let fmt: str = format_override.trim()
+    if !fmt.is_empty() {
+        if std.text.eq_ignore_ascii_case(fmt, "yaml") || std.text.eq_ignore_ascii_case(fmt, "yml") {
+            return parse_config_yaml(text)?
+        }
+        if std.text.eq_ignore_ascii_case(fmt, "toml") {
+            return parse_config_toml(text)?
+        }
+        fail ConfigError { msg: "unsupported config format `$format_override` (expected yaml, yml, or toml)" }
+    }
+    if yaml_ends_with_ascii_ci(path, ".toml") {
+        return parse_config_toml(text)?
+    }
+    if yaml_ends_with_ascii_ci(path, ".yaml") || yaml_ends_with_ascii_ci(path, ".yml") {
+        return parse_config_yaml(text)?
+    }
+    parse_config_yaml(text)?
+}

@@ -1,0 +1,327 @@
+/// Isolation, recovery, and fast-path tests for bounded multi-destination fan-out.
+namespace bs_pipeline
+
+priv fn fanout_make_header(
+    mut b: bs_core.TypedMetricBatch,
+    metric_name: str,
+    service_name: str,
+    time_ns: i64,
+) -> bs_core.RowHeaderIds {
+    let m_id: u32 = b.strings.intern(metric_name)
+    let s_id: u32 = b.strings.intern(service_name)
+    let i_id: u32 = b.strings.intern("inst-1")
+    let d_id: u32 = b.strings.intern("fanout test metric")
+    let u_id: u32 = b.strings.intern("1")
+    bs_core.RowHeaderIds {
+        metric_name_id: m_id,
+        service_name_id: s_id,
+        instance_id: i_id,
+        description_id: d_id,
+        unit_id: u_id,
+        start_time_ns: 0i64,
+        time_ns,
+        flags: bs_core.FLAG_NONE,
+    }
+}
+
+/// Builds a 3-row typed `TypedMetricBatch` (1 gauge + 1 sum + 1 histogram).
+priv fn fanout_three_row_batch(seq: u64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let ts: i64 = (seq * 1_000_000i64.to_u64()).to_i64()
+    let ak_id: u32 = b.strings.intern("env")
+    let av_id: u32 = b.strings.intern("test")
+    let rk_id: u32 = b.strings.intern("service.name")
+    let rv_id: u32 = b.strings.intern("fanout-svc")
+
+    let g_hdr: bs_core.RowHeaderIds = fanout_make_header(mut b, "fanout_gauge", "fanout-svc", ts)
+    b.push_gauge_ids(g_hdr, seq.to_f64(), [ak_id], [av_id], [rk_id], [rv_id], 0u64)
+
+    let s_hdr: bs_core.RowHeaderIds = fanout_make_header(mut b, "fanout_sum", "fanout-svc", ts)
+    b.push_sum_ids(
+        s_hdr,
+        (seq + 1u64).to_f64(),
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [ak_id],
+        [av_id],
+        [rk_id],
+        [rv_id],
+        0u64,
+    )
+
+    let h_hdr: bs_core.RowHeaderIds = fanout_make_header(mut b, "fanout_hist", "fanout-svc", ts)
+    b.push_histogram_ids(
+        h_hdr,
+        seq + 2u64,
+        seq.to_f64(),
+        [1u64, 2u64],
+        [0.5f64],
+        0.0f64,
+        1.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [ak_id],
+        [av_id],
+        [rk_id],
+        [rv_id],
+        0u64,
+    )
+    b
+}
+
+priv fn fanout_close_dests(move dests: Vec<DestSink>) {
+    dests.drain_with { move d => d.close() }
+}
+
+test "fanout single-destination zero-clone fast path handles empty, open, full, and closed" {
+    let ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(1u64)
+    let dest: DestSink = DestSink {
+        name: "clickhouse",
+        sink: ch.sink(),
+    }
+    let shared_dest: DestSink = dest.share()
+    let dests: Vec<DestSink> = []
+    dests.push(move dest)
+    let shared_dests: Vec<DestSink> = []
+    shared_dests.push(move shared_dest)
+    let pm: PipelineMetrics = PipelineMetrics.new(1u64)
+
+    // Empty destination slice is a no-op.
+    let empty_dests: Vec<DestSink> = []
+    let no_dest_res: FanOutResult = fanout_metric_batch(
+        empty_dests.view_of(),
+        move fanout_three_row_batch(0u64),
+        pm,
+    )
+    assert no_dest_res == FanOutResult { delivered_dests: 0u64, dropped_dests: 0u64, rows: 0u64 }
+    fanout_close_dests(move empty_dests)
+
+    // Empty batch is a no-op.
+    let empty_batch_res: FanOutResult = fanout_metric_batch(
+        dests.view_of(),
+        move bs_core.TypedMetricBatch.new(),
+        pm,
+    )
+    assert empty_batch_res == FanOutResult { delivered_dests: 0u64, dropped_dests: 0u64, rows: 0u64 }
+    assert ch.len() == 0u64
+
+    // Open single destination delivers without cloning and increments queue_size.
+    let ok_res: FanOutResult = fanout_metric_batch(
+        dests.view_of(),
+        move fanout_three_row_batch(1u64),
+        pm,
+    )
+    assert ok_res == FanOutResult { delivered_dests: 1u64, dropped_dests: 0u64, rows: 3u64 }
+    assert ch.len() == 1u64
+    let after_open: str = pm.export_prometheus()
+    assert after_open.contains("bloodstream_queue_size 1")
+
+    // Full channel drops and records per-destination + aggregate drop counts.
+    let full_res: FanOutResult = fanout_metric_batch(
+        shared_dests.view_of(),
+        move fanout_three_row_batch(2u64),
+        pm,
+    )
+    assert full_res == FanOutResult { delivered_dests: 0u64, dropped_dests: 1u64, rows: 3u64 }
+
+    // Closed channel drops and records per-destination + aggregate drop counts.
+    ch.close()
+    let closed_res: FanOutResult = fanout_metric_batch(
+        dests.view_of(),
+        move fanout_three_row_batch(3u64),
+        pm,
+    )
+    assert closed_res == FanOutResult { delivered_dests: 0u64, dropped_dests: 1u64, rows: 3u64 }
+
+    let prom: str = pm.export_prometheus()
+    assert prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 6")
+    assert prom.contains("bloodstream_dropped_samples_total 6")
+
+    fanout_close_dests(move shared_dests)
+    fanout_close_dests(move dests)
+    let drained: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch)
+    assert drained.len() == 1u64
+    assert drained[0u64].total_rows() == 3u64
+    assert drained[0u64].gauges.values[0u64] == 1.0f64
+    assert drained[0u64].sums.values[0u64] == 2.0f64
+    assert drained[0u64].histograms.counts[0u64] == 3u64
+    pm.close()
+}
+
+test "fanout isolates slow stalled destination during sustained outage" {
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let dests: Vec<DestSink> = []
+    dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
+    dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
+    let pm: PipelineMetrics = PipelineMetrics.new(2u64)
+
+    let b_batches: u64 = 0u64
+    let b_rows: u64 = 0u64
+    let seq: u64 = 0u64
+    while seq < 50u64 {
+        let res: FanOutResult = fanout_metric_batch(
+            dests.view_of(),
+            move fanout_three_row_batch(seq),
+            pm,
+        )
+        assert res.rows == 3u64
+        if seq < 2u64 {
+            assert res.delivered_dests == 2u64
+            assert res.dropped_dests == 0u64
+        } else {
+            assert res.delivered_dests == 1u64
+            assert res.dropped_dests == 1u64
+        }
+        // Dest B is actively drained; Dest A is NOT drained.
+        match ch_b.try_recv() {
+            .Ok(got) => {
+                assert got.total_rows() == 3u64
+                assert got.gauges.values[0u64] == seq.to_f64()
+                b_batches += 1u64
+                b_rows += got.total_rows()
+            },
+            .Err(_) => assert false,
+        }
+        seq += 1u64
+    }
+
+    assert b_batches == 50u64
+    assert b_rows == 150u64
+    assert ch_a.len() == 2u64
+    assert ch_b.len() == 0u64
+
+    let prom: str = pm.export_prometheus()
+    assert prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 144")
+    assert prom.contains("bloodstream_dropped_samples_total 144")
+    assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
+
+    fanout_close_dests(move dests)
+    let drained_a: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let drained_b: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
+    assert drained_a.len() == 2u64
+    assert drained_a[0u64].total_rows() + drained_a[1u64].total_rows() == 6u64
+    assert drained_a[0u64].gauges.values[0u64] == 0.0f64
+    assert drained_a[1u64].gauges.values[0u64] == 1.0f64
+    assert drained_b.is_empty()
+    pm.close()
+}
+
+test "fanout recovers cleanly after draining stalled destination" {
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let dests: Vec<DestSink> = []
+    dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
+    dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
+    let pm: PipelineMetrics = PipelineMetrics.new(2u64)
+
+    // Induce outage: fill Dest A (cap 2) and drop 4 batches (12 rows).
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let _ = fanout_metric_batch(dests.view_of(), move fanout_three_row_batch(i), pm)
+        match ch_b.try_recv() {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        i += 1u64
+    }
+    assert ch_a.len() == 2u64
+    let mid_prom: str = pm.export_prometheus()
+    assert mid_prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 12")
+
+    // Drain Dest A's 2 buffered batches to simulate recovery.
+    let d0: Result<bs_core.TypedMetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
+    match move d0 {
+        .Ok(b) => assert b.gauges.values[0u64] == 0.0f64,
+        .Err(_) => assert false,
+    }
+    let d1: Result<bs_core.TypedMetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
+    match move d1 {
+        .Ok(b) => assert b.gauges.values[0u64] == 1.0f64,
+        .Err(_) => assert false,
+    }
+    assert ch_a.len() == 0u64
+
+    // Fan out 5 more batches; both destinations receive all 5 with 0 additional drops.
+    let j: u64 = 0u64
+    while j < 5u64 {
+        let seq: u64 = 100u64 + j
+        let res: FanOutResult = fanout_metric_batch(
+            dests.view_of(),
+            move fanout_three_row_batch(seq),
+            pm,
+        )
+        assert res == FanOutResult { delivered_dests: 2u64, dropped_dests: 0u64, rows: 3u64 }
+        match ch_a.try_recv() {
+            .Ok(got_a) => {
+                assert got_a.total_rows() == 3u64
+                assert got_a.gauges.values[0u64] == seq.to_f64()
+            },
+            .Err(_) => assert false,
+        }
+        match ch_b.try_recv() {
+            .Ok(got_b) => {
+                assert got_b.total_rows() == 3u64
+                assert got_b.gauges.values[0u64] == seq.to_f64()
+            },
+            .Err(_) => assert false,
+        }
+        j += 1u64
+    }
+
+    let final_prom: str = pm.export_prometheus()
+    assert final_prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 12")
+    assert final_prom.contains("bloodstream_dropped_samples_total 12")
+    assert !final_prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
+
+    fanout_close_dests(move dests)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
+    pm.close()
+}
+
+test "fanout isolates closed destination without stalling healthy destination" {
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let dests: Vec<DestSink> = []
+    dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
+    dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
+    let pm: PipelineMetrics = PipelineMetrics.new(2u64)
+
+    // Close Dest A while Dest B stays open.
+    ch_a.close()
+
+    let b_batches: u64 = 0u64
+    let b_rows: u64 = 0u64
+    let seq: u64 = 0u64
+    while seq < 10u64 {
+        let res: FanOutResult = fanout_metric_batch(
+            dests.view_of(),
+            move fanout_three_row_batch(seq),
+            pm,
+        )
+        assert res == FanOutResult { delivered_dests: 1u64, dropped_dests: 1u64, rows: 3u64 }
+        match ch_b.try_recv() {
+            .Ok(got) => {
+                assert got.total_rows() == 3u64
+                assert got.gauges.values[0u64] == seq.to_f64()
+                b_batches += 1u64
+                b_rows += got.total_rows()
+            },
+            .Err(_) => assert false,
+        }
+        seq += 1u64
+    }
+
+    assert b_batches == 10u64
+    assert b_rows == 30u64
+
+    let prom: str = pm.export_prometheus()
+    assert prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 30")
+    assert prom.contains("bloodstream_dropped_samples_total 30")
+    assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
+
+    fanout_close_dests(move dests)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
+    pm.close()
+}

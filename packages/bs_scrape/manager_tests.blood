@@ -1,0 +1,1074 @@
+/// Tests for Milestone 3 `TargetPoolManager` reconciliation, scheduling, churn, and staleness.
+namespace bs_scrape
+
+priv fn mgrt_make_target(
+    job_name: str,
+    instance: str,
+    url: str,
+    interval_ms: u64,
+    labels: Vec<(str, str)>,
+) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        url: url.clone()
+        labels: labels.clone()
+        scrape_interval_ms: interval_ms
+        scrape_timeout_ms: if interval_ms > 1_000u64 { 1_000u64 } else { interval_ms }
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: DEFAULT_BODY_SIZE_LIMIT
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn mgrt_make_pod_body(g_val: str, c_val: str, h_count: str, h_sum: str) -> str {
+    let body: str = "# TYPE g1 gauge\n"
+    body.push("g1 ")
+    body.push(g_val)
+    body.push("\n")
+    body.push("# TYPE c1 counter\n")
+    body.push("c1 ")
+    body.push(c_val)
+    body.push("\n")
+    body.push("# TYPE h1 histogram\n")
+    body.push("h1_bucket{le=\"1.0\"} ")
+    body.push(h_count)
+    body.push("\n")
+    body.push("h1_bucket{le=\"+Inf\"} ")
+    body.push(h_count)
+    body.push("\n")
+    body.push("h1_sum ")
+    body.push(h_sum)
+    body.push("\n")
+    body.push("h1_count ")
+    body.push(h_count)
+    body.push("\n")
+    body
+}
+
+priv fn mgrt_find_dispatched_by_url(items: Vec<DispatchedScrape>, url: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].target.url == url {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mgrt_find_status_by_instance(statuses: Vec<TargetStatus>, inst: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < statuses.len() {
+        if statuses[i].instance == inst {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mgrt_has_stale_gauge(
+    batch: bs_core.TypedMetricBatch,
+    name: str,
+    inst: str,
+    expected_ts: i64,
+) -> bool {
+    let i: u64 = 0u64
+    while i < batch.gauges.common.rows {
+        let gname: str = batch.strings.get_str(batch.gauges.common.metric_name_ids[i])
+        let ginst: str = batch.strings.get_str(batch.gauges.common.instance_ids[i])
+        if gname == name && ginst == inst {
+            return batch.gauges.common.flags[i] == bs_core.FLAG_NO_RECORDED_VALUE
+                && bs_core.is_stale_nan(batch.gauges.values[i])
+                && batch.gauges.common.time_ns[i] == expected_ts
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn mgrt_take_dispatched(mut items: Vec<DispatchedScrape>, target_url: str) -> DispatchedScrape fails { std.NotFound } {
+    let idx: u64 = mgrt_find_dispatched_by_url(items, target_url) ?? 999u64
+    assert idx < items.len()
+    items.swap_remove(idx)?
+}
+
+test "manager basic lifecycle schedules deterministically, records health, and redacts /targets JSON" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 2u64)
+    assert mgr.active_target_count() == 0u64
+    assert mgr.in_flight_count() == 0u64
+    assert mgr.dropped_targets_total() == 0u64
+    assert mgr.next_sleep_ms(0u64, 5_000u64) == 5_000u64
+
+    let job: ScrapeJobConfig = ScrapeJobConfig {
+        job_name: "api"
+        scrape_interval_ms: 10_000u64
+        scrape_timeout_ms: 5_000u64
+        metrics_path: "/metrics?secret=token123"
+        ..ScrapeJobConfig.default("api")
+    }
+    let groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "static"
+            targets: ["10.0.0.1:8080", "10.0.0.2:8080"]
+            labels: [("env", "prod")]
+        },
+    ]
+
+    let res: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "static",
+        groups.view_of(),
+        CompiledRelabelSet.empty(),
+        0u64,
+        1_000_000_000i64,
+    )
+    assert res.added == 2u64
+    assert res.kept == 0u64
+    assert res.removed == 0u64
+    assert res.pending_removed == 0u64
+    assert res.invalid_targets == 0u64
+    assert !res.limit_exceeded
+    assert res.errors.is_empty()
+    assert res.stale_markers == 0u64
+    assert mgr.active_target_count() == 2u64
+
+    // Deterministic phase offsets must be strictly within [0, interval_ms).
+    let off1: u64 = target_phase_offset_ms(
+        "api",
+        "10.0.0.1:8080",
+        "http://10.0.0.1:8080/metrics?secret=token123",
+        10_000u64,
+    )
+    let off2: u64 = target_phase_offset_ms(
+        "api",
+        "10.0.0.2:8080",
+        "http://10.0.0.2:8080/metrics?secret=token123",
+        10_000u64,
+    )
+    let earliest_ms: u64 = if off1 < off2 { off1 } else { off2 }
+    assert mgr.next_sleep_ms(0u64, 30_000u64) == earliest_ms
+
+    // Advance to the exact earliest due timestamp.
+    let first_now_ns: u64 = earliest_ms * 1_000_000u64
+    assert mgr.next_sleep_ms(first_now_ns, 30_000u64) == 0u64
+
+    // Advance past both offsets to dispatch both targets together.
+    let all_due_ns: u64 = 10_000u64 * 1_000_000u64
+    let dispatched: Vec<DispatchedScrape> = mgr.dispatch_due(all_due_ns)
+    assert dispatched.len() == 2u64
+    assert mgr.in_flight_count() == 2u64
+    assert dispatched[0].target_id != dispatched[1].target_id
+    assert dispatched[0].job_idx == 0u64
+    assert dispatched[1].job_idx == 0u64
+
+    // While at max_concurrent, next_sleep_ms returns max_poll_ms and dispatch_due returns empty.
+    assert mgr.next_sleep_ms(all_due_ns, 500u64) == 500u64
+    assert mgr.dispatch_due(all_due_ns).is_empty()
+
+    let d0: DispatchedScrape = dispatched.pop()?
+    let d1: DispatchedScrape = dispatched.pop()?
+    let d0_inst: str = d0.target.instance.clone()
+    let d1_inst: str = d1.target.instance.clone()
+
+    let ok_stats: ScrapeStats = ScrapeStats {
+        samples_scraped: 12u64
+        samples_emitted: 10u64
+        unsupported_summary: 2u64
+        ..ScrapeStats.empty()
+    }
+    let stale0: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+        d0.target_id,
+        move d0.state,
+        true,
+        2_000_000_000i64,
+        0.042f64,
+        ok_stats,
+        "",
+    )
+    assert stale0 is .None
+    assert mgr.in_flight_count() == 1u64
+
+    let stale1: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+        d1.target_id,
+        move d1.state,
+        false,
+        2_500_000_000i64,
+        0.125f64,
+        ScrapeStats.empty(),
+        "connection refused",
+    )
+    assert stale1 is .None
+    assert mgr.in_flight_count() == 0u64
+
+    let statuses: Vec<TargetStatus> = mgr.snapshot_statuses()
+    assert statuses.len() == 2u64
+    let i0: u64 = mgrt_find_status_by_instance(statuses, d0_inst) ?? 999u64
+    let i1: u64 = mgrt_find_status_by_instance(statuses, d1_inst) ?? 999u64
+    assert statuses[i0].health == TargetHealth.Up
+    assert statuses[i0].last_samples_scraped == 12u64
+    assert statuses[i0].last_samples_emitted == 10u64
+    assert statuses[i0].last_unsupported_samples == 2u64
+    assert statuses[i0].last_error == ""
+    assert statuses[i1].health == TargetHealth.Down
+    assert statuses[i1].last_samples_scraped == 0u64
+    assert statuses[i1].last_error == "connection refused"
+
+    // Query parameter secrets must be redacted in /targets JSON, and droppedTargetsCount present.
+    let json: str = mgr.render_targets_json()
+    assert json.contains("\"status\":\"success\"")
+    assert json.contains("\"activeTargets\":[")
+    assert json.contains("\"droppedTargetsCount\":0")
+    assert json.contains("\"health\":\"up\"")
+    assert json.contains("\"health\":\"down\"")
+    assert json.contains("connection refused")
+    assert !json.contains("secret=token123")
+    assert json.contains("http://10.0.0.1:8080/metrics")
+    assert json.contains("http://10.0.0.2:8080/metrics")
+}
+
+test "manager merges multiple SD sources per job and tracks relabel drops safely" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 8u64)
+    let job: ScrapeJobConfig = ScrapeJobConfig {
+        job_name: "svc"
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 5_000u64
+        ..ScrapeJobConfig.default("svc")
+    }
+    let relabel_rules: Vec<RelabelConfig> = [
+        RelabelConfig {
+            source_labels: ["role"]
+            regex: "canary"
+            action: RelabelAction.Drop
+        },
+    ]
+    let relabel_set: CompiledRelabelSet = match (try CompiledRelabelSet.compile(relabel_rules.view_of())) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    // Source 1: static
+    let static_groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "static"
+            targets: ["10.1.0.1:9100"]
+            labels: [("src", "static")]
+        },
+    ]
+    let r1: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "static",
+        static_groups.view_of(),
+        relabel_set,
+        0u64,
+        1_000_000_000i64,
+    )
+    assert r1.added == 1u64
+    assert r1.dropped_by_relabel == 0u64
+    assert r1.invalid_targets == 0u64
+    assert mgr.active_target_count() == 1u64
+
+    // Source 2: file:0 adds one active target and one relabel-dropped target.
+    let file_groups_1: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.1.0.2:9100"]
+            labels: [("src", "file"), ("role", "prod")]
+        },
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.1.0.99:9100"]
+            labels: [("src", "file"), ("role", "canary")]
+        },
+    ]
+    let r2: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "file:0",
+        file_groups_1.view_of(),
+        relabel_set,
+        0u64,
+        2_000_000_000i64,
+    )
+    assert r2.added == 1u64
+    assert r2.kept == 1u64
+    assert r2.removed == 0u64
+    assert r2.dropped_by_relabel == 1u64
+    assert r2.invalid_targets == 0u64
+    assert mgr.active_target_count() == 2u64
+    assert mgr.dropped_targets_total() == 1u64
+
+    // Updating file:0 replaces ONLY file:0 targets; static target stays untouched.
+    let file_groups_2: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.1.0.3:9100"]
+            labels: [("src", "file"), ("role", "prod")]
+        },
+    ]
+    let r3: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "file:0",
+        file_groups_2.view_of(),
+        relabel_set,
+        0u64,
+        3_000_000_000i64,
+    )
+    assert r3.added == 1u64
+    assert r3.kept == 1u64
+    assert r3.removed == 1u64
+    assert r3.dropped_by_relabel == 0u64
+    assert r3.invalid_targets == 0u64
+    assert mgr.active_target_count() == 2u64
+    assert mgr.dropped_targets_total() == 0u64
+
+    let json: str = mgr.render_targets_json()
+    assert json.contains("10.1.0.1:9100")
+    assert json.contains("10.1.0.3:9100")
+    assert !json.contains("10.1.0.2:9100")
+    assert !json.contains("10.1.0.99:9100")
+    assert json.contains("\"droppedTargetsCount\":0")
+
+    // H1: Invalid relabel output on one target skips bad targets and still applies valid siblings.
+    let bad_scheme_rules: Vec<RelabelConfig> = [
+        RelabelConfig {
+            source_labels: ["role"]
+            regex: "bad"
+            target_label: "__scheme__"
+            replacement: "ftp"
+            action: RelabelAction.Replace
+        },
+    ]
+    let bad_relabel: CompiledRelabelSet = match (try CompiledRelabelSet.compile(bad_scheme_rules.view_of())) {
+        .Ok(v) => move v,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let mixed_groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.1.0.4:9100"]
+            labels: [("role", "bad")]
+        },
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.1.0.5:9100"]
+            labels: [("role", "good")]
+        },
+    ]
+    let mixed_res: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "file:0",
+        mixed_groups.view_of(),
+        bad_relabel,
+        0u64,
+        4_000_000_000i64,
+    )
+    assert !mixed_res.limit_exceeded
+    assert mixed_res.invalid_targets == 1u64
+    assert mixed_res.errors.len() == 1u64
+    assert mixed_res.added == 1u64
+    assert mixed_res.removed == 1u64
+    assert mixed_res.kept == 1u64
+    assert mgr.active_target_count() == 2u64
+    let json_after_mixed: str = mgr.render_targets_json()
+    assert json_after_mixed.contains("10.1.0.1:9100")
+    assert json_after_mixed.contains("10.1.0.5:9100")
+    assert !json_after_mixed.contains("10.1.0.4:9100")
+    assert !json_after_mixed.contains("10.1.0.3:9100")
+}
+
+test "manager churn removes idle Pod B with exact stale markers and preserves Pod A counter start_time_ns" {
+    let pod_a_url: str = "http://10.0.0.1:9100/pod-a"
+    let pod_b_url: str = "http://10.0.0.2:9100/pod-b"
+    let pod_c_url: str = "http://10.0.0.3:9100/pod-c"
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(23u64)
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/pod-a" },
+            200u16,
+            mgrt_make_pod_body("1.5", "10", "5", "2.5"),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/pod-b" },
+            200u16,
+            mgrt_make_pod_body("3.5", "20", "7", "4.5"),
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        // Advance test clock past Unix epoch 0 so initial start_time_ns is non-zero.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000i64 })
+        let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+        let ws: WorkerScratch = WorkerScratch.new()
+        let empty_relabel: CompiledRelabelSet = CompiledRelabelSet.empty()
+
+        let pod_a: ScrapeTarget = mgrt_make_target(
+            "pods",
+            "pod-a:9100",
+            pod_a_url,
+            5_000u64,
+            [("job", "pods"), ("instance", "pod-a:9100")],
+        )
+        let pod_b: ScrapeTarget = mgrt_make_target(
+            "pods",
+            "pod-b:9100",
+            pod_b_url,
+            5_000u64,
+            [("job", "pods"), ("instance", "pod-b:9100")],
+        )
+        let pod_c: ScrapeTarget = mgrt_make_target(
+            "pods",
+            "pod-c:9100",
+            pod_c_url,
+            5_000u64,
+            [("job", "pods"), ("instance", "pod-c:9100")],
+        )
+
+        let init_res: ReconcileResult = mgr.reconcile_job_targets(
+            0u64,
+            "pods",
+            [pod_a.clone(), pod_b],
+            0u64,
+            0u64,
+            std.sys.Clock.wall().ns,
+        )
+        assert init_res.added == 2u64
+
+        // Dispatch and scrape both Pod A and Pod B so each tracks g1, c1, and h1.
+        let t1_mono: u64 = 5_000u64 * 1_000_000u64
+        let t1_wall: i64 = std.sys.Clock.wall().ns
+        let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t1_mono)
+        assert d1.len() == 2u64
+
+        let disp_a1: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_a_url)?
+        let disp_b1: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_b_url)?
+
+        let out_a1: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp_a1.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp_a1.state,
+        )
+        assert out_a1.up
+        assert out_a1.batch.sums.common.rows == 1u64
+        let pod_a_start_ns: i64 = out_a1.batch.sums.common.start_time_ns[0u64]
+        assert pod_a_start_ns == t1_wall
+        assert disp_a1.state.active_count() == 3u64
+        assert mgr.complete_scrape(
+            disp_a1.target_id,
+            move disp_a1.state,
+            out_a1.up,
+            t1_wall,
+            out_a1.duration_sec,
+            out_a1.stats,
+            "",
+        ) is .None
+
+        let out_b1: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp_b1.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp_b1.state,
+        )
+        assert out_b1.up
+        assert disp_b1.state.active_count() == 3u64
+        assert mgr.complete_scrape(
+            disp_b1.target_id,
+            move disp_b1.state,
+            out_b1.up,
+            t1_wall,
+            out_b1.duration_sec,
+            out_b1.stats,
+            "",
+        ) is .None
+
+        // Advance clock and churn pool: keep Pod A, remove idle Pod B, add Pod C.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let t2_wall: i64 = std.sys.Clock.wall().ns
+        assert t2_wall > t1_wall
+
+        let churn_res: ReconcileResult = mgr.reconcile_job_targets(
+            0u64,
+            "pods",
+            [pod_a, pod_c],
+            0u64,
+            t1_mono,
+            t2_wall,
+        )
+        assert churn_res.kept == 1u64
+        assert churn_res.removed == 1u64
+        assert churn_res.added == 1u64
+        assert churn_res.pending_removed == 0u64
+        assert churn_res.stale_markers == 7u64
+        assert mgr.active_target_count() == 2u64
+
+        // Verify stale markers for Pod B's gauge, counter, histogram, and 4 synthetic gauges.
+        assert churn_res.stale_batch.gauges.common.rows == 5u64
+        assert mgrt_has_stale_gauge(churn_res.stale_batch, "g1", "pod-b:9100", t2_wall)
+        assert mgrt_has_stale_gauge(churn_res.stale_batch, "up", "pod-b:9100", t2_wall)
+        assert mgrt_has_stale_gauge(churn_res.stale_batch, "scrape_duration_seconds", "pod-b:9100", t2_wall)
+        assert mgrt_has_stale_gauge(churn_res.stale_batch, "scrape_samples_scraped", "pod-b:9100", t2_wall)
+        assert mgrt_has_stale_gauge(churn_res.stale_batch, "scrape_samples_post_metric_relabeling", "pod-b:9100", t2_wall)
+
+        assert churn_res.stale_batch.sums.common.rows == 1u64
+        assert churn_res.stale_batch.strings.get_str(
+            churn_res.stale_batch.sums.common.metric_name_ids[0u64],
+        ) == "c1"
+        assert churn_res.stale_batch.strings.get_str(
+            churn_res.stale_batch.sums.common.instance_ids[0u64],
+        ) == "pod-b:9100"
+        assert churn_res.stale_batch.sums.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(churn_res.stale_batch.sums.values[0u64])
+        assert churn_res.stale_batch.sums.common.time_ns[0u64] == t2_wall
+
+        assert churn_res.stale_batch.histograms.common.rows == 1u64
+        assert churn_res.stale_batch.strings.get_str(
+            churn_res.stale_batch.histograms.common.metric_name_ids[0u64],
+        ) == "h1"
+        assert churn_res.stale_batch.strings.get_str(
+            churn_res.stale_batch.histograms.common.instance_ids[0u64],
+        ) == "pod-b:9100"
+        assert churn_res.stale_batch.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(churn_res.stale_batch.histograms.sums[0u64])
+        assert churn_res.stale_batch.histograms.common.time_ns[0u64] == t2_wall
+
+        // Next scrape of kept Pod A must preserve counter start_time_ns.
+        let t2_mono: u64 = 10_000u64 * 1_000_000u64
+        let d2: Vec<DispatchedScrape> = mgr.dispatch_due(t2_mono)
+        let disp_a2: DispatchedScrape = mgrt_take_dispatched(mut d2, pod_a_url)?
+        let out_a2: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp_a2.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp_a2.state,
+        )
+        assert out_a2.up
+        assert out_a2.stats.counter_resets == 0u64
+        assert out_a2.batch.sums.common.start_time_ns[0u64] == pod_a_start_ns
+        assert mgr.complete_scrape(
+            disp_a2.target_id,
+            move disp_a2.state,
+            out_a2.up,
+            t2_wall,
+            out_a2.duration_sec,
+            out_a2.stats,
+            "",
+        ) is .None
+
+        // /targets JSON shows Pod A and Pod C, and NOT Pod B.
+        let json: str = mgr.render_targets_json()
+        assert json.contains("pod-a:9100")
+        assert json.contains("pod-c:9100")
+        assert !json.contains("pod-b:9100")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "manager emits staleness on complete_scrape when target is removed while in flight" {
+    let pod_a_url: str = "http://10.0.0.1:9100/pod-a"
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/pod-a" },
+            200u16,
+            mgrt_make_pod_body("2.0", "15", "4", "1.0"),
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+        let ws: WorkerScratch = WorkerScratch.new()
+        let empty_relabel: CompiledRelabelSet = CompiledRelabelSet.empty()
+
+        let pod_a: ScrapeTarget = mgrt_make_target(
+            "pods",
+            "pod-a:9100",
+            pod_a_url,
+            5_000u64,
+            [("job", "pods"), ("instance", "pod-a:9100")],
+        )
+
+        let init_res: ReconcileResult = mgr.reconcile_job_targets(
+            0u64,
+            "pods",
+            [pod_a],
+            0u64,
+            0u64,
+            std.sys.Clock.wall().ns,
+        )
+        assert init_res.added == 1u64
+
+        // Dispatch Pod A (now in_flight == true).
+        let t1_mono: u64 = 5_000u64 * 1_000_000u64
+        let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t1_mono)
+        assert d1.len() == 1u64
+        assert mgr.in_flight_count() == 1u64
+        let disp: DispatchedScrape = d1.pop()?
+
+        // Remove Pod A while its scrape is still in flight.
+        let rm_res: ReconcileResult = mgr.reconcile_job_targets(
+            0u64,
+            "pods",
+            [],
+            0u64,
+            t1_mono,
+            std.sys.Clock.wall().ns,
+        )
+        assert rm_res.removed == 0u64
+        assert rm_res.pending_removed == 1u64
+        assert rm_res.stale_markers == 0u64
+        assert mgr.active_target_count() == 0u64
+        assert mgr.in_flight_count() == 1u64
+        assert mgr.dispatch_due(100_000u64 * 1_000_000u64).is_empty()
+
+        // Worker finishes scraping Pod A and returns state via complete_scrape.
+        let outcome: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp.state,
+        )
+        assert outcome.up
+        assert disp.state.active_count() == 3u64
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let stale_wall: i64 = std.sys.Clock.wall().ns
+        let stale_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+            disp.target_id,
+            move disp.state,
+            outcome.up,
+            stale_wall,
+            outcome.duration_sec,
+            outcome.stats,
+            "",
+        )
+        assert mgr.in_flight_count() == 0u64
+        assert mgr.active_target_count() == 0u64
+
+        match stale_opt {
+            .Some(sb) => {
+                assert sb.gauges.common.rows == 5u64
+                assert mgrt_has_stale_gauge(sb, "g1", "pod-a:9100", stale_wall)
+                assert mgrt_has_stale_gauge(sb, "up", "pod-a:9100", stale_wall)
+                assert mgrt_has_stale_gauge(sb, "scrape_duration_seconds", "pod-a:9100", stale_wall)
+                assert mgrt_has_stale_gauge(sb, "scrape_samples_scraped", "pod-a:9100", stale_wall)
+                assert mgrt_has_stale_gauge(sb, "scrape_samples_post_metric_relabeling", "pod-a:9100", stale_wall)
+                assert sb.sums.common.rows == 1u64
+                assert sb.sums.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+                assert bs_core.is_stale_nan(sb.sums.values[0u64])
+                assert sb.histograms.common.rows == 1u64
+                assert sb.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+                assert bs_core.is_stale_nan(sb.histograms.sums[0u64])
+            },
+            .None => assert false,
+        }
+
+        // Duplicate completion for cleaned-up target_id is a safe no-op.
+        let dup_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+            disp.target_id,
+            TargetScrapeState.new(100u64),
+            true,
+            stale_wall,
+            0.0f64,
+            ScrapeStats.empty(),
+            "",
+        )
+        assert dup_opt is .None
+        assert mgr.in_flight_count() == 0u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "manager re-adding target while pending_removal revives same target_id without double-scraping" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    let pod_a: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-a:9100",
+        "http://10.0.0.1:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-a:9100")],
+    )
+    let pod_b: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-b:9100",
+        "http://10.0.0.2:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-b:9100")],
+    )
+    let pod_x: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-x:9100",
+        "http://10.0.0.9:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-x:9100")],
+    )
+
+    // Add Pod X (slot 0), Pod A (slot 1), and Pod B (slot 2).
+    let r0: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_x.clone(), pod_a.clone(), pod_b.clone()], 0u64, 0u64, 100i64)
+    assert r0.added == 3u64
+
+    let t_due: u64 = 5_000u64 * 1_000_000u64
+    let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t_due)
+    assert d1.len() == 3u64
+    let disp_x: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_x.url)?
+    let disp_a_old: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_a.url)?
+    let disp_b: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_b.url)?
+
+    // Complete Pod X so it becomes idle; keep old Pod A in flight.
+    assert mgr.complete_scrape(disp_x.target_id, move disp_x.state, true, 200i64, 0.01f64, ScrapeStats.empty(), "") is .None
+
+    // Remove Pod A while in flight -> pending_removal.
+    let r1: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_x.clone(), pod_b.clone()], 0u64, t_due, 300i64)
+    assert r1.kept == 2u64
+    assert r1.pending_removed == 1u64
+    assert mgr.active_target_count() == 2u64
+    assert mgr.in_flight_count() == 2u64
+
+    // M6: Re-add Pod A while old instance is STILL pending_removal -> revived in place!
+    let r2: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_x.clone(), pod_b.clone(), pod_a.clone()], 0u64, t_due, 400i64)
+    assert r2.kept == 3u64
+    assert r2.added == 0u64
+    assert mgr.active_target_count() == 3u64
+
+    // Only Pod X is idle and due; Pod A must NOT be double-dispatched while disp_a_old is in flight.
+    let t_due2: u64 = 10_000u64 * 1_000_000u64
+    let d2: Vec<DispatchedScrape> = mgr.dispatch_due(t_due2)
+    assert d2.len() == 1u64
+    assert d2[0u64].target.url == pod_x.url
+    let disp_x2: DispatchedScrape = d2.pop()?
+    assert mgr.complete_scrape(disp_x2.target_id, move disp_x2.state, true, 450i64, 0.01f64, ScrapeStats.empty(), "") is .None
+
+    // Remove idle Pod X (forces swap-remove) and confirm revived Pod A stays intact.
+    let r3: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_b, pod_a.clone()], 0u64, t_due2, 500i64)
+    assert r3.removed == 1u64
+    assert r3.kept == 2u64
+    assert r3.added == 0u64
+    assert mgr.active_target_count() == 2u64
+
+    // Complete in-flight Pod A -> returns .None (no stale markers!), retains counter history, marks Up.
+    disp_a_old.state.observe_gauge(
+        12345u64,
+        TrackedSeriesMeta {
+            kind: bs_core.MetricTableKind.Gauge
+            metric_name: "kept_gauge"
+            service_name: "pods"
+            instance: "pod-a:9100"
+        },
+    )
+    let a_done: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+        disp_a_old.target_id,
+        move disp_a_old.state,
+        true,
+        700i64,
+        0.02f64,
+        ScrapeStats { samples_scraped: 5u64, samples_emitted: 5u64, ..ScrapeStats.empty() },
+        "",
+    )
+    assert a_done is .None
+    assert mgr.complete_scrape(disp_b.target_id, move disp_b.state, true, 700i64, 0.01f64, ScrapeStats.empty(), "") is .None
+    assert mgr.in_flight_count() == 0u64
+
+    // Next dispatch of Pod A reuses the exact same target_id and preserves tracked state.
+    let t_due3: u64 = 15_000u64 * 1_000_000u64
+    let d3: Vec<DispatchedScrape> = mgr.dispatch_due(t_due3)
+    let disp_a_reused: DispatchedScrape = mgrt_take_dispatched(mut d3, pod_a.url)?
+    assert disp_a_reused.target_id == disp_a_old.target_id
+    assert disp_a_reused.state.active_count() == 1u64
+    assert mgr.complete_scrape(disp_a_reused.target_id, move disp_a_reused.state, true, 800i64, 0.01f64, ScrapeStats { samples_scraped: 5u64, samples_emitted: 5u64, ..ScrapeStats.empty() }, "") is .None
+
+    let statuses: Vec<TargetStatus> = mgr.snapshot_statuses()
+    assert statuses.len() == 2u64
+    let a_idx: u64 = mgrt_find_status_by_instance(statuses, "pod-a:9100") ?? 999u64
+    assert statuses[a_idx].health == TargetHealth.Up
+    assert statuses[a_idx].last_samples_scraped == 5u64
+    assert statuses[a_idx].last_scrape_unix_ns == 800i64
+}
+
+test "manager H4 enforces strictly monotonic staleness timestamps greater than last scrape wall_ns" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    let pod_a: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-a:9100",
+        "http://10.0.0.1:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-a:9100")],
+    )
+    let pod_b: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-b:9100",
+        "http://10.0.0.2:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-b:9100")],
+    )
+    let _ = mgr.reconcile_job_targets(0u64, "pods", [pod_a.clone(), pod_b.clone()], 0u64, 0u64, 1_000i64)
+    let t_due: u64 = 5_000u64 * 1_000_000u64
+    let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t_due)
+    let disp_a: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_a.url)?
+    let disp_b: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_b.url)?
+
+    disp_a.state.observe_gauge(
+        111u64,
+        TrackedSeriesMeta {
+            kind: bs_core.MetricTableKind.Gauge
+            metric_name: "g_a"
+            service_name: "pods"
+            instance: "pod-a:9100"
+        },
+    )
+    disp_b.state.observe_gauge(
+        222u64,
+        TrackedSeriesMeta {
+            kind: bs_core.MetricTableKind.Gauge
+            metric_name: "g_b"
+            service_name: "pods"
+            instance: "pod-b:9100"
+        },
+    )
+
+    // Both targets last scraped at wall_ns = 5_000.
+    assert mgr.complete_scrape(disp_a.target_id, move disp_a.state, true, 5_000i64, 0.01f64, ScrapeStats.empty(), "") is .None
+    assert mgr.complete_scrape(disp_b.target_id, move disp_b.state, true, 5_000i64, 0.01f64, ScrapeStats.empty(), "") is .None
+
+    // Idle removal with earlier wall_ns (4_500) must stamp stale markers at 5_001.
+    let rm_a: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_b.clone()], 0u64, t_due, 4_500i64)
+    assert rm_a.removed == 1u64
+    assert rm_a.stale_markers == 5u64
+    assert mgrt_has_stale_gauge(rm_a.stale_batch, "g_a", "pod-a:9100", 5_001i64)
+    assert mgrt_has_stale_gauge(rm_a.stale_batch, "up", "pod-a:9100", 5_001i64)
+
+    // Deferred removal with earlier complete wall_ns (4_999) must stamp stale markers at 5_001.
+    let t_due2: u64 = 10_000u64 * 1_000_000u64
+    let d2: Vec<DispatchedScrape> = mgr.dispatch_due(t_due2)
+    let disp_b2: DispatchedScrape = mgrt_take_dispatched(mut d2, pod_b.url)?
+    let rm_b: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [], 0u64, t_due2, 4_800i64)
+    assert rm_b.pending_removed == 1u64
+    let stale_b_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+        disp_b2.target_id,
+        move disp_b2.state,
+        true,
+        4_999i64,
+        0.01f64,
+        ScrapeStats.empty(),
+        "",
+    )
+    match stale_b_opt {
+        .Some(sb) => {
+            assert sb.gauges.common.rows == 5u64
+            assert mgrt_has_stale_gauge(sb, "g_b", "pod-b:9100", 5_001i64)
+            assert mgrt_has_stale_gauge(sb, "up", "pod-b:9100", 5_001i64)
+        },
+        .None => assert false,
+    }
+}
+
+test "manager H6 does not emit synthetic stale markers on failed scrape or never-scraped removal" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    let pod_never: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-never:9100",
+        "http://10.0.0.1:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-never:9100")],
+    )
+    let pod_fail: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-fail:9100",
+        "http://10.0.0.2:9100/metrics",
+        5_000u64,
+        [("job", "pods"), ("instance", "pod-fail:9100")],
+    )
+    let _ = mgr.reconcile_job_targets(0u64, "pods", [pod_never.clone(), pod_fail.clone()], 0u64, 0u64, 100i64)
+
+    // Remove never-scraped target -> zero stale markers (no synthetic `up` was ever emitted).
+    let rm_never: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [pod_fail.clone()], 0u64, 0u64, 200i64)
+    assert rm_never.removed == 1u64
+    assert rm_never.stale_markers == 0u64
+    assert rm_never.stale_batch.total_rows() == 0u64
+
+    // Ordinary failed scrape must NOT return synthetic stale markers.
+    let t_due: u64 = 5_000u64 * 1_000_000u64
+    let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t_due)
+    let disp: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_fail.url)?
+    let fail_res: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+        disp.target_id,
+        move disp.state,
+        false,
+        500i64,
+        0.02f64,
+        ScrapeStats.empty(),
+        "timeout",
+    )
+    assert fail_res is .None
+
+    // Later removing that scraped target DOES mark all 4 synthetic scrape gauges stale.
+    let rm_fail: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [], 0u64, t_due, 900i64)
+    assert rm_fail.removed == 1u64
+    assert rm_fail.stale_markers == 4u64
+    assert rm_fail.stale_batch.gauges.common.rows == 4u64
+    assert mgrt_has_stale_gauge(rm_fail.stale_batch, "up", "pod-fail:9100", 900i64)
+    assert mgrt_has_stale_gauge(rm_fail.stale_batch, "scrape_duration_seconds", "pod-fail:9100", 900i64)
+    assert mgrt_has_stale_gauge(rm_fail.stale_batch, "scrape_samples_scraped", "pod-fail:9100", 900i64)
+    assert mgrt_has_stale_gauge(rm_fail.stale_batch, "scrape_samples_post_metric_relabeling", "pod-fail:9100", 900i64)
+}
+
+test "manager H1 and M4 skip invalid targets and retain last-known-good when target cap exceeded" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    let job: ScrapeJobConfig = ScrapeJobConfig {
+        job_name: "svc"
+        scrape_interval_ms: 10_000u64
+        scrape_timeout_ms: 5_000u64
+        ..ScrapeJobConfig.default("svc")
+    }
+    let init_groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "file:0"
+            targets: ["10.0.0.1:9100"]
+            labels: []
+        },
+    ]
+    let r_init: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "file:0",
+        init_groups.view_of(),
+        CompiledRelabelSet.empty(),
+        0u64,
+        100i64,
+    )
+    assert r_init.added == 1u64
+    assert mgr.active_target_count() == 1u64
+
+    // Build an update exceeding MAX_DISCOVERED_TARGETS_PER_JOB (10_000).
+    let over_targets: Vec<str> = Vec.with_capacity(MAX_DISCOVERED_TARGETS_PER_JOB + 1u64)
+    let ti: u64 = 0u64
+    while ti <= MAX_DISCOVERED_TARGETS_PER_JOB {
+        let oct3: u64 = (ti / 250u64) % 250u64
+        let oct4: u64 = (ti % 250u64) + 1u64
+        over_targets.push("10.1.$oct3.$oct4:9100")
+        ti += 1u64
+    }
+    let over_groups: Vec<DiscoveredGroup> = [
+        DiscoveredGroup {
+            source: "file:0"
+            targets: move over_targets
+            labels: []
+        },
+    ]
+    let r_over: ReconcileResult = mgr.update_job_source(
+        0u64,
+        job,
+        "file:0",
+        over_groups.view_of(),
+        CompiledRelabelSet.empty(),
+        0u64,
+        200i64,
+    )
+    assert r_over.limit_exceeded
+    assert !r_over.errors.is_empty()
+    // Last-known-good target set is preserved intact.
+    assert mgr.active_target_count() == 1u64
+    assert mgr.render_targets_json().contains("10.0.0.1:9100")
+}
+
+test "manager M5 scopes target keys by job_idx so identical targets in different jobs do not collide" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(2u64, 4u64)
+    let shared_t: ScrapeTarget = mgrt_make_target(
+        "same",
+        "10.0.0.1:9100",
+        "http://10.0.0.1:9100/metrics",
+        5_000u64,
+        [("job", "same"), ("instance", "10.0.0.1:9100")],
+    )
+    let r0: ReconcileResult = mgr.reconcile_job_targets(0u64, "job-a", [shared_t.clone()], 0u64, 0u64, 100i64)
+    let r1: ReconcileResult = mgr.reconcile_job_targets(1u64, "job-b", [shared_t.clone()], 0u64, 0u64, 100i64)
+    assert r0.added == 1u64
+    assert r1.added == 1u64
+    assert mgr.active_target_count() == 2u64
+
+    // Removing from job 0 leaves job 1 untouched.
+    let rm0: ReconcileResult = mgr.reconcile_job_targets(0u64, "job-a", [], 0u64, 0u64, 200i64)
+    assert rm0.removed == 1u64
+    assert mgr.active_target_count() == 1u64
+
+    let d: Vec<DispatchedScrape> = mgr.dispatch_due(5_000u64 * 1_000_000u64)
+    assert d.len() == 1u64
+    assert d[0u64].job_idx == 1u64
+    let disp: DispatchedScrape = d.pop()?
+    assert mgr.complete_scrape(disp.target_id, move disp.state, true, 300i64, 0.01f64, ScrapeStats.empty(), "") is .None
+}
+
+test "manager H5 bounds stale retry queue at 64 batches in FIFO order" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    assert mgr.pending_stale_count() == 0u64
+    assert mgr.pop_stale_retry() is .None
+
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let ok: bool = mgr.enqueue_stale_retry(move b)
+        assert ok
+        i += 1u64
+    }
+    assert mgr.pending_stale_count() == 64u64
+    // 65th batch must be rejected.
+    assert !mgr.enqueue_stale_retry(bs_core.TypedMetricBatch.new())
+    assert mgr.pending_stale_count() == 64u64
+
+    let popped: u64 = 0u64
+    while mgr.pop_stale_retry() is .Some(_) {
+        popped += 1u64
+    }
+    assert popped == 64u64
+    assert mgr.pending_stale_count() == 0u64
+}
+
+test "manager L5 clamps next_due_ns when kept target interval shrinks" {
+    let mgr: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+    let slow: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-a:9100",
+        "http://10.0.0.1:9100/metrics",
+        60_000u64,
+        [("job", "pods"), ("instance", "pod-a:9100")],
+    )
+    let _ = mgr.reconcile_job_targets(0u64, "pods", [slow], 0u64, 0u64, 100i64)
+    let initial_wait_ms: u64 = mgr.next_sleep_ms(0u64, 120_000u64)
+
+    // Shrink interval from 60s down to 1s at now_ns = 0.
+    let fast: ScrapeTarget = mgrt_make_target(
+        "pods",
+        "pod-a:9100",
+        "http://10.0.0.1:9100/metrics",
+        1_000u64,
+        [("job", "pods"), ("instance", "pod-a:9100")],
+    )
+    let r: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [fast], 0u64, 0u64, 200i64)
+    assert r.kept == 1u64
+    let shrunk_wait_ms: u64 = mgr.next_sleep_ms(0u64, 120_000u64)
+    assert shrunk_wait_ms <= 1_000u64
+    assert shrunk_wait_ms <= initial_wait_ms
+}

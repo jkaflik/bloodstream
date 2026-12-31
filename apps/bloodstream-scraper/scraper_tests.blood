@@ -1,0 +1,1083 @@
+/// Unit tests for `bloodstream-scraper` HTTP observability handler, CLI/env config loading,
+/// ClickHouse conversion, and destination safety validation.
+namespace bloodstream_scraper
+
+priv fn make_test_target(job: str, instance: str, url: str) -> bs_scrape.ScrapeTarget {
+    bs_scrape.ScrapeTarget {
+        job_name: job.clone()
+        instance: instance.clone()
+        url: url.clone()
+        labels: [("job", job.clone()), ("instance", instance.clone())]
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: bs_scrape.DEFAULT_BODY_SIZE_LIMIT
+        sample_limit: bs_scrape.DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: bs_scrape.TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn load_error(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = load_runtime_config(args)?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+}
+
+priv fn resp_body_text(move resp: http.Response) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.write_response(mut buf, move resp, "Thu, 01 Jan 1970 00:00:00 GMT", true, http.BodyMode.Full)
+    let raw: str = buf.into_str_lossy()
+    match (try std.text.find(raw, "\r\n\r\n")) {
+        .Ok(pos) => raw[(pos + 4u64)..raw.len()].clone(),
+        .Err(_) => "",
+    }
+}
+
+test "ScraperHttpHandler.dispatch serves healthz, readyz, metrics, targets, 404, and 405" {
+    let targets: Vec<bs_scrape.ScrapeTarget> = [
+        make_test_target("node-exporter", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics"),
+    ]
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let _ = mgr.reconcile_job_targets(
+        0u64,
+        "node-exporter",
+        targets.view_of(),
+        0u64,
+        0u64,
+        1_700_000_000_000_000_000i64,
+    )
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    sm.set_targets_active(pool.active_target_count())
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+    let stats: bs_scrape.ScrapeStats = bs_scrape.ScrapeStats {
+        samples_scraped: 12u64
+        samples_emitted: 10u64
+        wire_bytes: 512u64
+        decoded_bytes: 1_024u64
+        ..bs_scrape.ScrapeStats.empty()
+    }
+    let dispatched: Vec<bs_scrape.DispatchedScrape> = pool.dispatch_due(60_000_000_000u64)
+    assert dispatched.len() == 1u64
+    std.Vec.drain_with<bs_scrape.DispatchedScrape>(
+        move dispatched,
+        |move item| {
+            let bs_scrape.DispatchedScrape { target_id, state, .. } = move item
+            let removed = pool.complete_scrape(
+                target_id,
+                move state,
+                true,
+                1_700_000_000_000_000_000i64,
+                0.025f64,
+                stats,
+                "",
+            )
+            assert removed is .None
+        },
+    )
+    sm.record_success("node-exporter", 0.025f64, stats)
+
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move pool,
+        move sm,
+        move pm,
+        move handler_ready_flag,
+        move ShardingSummary {},
+    )
+
+    let health_get = handler.dispatch(http.Method.Get, "/healthz")
+    assert health_get.status == 200u16
+    assert resp_body_text(move health_get) == "ok\n"
+
+    let health_head = handler.dispatch(http.Method.Head, "/healthz")
+    assert health_head.status == 200u16
+
+    let ready_ok = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_ok.status == 200u16
+    assert resp_body_text(move ready_ok) == "ready\n"
+
+    // Flipping the external shared ready_flag immediately makes /readyz return 503.
+    std.sync.Shared.with(ready_flag, |a| { a.store(false, std.sync.Ordering.Release) })
+    let ready_shared_drain = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_shared_drain.status == 503u16
+    assert resp_body_text(move ready_shared_drain) == "not ready\n"
+    handler.set_ready(true)
+    let ready_restored = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_restored.status == 200u16
+
+    handler.set_ready(false)
+    let ready_drain = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_drain.status == 503u16
+    assert resp_body_text(move ready_drain) == "not ready\n"
+    handler.set_ready(true)
+    std.sync.Shared.release_atomic<bool>(move ready_flag)
+
+    let metrics_resp = handler.dispatch(http.Method.Get, "/metrics")
+    assert metrics_resp.status == 200u16
+    assert metrics_resp.header("content-type") == Option<str>.Some("text/plain; version=0.0.4; charset=utf-8")
+    let metrics_body: str = resp_body_text(move metrics_resp)
+    assert metrics_body.contains("bloodstream_scrape_targets_active 1")
+    assert metrics_body.contains("bloodstream_scrape_attempts_total{job=\"node-exporter\",status=\"ok\"} 1")
+    assert metrics_body.contains("bloodstream_queue_capacity 8")
+
+    let targets_resp = handler.dispatch(http.Method.Get, "/targets")
+    assert targets_resp.status == 200u16
+    assert targets_resp.header("content-type") == Option<str>.Some("application/json")
+    let targets_body: str = resp_body_text(move targets_resp)
+    assert targets_body.contains("\"status\":\"success\"")
+    assert targets_body.contains("\"job\":\"node-exporter\"")
+    assert targets_body.contains("\"health\":\"up\"")
+    assert targets_body.contains("\"lastSamplesEmitted\":10")
+
+    let nf = handler.dispatch(http.Method.Get, "/does-not-exist")
+    assert nf.status == 404u16
+
+    let m_health = handler.dispatch(http.Method.Post, "/healthz")
+    assert m_health.status == 405u16
+    let m_ready = handler.dispatch(http.Method.Delete, "/readyz")
+    assert m_ready.status == 405u16
+    let m_metrics = handler.dispatch(http.Method.Post, "/metrics")
+    assert m_metrics.status == 405u16
+    let m_targets = handler.dispatch(http.Method.Put, "/targets")
+    assert m_targets.status == 405u16
+
+    handler.close()
+}
+
+test "parse_cli_args supports --config, -c, --config-format, and --help" {
+    let a = parse_cli_args(["--config", "/etc/scraper.yaml", "--config-format", "yaml"])?
+    assert a.config_path == .Some("/etc/scraper.yaml")
+    assert a.config_format == .Some("yaml")
+    assert !a.show_help
+
+    let b = parse_cli_args(["-c", "/etc/scraper.toml", "--config-format=TOML"])?
+    assert b.config_path == .Some("/etc/scraper.toml")
+    assert b.config_format == .Some("toml")
+    assert !b.show_help
+
+    let c = parse_cli_args(["--config=/tmp/s.yml", "-h"])?
+    assert c.config_path == .Some("/tmp/s.yml")
+    assert c.show_help
+
+    let err_missing: str = try {
+        let _ = parse_cli_args(["--config"])?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+    assert err_missing.contains("requires a path")
+
+    let err_fmt: str = try {
+        let _ = parse_cli_args(["--config-format", "json"])?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+    assert err_fmt.contains("unsupported config format")
+}
+
+test "load_runtime_config applies env overrides and converts to ClickHouseConfig" {
+    let yaml_src: str = "global:\n  listen_addr: \"0.0.0.0\"\n  listen_port: 9091\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  max_concurrent_scrapes: 8\n  workers: 2\n  queue_size: 16\n  batch_max_rows: 500\n  batch_max_bytes: 1MiB\n  batch_flush_ms: 1s\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  database: \"metrics\"\n  table: \"otel_metrics_gauge\"\n  username: \"scraper\"\n  format: \"RowBinary\"\n  compression: \"lz4\"\n  async_insert: true\n  wait_for_async_insert: false\n  timeout: 20s\n  allow_private_ips: false\n  retry_max_attempts: 4\n  retry_initial_ms: 500\n  retry_max_ms: 5000\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\", \"api-2:8080\"]\n        labels:\n          env: \"prod\"\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/cfg.custom", std.bytes.of_str(yaml_src))?
+        std.sys.Env.Test.set("BLOODSTREAM_SCRAPER_CONFIG", "/cfg.custom")
+        std.sys.Env.Test.set("BLOODSTREAM_SCRAPER_CONFIG_FORMAT", "yaml")
+        std.sys.Env.Test.set("BLOODSTREAM_CH_PASSWORD", "s3cr3t-pass")
+        std.sys.Env.Test.set("BLOODSTREAM_LISTEN_ADDR", "127.0.0.1")
+        std.sys.Env.Test.set("BLOODSTREAM_LISTEN_PORT", "9191")
+
+        let runtime: RuntimeConfig = load_runtime_config([])?
+        assert runtime.cfg.listen_addr == "127.0.0.1"
+        assert runtime.cfg.listen_port == 9191u16
+        assert runtime.cfg.clickhouse.password == "s3cr3t-pass"
+        assert runtime.targets.len() == 2u64
+        assert runtime.targets[0u64].url == "http://api-1:8080/metrics"
+        assert runtime.targets[1u64].url == "http://api-2:8080/metrics"
+
+        let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(runtime.cfg)?
+        assert ch_cfg.url == "https://ch.example.com:8443"
+        assert ch_cfg.database == "metrics"
+        assert ch_cfg.table == "otel_metrics_gauge"
+        assert ch_cfg.username == "scraper"
+        assert ch_cfg.password == "s3cr3t-pass"
+        assert ch_cfg.format == bs_clickhouse.WireFormat.RowBinary
+        assert ch_cfg.compression == bs_clickhouse.Compression.Lz4
+        assert ch_cfg.async_insert
+        assert !ch_cfg.wait_for_async_insert
+        assert ch_cfg.timeout_ms == 20_000u64
+        assert !ch_cfg.allow_private_ips
+        assert ch_cfg.retry_max_attempts == 4u64
+        assert ch_cfg.retry_initial_ms == 500u64
+        assert ch_cfg.retry_max_ms == 5_000u64
+    }
+}
+
+test "load_runtime_config rejects localhost ClickHouse URL when allow_private_ips is false" {
+    let yaml_src: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"http://localhost:8123\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"self\"\n    static_configs:\n      - targets: [\"127.0.0.1:9091\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/local.yaml", std.bytes.of_str(yaml_src))?
+        let msg: str = load_error(["--config", "/local.yaml"])
+        assert msg.contains("targets localhost while allow_private_ips is false")
+    }
+
+    let noop_yaml: str = "global:\n  sink: noop\nclickhouse:\n  url: \"http://localhost:8123\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"self\"\n    static_configs:\n      - targets: [\"127.0.0.1:9091\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/noop.yaml", std.bytes.of_str(noop_yaml))?
+        let runtime: RuntimeConfig = load_runtime_config(["-c", "/noop.yaml"])?
+        assert runtime.cfg.sink == "noop"
+        assert runtime.targets.len() == 1u64
+    }
+}
+
+priv fn build_multitable_test_batch() -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let svc_id: u32 = b.strings.intern("api")
+    let inst_id: u32 = b.strings.intern("127.0.0.1:9100")
+    let desc_id: u32 = b.strings.intern("desc")
+    let unit_id: u32 = b.strings.intern("1")
+    let attr_k: u32 = b.strings.intern("env")
+    let attr_v: u32 = b.strings.intern("prod")
+
+    let g_name: u32 = b.strings.intern("cpu_usage")
+    b.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: g_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 0i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        0.42f64,
+        [attr_k],
+        [attr_v],
+        [attr_k],
+        [attr_v],
+        32u64,
+    )
+
+    let s_name: u32 = b.strings.intern("requests_total")
+    b.push_sum_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: s_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        123.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [attr_k],
+        [attr_v],
+        [],
+        [],
+        32u64,
+    )
+
+    let h_name: u32 = b.strings.intern("req_duration_seconds")
+    b.push_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: h_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        3u64,
+        1.5f64,
+        [1u64, 2u64],
+        [0.5f64],
+        0.1f64,
+        1.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    let e_name: u32 = b.strings.intern("req_latency_exp")
+    b.push_exp_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: e_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        2u64,
+        0.8f64,
+        0i32,
+        1u64,
+        0i32,
+        [1u64],
+        0i32,
+        [],
+        0.2f64,
+        0.6f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    let m_name: u32 = b.strings.intern("req_summary")
+    b.push_summary_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: m_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        4u64,
+        2.0f64,
+        [0.5f64, 0.99f64],
+        [0.4f64, 0.9f64],
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    b.freeze()
+    move b
+}
+
+test "load_runtime_config validates derived typed ClickHouse table names" {
+    let long_prefix: str = "a".repeat(115u64)
+    let bad_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  table: \"$long_prefix\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/bad_table.yaml", std.bytes.of_str(bad_yaml))?
+        let msg: str = load_error(["--config", "/bad_table.yaml"])
+        assert msg.contains("invalid ClickHouse table SQL identifier")
+    }
+
+    let ok_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  table: \"otel_metrics_gauge\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/ok_table.yaml", std.bytes.of_str(ok_yaml))?
+        let runtime: RuntimeConfig = load_runtime_config(["-c", "/ok_table.yaml"])?
+        let names: bs_clickhouse.TypedTableNames = bs_clickhouse.resolve_typed_table_names(runtime.cfg.clickhouse.table)?
+        assert names.gauge == "otel_metrics_gauge"
+        assert names.sum == "otel_metrics_sum"
+        assert names.histogram == "otel_metrics_histogram"
+        assert names.exp_histogram == "otel_metrics_exponential_histogram"
+        assert names.summary == "otel_metrics_summary"
+    }
+}
+
+test "run_encoded_batcher emits encoded items for all 5 typed metric tables" {
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        url: "https://ch.example.com:8443"
+        database: "metrics"
+        table: "otel_metrics_gauge"
+        username: "scraper"
+        password: ""
+        scope_name: "bloodstream-scraper"
+        scope_version: "0.1.0"
+        format: bs_clickhouse.WireFormat.Native
+        compression: bs_clickhouse.Compression.Zstd
+        async_insert: true
+        wait_for_async_insert: true
+        timeout_ms: 5_000u64
+        allow_private_ips: false
+        retry_max_attempts: 1u64
+        retry_initial_ms: 0u64
+        retry_max_ms: 0u64
+    }
+    let pipe_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+        sink_name: "clickhouse"
+        workers: 1u64
+        queue_size: 16u64
+        batch_max_rows: 100u64
+        batch_max_bytes: 1_048_576u64
+        batch_flush_ms: 1_000u64
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
+        assert batch.total_rows() == 5u64
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_encoded_batcher(pipe_cfg, SinkKind.ClickHouse, ch_cfg, ingest_ch, flush_sink, pm)
+
+        let emitted: Vec<EncodedTypedBatch> = []
+        while true {
+            match (try flush_ch.recv()) {
+                .Ok(item) => emitted.push(move item),
+                .Err(_) => break,
+            }
+        }
+        assert emitted.len() == 5u64
+        assert emitted[0u64].kind == bs_core.MetricTableKind.Gauge
+        assert emitted[1u64].kind == bs_core.MetricTableKind.Sum
+        assert emitted[2u64].kind == bs_core.MetricTableKind.Histogram
+        assert emitted[3u64].kind == bs_core.MetricTableKind.ExpHistogram
+        assert emitted[4u64].kind == bs_core.MetricTableKind.Summary
+        let i: u64 = 0u64
+        while i < emitted.len() {
+            assert emitted[i].rows == 1u64
+            assert emitted[i].approx_bytes > 0u64
+            assert emitted[i].payload.len() > 0u64
+            assert emitted[i].compression == bs_clickhouse.Compression.Zstd
+            i += 1u64
+        }
+
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+        pm.close()
+    }
+}
+
+test "run_encoded_batcher emits empty None-compressed items for noop sink and SharedPool swaps cleanly" {
+    let target_zero: bs_scrape.ScrapeTarget = bs_scrape.ScrapeTarget {
+        sample_limit: 0u64
+        ..make_test_target("api", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics")
+    }
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let _ = mgr.reconcile_job_targets(0u64, "api", [target_zero], 0u64, 0u64, 1_700_000_000_000_000_000i64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let pool_shared: SharedPool = pool.share()
+    assert pool_shared.active_target_count() == 1u64
+    let due: Vec<bs_scrape.DispatchedScrape> = pool_shared.dispatch_due(60_000_000_000u64)
+    assert due.len() == 1u64
+    std.Vec.drain_with<bs_scrape.DispatchedScrape>(
+        move due,
+        |move item| {
+            let bs_scrape.DispatchedScrape { target_id, state, .. } = move item
+            assert state.active_count() == 0u64
+            let stale_opt = pool_shared.complete_scrape(
+                target_id,
+                move state,
+                true,
+                1_700_000_000_000_000_000i64,
+                0.01f64,
+                bs_scrape.ScrapeStats.empty(),
+                "",
+            )
+            assert stale_opt is .None
+        },
+    )
+    pool_shared.close()
+    pool.close()
+
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        url: "https://ch.example.com:8443"
+        database: "metrics"
+        table: "otel_metrics_gauge"
+        username: "scraper"
+        password: ""
+        scope_name: "bloodstream-scraper"
+        scope_version: "0.1.0"
+        format: bs_clickhouse.WireFormat.Native
+        compression: bs_clickhouse.Compression.Zstd
+        async_insert: true
+        wait_for_async_insert: true
+        timeout_ms: 5_000u64
+        allow_private_ips: false
+        retry_max_attempts: 1u64
+        retry_initial_ms: 0u64
+        retry_max_ms: 0u64
+    }
+    let pipe_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+        sink_name: "noop"
+        workers: 1u64
+        queue_size: 16u64
+        batch_max_rows: 100u64
+        batch_max_bytes: 1_048_576u64
+        batch_flush_ms: 1_000u64
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_encoded_batcher(pipe_cfg, SinkKind.Noop, ch_cfg, ingest_ch, flush_sink, pm)
+
+        let count: u64 = 0u64
+        while true {
+            match (try flush_ch.recv()) {
+                .Ok(item) => {
+                    assert item.rows == 1u64
+                    assert item.compression == bs_clickhouse.Compression.None
+                    assert item.payload.len() == 0u64
+                    count += 1u64
+                },
+                .Err(_) => break,
+            }
+        }
+        assert count == 5u64
+
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+        pm.close()
+    }
+}
+
+test "SharedPool dynamic /targets JSON reflects added and removed targets across reconciliation" {
+    let job: bs_scrape.ScrapeJobConfig = bs_scrape.ScrapeJobConfig.default("dynamic-svc")
+    let relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
+
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let handler_pool: SharedPool = pool.share()
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move handler_pool,
+        move sm,
+        move pm,
+        move ready_flag,
+        move ShardingSummary {},
+    )
+
+    let empty_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert empty_body.contains("\"activeTargets\":[]")
+    assert empty_body.contains("\"droppedTargetsCount\":0")
+
+    let g_add: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "file:0"
+            targets: ["127.0.0.1:9101", "127.0.0.1:9102"]
+            labels: [("env", "staging")]
+        },
+    ]
+    let combined_add: Vec<bs_scrape.DiscoveredGroup> =
+        pool.merge_job_source_groups(0u64, "file:0", g_add.view_of())
+    let built_add: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+        job,
+        combined_add.view_of(),
+        relabel,
+        bs_scrape.MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    assert !built_add.limit_exceeded
+    assert built_add.invalid == 0u64
+    let rec_add: bs_scrape.ReconcileResult = pool.reconcile_job_targets(
+        0u64,
+        job.job_name,
+        built_add.targets.view_of(),
+        built_add.dropped,
+        1_000_000_000u64,
+        1_700_000_000_000_000_000i64,
+    )
+    assert rec_add.added == 2u64
+    assert rec_add.invalid_targets == 0u64
+    assert !rec_add.limit_exceeded
+    assert pool.active_target_count() == 2u64
+
+    let two_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert two_body.contains("127.0.0.1:9101")
+    assert two_body.contains("127.0.0.1:9102")
+
+    let g_shrink: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "file:0"
+            targets: ["127.0.0.1:9102"]
+            labels: [("env", "staging")]
+        },
+    ]
+    let combined_shrink: Vec<bs_scrape.DiscoveredGroup> =
+        pool.merge_job_source_groups(0u64, "file:0", g_shrink.view_of())
+    let built_shrink: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+        job,
+        combined_shrink.view_of(),
+        relabel,
+        bs_scrape.MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    assert !built_shrink.limit_exceeded
+    assert built_shrink.invalid == 0u64
+    let rec_shrink: bs_scrape.ReconcileResult = pool.reconcile_job_targets(
+        0u64,
+        job.job_name,
+        built_shrink.targets.view_of(),
+        built_shrink.dropped,
+        2_000_000_000u64,
+        1_700_000_001_000_000_000i64,
+    )
+    assert rec_shrink.kept == 1u64
+    assert rec_shrink.removed == 1u64
+    assert rec_shrink.invalid_targets == 0u64
+    assert !rec_shrink.limit_exceeded
+    assert pool.active_target_count() == 1u64
+
+    let one_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
+    assert !one_body.contains("127.0.0.1:9101")
+    assert one_body.contains("127.0.0.1:9102")
+
+    handler.close()
+    pool.close()
+}
+
+test "load_runtime_config fails fast on invalid regex in relabel_configs or metric_relabel_configs" {
+    let bad_relabel_yaml: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"bad-relabel\"\n    relabel_configs:\n      - source_labels: [\"__address__\"]\n        regex: \"[unclosed\"\n        action: keep\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_metric_relabel_yaml: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"bad-metric-relabel\"\n    metric_relabel_configs:\n      - source_labels: [\"__name__\"]\n        regex: \"(unclosed\"\n        action: drop\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/bad_relabel.yaml", std.bytes.of_str(bad_relabel_yaml))?
+        let msg1: str = load_error(["--config", "/bad_relabel.yaml"])
+        assert msg1.contains("invalid regex")
+
+        std.sys.Fs.write("/bad_metric_relabel.yaml", std.bytes.of_str(bad_metric_relabel_yaml))?
+        let msg2: str = load_error(["--config", "/bad_metric_relabel.yaml"])
+        assert msg2.contains("invalid regex")
+    }
+}
+
+test "load_runtime_config applies sharding env overrides and rejects invalid shard_id" {
+    let yaml_src: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/shard.yaml", std.bytes.of_str(yaml_src))?
+        std.sys.Env.Test.set("BLOODSTREAM_SHARDING_MODE", "hash")
+        std.sys.Env.Test.set("BLOODSTREAM_SHARD_ID", "1")
+        std.sys.Env.Test.set("BLOODSTREAM_TOTAL_SHARDS", "4")
+        std.sys.Env.Test.set("BLOODSTREAM_REPLICA_ID", "rep-b")
+        std.sys.Env.Test.set("BLOODSTREAM_COLLECTOR_ID", "col-1")
+
+        let runtime: RuntimeConfig = load_runtime_config(["--config", "/shard.yaml"])?
+        assert runtime.cfg.sharding.mode == bs_scrape.ShardingMode.Hash
+        assert runtime.cfg.sharding.shard_id == 1u64
+        assert runtime.cfg.sharding.total_shards == 4u64
+        assert runtime.cfg.sharding.replica_id == "rep-b"
+        assert runtime.cfg.sharding.collector_id == "col-1"
+
+        std.sys.Env.Test.set("BLOODSTREAM_SHARD_ID", "9")
+        let err_msg: str = load_error(["--config", "/shard.yaml"])
+        assert err_msg.contains("shard_id")
+    }
+}
+
+test "apply_source_groups_at shards deterministically by hash independently of replica_id" {
+    let job: bs_scrape.ScrapeJobConfig = bs_scrape.ScrapeJobConfig {
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        ..bs_scrape.ScrapeJobConfig.default("fleet")
+    }
+    let relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
+    let groups: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "static"
+            targets: [
+                "10.0.0.1:9100",
+                "10.0.0.2:9100",
+                "10.0.0.3:9100",
+                "10.0.0.4:9100",
+                "10.0.0.5:9100",
+                "10.0.0.6:9100",
+                "10.0.0.7:9100",
+                "10.0.0.8:9100",
+            ]
+            labels: [("env", "prod")]
+        },
+    ]
+
+    let total_owned: u64 = 0u64
+    let shard0_json_a: str = ""
+    let shard0_json_b: str = ""
+
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let sharding: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+            mode: bs_scrape.ShardingMode.Hash
+            shard_id: s
+            total_shards: 4u64
+            replica_id: "rep-a"
+            ..bs_scrape.ShardingConfig.default()
+        }
+        let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+        let pool: SharedPool = SharedPool.new(move mgr)
+        let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+        let ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let dests: Vec<bs_pipeline.DestSink> = [
+            bs_pipeline.DestSink { name: "noop", sink: ch.sink() },
+        ]
+        let errs: Vec<str> = []
+
+        let ok: bool = apply_source_groups_at(
+            pool,
+            0u64,
+            job,
+            "static",
+            groups.view_of(),
+            relabel,
+            sharding,
+            1_000_000_000u64,
+            1_700_000_000_000_000_000i64,
+            dests.view_of(),
+            sm,
+            pm,
+            mut errs,
+        )
+        assert ok
+        assert errs.is_empty()
+        total_owned += pool.active_target_count()
+        if s == 0u64 {
+            shard0_json_a = pool.render_targets_json()
+        }
+        close_dest_sinks(move dests)
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ch)
+        sm.close()
+        pm.close()
+        pool.close()
+        s += 1u64
+    }
+    assert total_owned == 8u64
+
+    // Replica B on shard 0 owns the exact same targets as Replica A on shard 0.
+    let sharding_b: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+        mode: bs_scrape.ShardingMode.Hash
+        shard_id: 0u64
+        total_shards: 4u64
+        replica_id: "rep-b"
+        ..bs_scrape.ShardingConfig.default()
+    }
+    let mgr_b: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool_b: SharedPool = SharedPool.new(move mgr_b)
+    let sm_b: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm_b: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+    let dests_b: Vec<bs_pipeline.DestSink> = [
+        bs_pipeline.DestSink { name: "noop", sink: ch_b.sink() },
+    ]
+    let errs_b: Vec<str> = []
+
+    let ok_b: bool = apply_source_groups_at(
+        pool_b,
+        0u64,
+        job,
+        "static",
+        groups.view_of(),
+        relabel,
+        sharding_b,
+        1_000_000_000u64,
+        1_700_000_000_000_000_000i64,
+        dests_b.view_of(),
+        sm_b,
+        pm_b,
+        mut errs_b,
+    )
+    assert ok_b
+    shard0_json_b = pool_b.render_targets_json()
+    assert shard0_json_a == shard0_json_b
+
+    close_dest_sinks(move dests_b)
+    std.sync.Channel.release<bs_core.TypedMetricBatch>(move ch_b)
+    sm_b.close()
+    pm_b.close()
+    pool_b.close()
+}
+
+test "ScraperHttpHandler /targets includes sharding metadata cleanly" {
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let sharding_cfg: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+        mode: bs_scrape.ShardingMode.Hash
+        shard_id: 2u64
+        total_shards: 4u64
+        replica_id: "rep-b"
+        cluster: "prod-eu"
+        ..bs_scrape.ShardingConfig.default()
+    }
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move pool,
+        move sm,
+        move pm,
+        move ready_flag,
+        move ShardingSummary.from_config(sharding_cfg),
+    )
+
+    let resp = handler.dispatch(http.Method.Get, "/targets")
+    assert resp.status == 200u16
+    let body: str = resp_body_text(move resp)
+    assert body.contains("\"status\":\"success\"")
+    assert body.contains("\"activeTargets\":[]")
+    assert body.contains("\"droppedTargetsCount\":0")
+    assert body.contains("\"sharding\":{\"mode\":\"hash\",\"shardId\":2,\"totalShards\":4,\"replicaId\":\"rep-b\",\"collectorId\":\"rep-b\",\"cluster\":\"prod-eu\"}")
+
+    handler.close()
+}
+
+test "validate_runtime_config supports sink none, fan-out, and rejects invalid remote_write" {
+    let rw_only_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    queue_size: 32\n    workers: 2\n    headers:\n      X-Scope-OrgID: \"tenant-a\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let fanout_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  allow_private_ips: false\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    queue_size: 16\n    workers: 1\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_rw_tls_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    tls_config:\n      server_name: \"other.example.com\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_rw_url_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"ftp://mimir.example.com/api/v1/push\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/rw_only.yaml", std.bytes.of_str(rw_only_yaml))?
+        let r1: RuntimeConfig = load_runtime_config(["--config", "/rw_only.yaml"])?
+        assert r1.cfg.sink == "none"
+        assert r1.cfg.remote_write.len() == 1u64
+        assert r1.cfg.remote_write[0u64].effective_name(0u64) == "mimir"
+        assert (to_pipeline_config(r1.cfg)?).sink_name == "none"
+
+        std.sys.Fs.write("/fanout.yaml", std.bytes.of_str(fanout_yaml))?
+        let r2: RuntimeConfig = load_runtime_config(["--config", "/fanout.yaml"])?
+        assert r2.cfg.sink == "clickhouse"
+        assert r2.cfg.remote_write.len() == 1u64
+
+        std.sys.Fs.write("/bad_rw_tls.yaml", std.bytes.of_str(bad_rw_tls_yaml))?
+        let msg_tls: str = load_error(["--config", "/bad_rw_tls.yaml"])
+        assert msg_tls.contains("server_name")
+
+        std.sys.Fs.write("/bad_rw_url.yaml", std.bytes.of_str(bad_rw_url_yaml))?
+        let msg_url: str = load_error(["--config", "/bad_rw_url.yaml"])
+        assert msg_url.contains("http:// or https://")
+    }
+}
+
+test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 batch" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
+        let ok_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        ok_hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "2")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/v1/push" },
+            204u16,
+            move ok_hdrs,
+            [],
+        ))
+
+        let rw_cfg: bs_scrape.RemoteWriteDestConfig = bs_scrape.RemoteWriteDestConfig {
+            name: "mimir"
+            url: "https://mimir.example.com/api/v1/push"
+            headers: [("X-Scope-OrgID", "tenant-1")]
+            queue_size: 8u64
+            workers: 1u64
+            batch_max_rows: 100u64
+            batch_max_bytes: 1_048_576u64
+            batch_flush_ms: 1_000u64
+            retry_max_attempts: 2u64
+            retry_initial_ms: 10u64
+            retry_max_ms: 50u64
+        }
+
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedRwBatch> = std.sync.Channel.new<EncodedRwBatch>(8u64)
+        let flush_sinks: Vec<std.sync.Sink<EncodedRwBatch>> = [flush_ch.sink()]
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+        let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+        let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
+        assert batch.total_rows() == 5u64
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_rw_encoded_batcher(
+            "mimir",
+            rw_cfg.batch_max_rows,
+            rw_cfg.batch_max_bytes,
+            rw_cfg.batch_flush_ms,
+            ingest_ch,
+            flush_sinks.view_of(),
+            pm,
+            true,
+        )
+        run_rw_flush_worker("mimir", rw_cfg, 0u64, flush_ch, pm, stop_flag, drain_deadline_ns)
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some(bs_scrape.PRW2_CONTENT_TYPE)
+        assert reqs[0u64].headers.get("Content-Encoding") == .Some("snappy")
+        assert reqs[0u64].headers.get("X-Prometheus-Remote-Write-Version") == .Some(bs_scrape.PRW2_VERSION_HEADER)
+        assert reqs[0u64].headers.get("X-Scope-OrgID") == .Some("tenant-1")
+
+        let prom_text: str = pm.export_prometheus()
+        assert prom_text.contains("bloodstream_written_samples_total{sink=\"mimir\"}")
+        assert prom_text.contains("bloodstream_bytes_sent_total{sink=\"mimir\"}")
+        assert !prom_text.contains("bloodstream_failed_samples_total{sink=\"mimir\"}")
+
+        ingest_sink.release()
+        std.Vec.drain_with<std.sync.Sink<EncodedRwBatch>>(
+            move flush_sinks,
+            |move s| { s.release() },
+        )
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
+        std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        pm.close()
+    }
+}
+
+priv fn build_rw_series_batch(ts_ns: i64, val_offset: f64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let svc_id: u32 = b.strings.intern("api")
+    let inst_id: u32 = b.strings.intern("10.0.0.1:9100")
+    let desc_id: u32 = b.strings.intern("desc")
+    let unit_id: u32 = b.strings.intern("1")
+    let k_id: u32 = b.strings.intern("shard_label")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let name_id: u32 = b.strings.intern("series_metric_$i")
+        let v_id: u32 = b.strings.intern("v$i")
+        b.push_gauge_ids(
+            bs_core.RowHeaderIds {
+                metric_name_id: name_id
+                service_name_id: svc_id
+                instance_id: inst_id
+                description_id: desc_id
+                unit_id: unit_id
+                start_time_ns: 0i64
+                time_ns: ts_ns
+                flags: bs_core.FLAG_NONE
+            },
+            i.to_f64() + val_offset,
+            [k_id],
+            [v_id],
+            [],
+            [],
+            0u64,
+        )
+        i += 1u64
+    }
+    b
+}
+
+test "partition_batch_for_rw_workers keeps series sticky across batches and distributes across shards" {
+    let b1: bs_core.TypedMetricBatch = build_rw_series_batch(1_700_000_000_000_000_000i64, 0.0f64)
+    let b2: bs_core.TypedMetricBatch = build_rw_series_batch(1_700_000_015_000_000_000i64, 100.0f64)
+    let shards1: Vec<bs_core.TypedMetricBatch> = partition_batch_for_rw_workers(b1, 4u64)
+    let shards2: Vec<bs_core.TypedMetricBatch> = partition_batch_for_rw_workers(b2, 4u64)
+    assert shards1.len() == 4u64
+    assert shards2.len() == 4u64
+
+    let total1: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < 4u64 {
+        let s1: bs_core.TypedMetricBatch = shards1[wi]
+        let s2: bs_core.TypedMetricBatch = shards2[wi]
+        assert s1.total_rows() == s2.total_rows()
+        if s1.total_rows() > 0u64 {
+            non_empty += 1u64
+        }
+        total1 += s1.total_rows()
+        let ri: u64 = 0u64
+        while ri < s1.gauges.common.rows {
+            let n1: [u8] = s1.strings.get_bytes(s1.gauges.common.metric_name_ids[ri])
+            let n2: [u8] = s2.strings.get_bytes(s2.gauges.common.metric_name_ids[ri])
+            assert std.bytes.eq(n1, n2)
+            assert s2.gauges.values[ri] == s1.gauges.values[ri] + 100.0f64
+            ri += 1u64
+        }
+        wi += 1u64
+    }
+    assert total1 == 16u64
+    assert non_empty >= 2u64
+}
+
+test "validate_runtime_config rejects excessive total runtime task budget" {
+    let huge_yaml: str = "global:\n  sink: noop\n  workers: 100\n  max_concurrent_scrapes: 128\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    workers: 16\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/huge_tasks.yaml", std.bytes.of_str(huge_yaml))?
+        let msg: str = load_error(["--config", "/huge_tasks.yaml"])
+        assert msg.contains("exceeds budget")
+        assert msg.contains("240")
+    }
+}
+
+test "fanout_stale_batch_with_retry retries only the overflowing destination" {
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(1u64)
+    let dests: Vec<bs_pipeline.DestSink> = [
+        bs_pipeline.DestSink { name: "clickhouse", sink: ch_a.sink() },
+        bs_pipeline.DestSink { name: "mimir", sink: ch_b.sink() },
+    ]
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(2u64)
+
+    // Pre-fill ch_b so only mimir overflows on the stale batch.
+    let blocker: bs_core.TypedMetricBatch = build_multitable_test_batch()
+    assert dests[1u64].sink.try_send(move blocker) is .Ok(())
+
+    let warnings: Vec<str> = []
+    let stale: bs_core.TypedMetricBatch = build_multitable_test_batch()
+    provide { std.sys.Stdio.Null } {
+        fanout_stale_batch_with_retry("job=api", move stale, pool, dests.view_of(), pm, mut warnings)
+        assert ch_a.len() == 1u64
+        assert ch_b.len() == 1u64
+        assert warnings.len() == 1u64
+        assert warnings[0u64].contains("queued stale batch for retry")
+
+        // Drain blocker from ch_b, then run drain_pending_stale_retries.
+        assert ch_b.try_recv() is .Ok(_)
+        assert ch_b.len() == 0u64
+        drain_pending_stale_retries(pool, dests.view_of(), pm)
+        assert ch_a.len() == 1u64
+        assert ch_b.len() == 1u64
+    }
+
+    close_dest_sinks(move dests)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
+    pool.close()
+    pm.close()
+}

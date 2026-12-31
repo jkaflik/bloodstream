@@ -74,6 +74,16 @@ RUN set -eux; \
     esac; \
     BLOOD_CPU="${cpu}" blood build bloodstream_metrics.main --release --lto thin -o /out/bloodstream-metrics
 
+FROM build-base AS build-scraper
+ARG TARGETARCH
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) cpu="x86-64-v2" ;; \
+      arm64) cpu="generic" ;; \
+      *) cpu="generic" ;; \
+    esac; \
+    BLOOD_CPU="${cpu}" blood build bloodstream_scraper.main --release --lto thin -o /out/bloodstream-scraper
+
 FROM ubuntu:24.04 AS otel
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -124,3 +134,19 @@ USER 65532:65532
 EXPOSE 4317 4318
 
 ENTRYPOINT ["/usr/local/bin/bloodstream-metrics"]
+
+FROM ubuntu:24.04 AS scraper
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV MALLOC_ARENA_MAX=2
+
+COPY --from=build-scraper /out/bloodstream-scraper /usr/local/bin/bloodstream-scraper
+
+USER 65532:65532
+
+EXPOSE 9091
+
+ENTRYPOINT ["/usr/local/bin/bloodstream-scraper"]

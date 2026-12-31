@@ -1,0 +1,1133 @@
+/// Comprehensive tests for Milestone 2 typed Prometheus `0.0.4` / OpenMetrics `1.0` parsing,
+/// classic histogram & summary reconstruction, counter reset/start-time tracking, and staleness.
+namespace bs_scrape
+
+priv fn tp_test_ctx(
+    job_name: str,
+    instance: str,
+    target_labels: Vec<(str, str)>,
+    scrape_time_ns: i64,
+    honor_labels: bool,
+    honor_timestamps: bool,
+    sample_limit: u64,
+    max_expanded_bytes: u64,
+) -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        target_labels: target_labels.clone()
+        scrape_time_ns: scrape_time_ns
+        honor_labels: honor_labels
+        honor_timestamps: honor_timestamps
+        sample_limit: sample_limit
+        max_expanded_bytes: max_expanded_bytes
+        include_untyped_as_gauge: true
+    }
+}
+
+priv fn tp_test_ctx_untyped(
+    job_name: str,
+    instance: str,
+    scrape_time_ns: i64,
+    include_untyped_as_gauge: bool,
+) -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        target_labels: []
+        scrape_time_ns: scrape_time_ns
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: 0u64
+        max_expanded_bytes: DEFAULT_MAX_EXPANDED_BYTES
+        include_untyped_as_gauge: include_untyped_as_gauge
+    }
+}
+
+priv fn tp_test_find_attr(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+) -> Option<str> {
+    let (start, end): (u64, u64) = common.attr_range(row)
+    let i: u64 = start
+    while i < end {
+        if batch.strings.get_str(common.attr_key_ids[i]) == key {
+            return .Some(batch.strings.get_str(common.attr_val_ids[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_test_find_res_attr(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+) -> Option<str> {
+    let (start, end): (u64, u64) = common.res_attr_range(row)
+    let i: u64 = start
+    while i < end {
+        if batch.strings.get_str(common.res_attr_key_ids[i]) == key {
+            return .Some(batch.strings.get_str(common.res_attr_val_ids[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_test_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bucket_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.histograms.bucket_offsets[row].to_u64()
+    let out: Vec<u64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.bucket_counts[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_test_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bounds_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.histograms.bounds_offsets[row].to_u64()
+    let out: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.explicit_bounds[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_test_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.summaries.quantile_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.summaries.quantile_offsets[row].to_u64()
+    let qs: Vec<f64> = []
+    let vs: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        qs.push(batch.summaries.quantiles[i])
+        vs.push(batch.summaries.quantile_values[i])
+        i += 1u64
+    }
+    (qs, vs)
+}
+
+priv fn tp_test_find_gauge_row(batch: bs_core.TypedMetricBatch, metric_name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < batch.gauges.common.rows {
+        if batch.strings.get_str(batch.gauges.common.metric_name_ids[i]) == metric_name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tp_test_assert_fails(
+    payload: str,
+    ctx: ParseTargetContext,
+    format: ExpositionFormat,
+    expected: ScrapeErrorKind,
+) {
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let res: Result<ScrapeStats, ScrapeError> = try parse_exposition_typed(payload, ctx, format, mut batch, mut scratch, mut state)
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+priv fn tp_test_assert_batches_equal(a: bs_core.TypedMetricBatch, b: bs_core.TypedMetricBatch) {
+    assert a.gauges.common.rows == b.gauges.common.rows
+    assert a.sums.common.rows == b.sums.common.rows
+    assert a.histograms.common.rows == b.histograms.common.rows
+    assert a.summaries.common.rows == b.summaries.common.rows
+    assert a.exemplars_count == b.exemplars_count
+    assert a.incomplete_families == b.incomplete_families
+
+    let gi: u64 = 0u64
+    while gi < a.gauges.common.rows {
+        assert a.strings.get_str(a.gauges.common.metric_name_ids[gi]) == b.strings.get_str(b.gauges.common.metric_name_ids[gi])
+        assert a.gauges.common.time_ns[gi] == b.gauges.common.time_ns[gi]
+        assert a.gauges.common.start_time_ns[gi] == b.gauges.common.start_time_ns[gi]
+        assert a.gauges.common.flags[gi] == b.gauges.common.flags[gi]
+        assert a.gauges.values[gi] == b.gauges.values[gi]
+        gi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < a.sums.common.rows {
+        assert a.strings.get_str(a.sums.common.metric_name_ids[si]) == b.strings.get_str(b.sums.common.metric_name_ids[si])
+        assert a.sums.common.time_ns[si] == b.sums.common.time_ns[si]
+        assert a.sums.common.start_time_ns[si] == b.sums.common.start_time_ns[si]
+        assert a.sums.common.flags[si] == b.sums.common.flags[si]
+        assert a.sums.values[si] == b.sums.values[si]
+        assert a.sums.is_monotonic[si] == b.sums.is_monotonic[si]
+        assert a.sums.aggregation_temporality[si] == b.sums.aggregation_temporality[si]
+        si += 1u64
+    }
+
+    let hi: u64 = 0u64
+    while hi < a.histograms.common.rows {
+        assert a.strings.get_str(a.histograms.common.metric_name_ids[hi]) == b.strings.get_str(b.histograms.common.metric_name_ids[hi])
+        assert a.histograms.common.time_ns[hi] == b.histograms.common.time_ns[hi]
+        assert a.histograms.common.start_time_ns[hi] == b.histograms.common.start_time_ns[hi]
+        assert a.histograms.counts[hi] == b.histograms.counts[hi]
+        assert a.histograms.sums[hi] == b.histograms.sums[hi]
+        assert tp_test_hist_buckets(a, hi) == tp_test_hist_buckets(b, hi)
+        assert tp_test_hist_bounds(a, hi) == tp_test_hist_bounds(b, hi)
+        hi += 1u64
+    }
+
+    let ui: u64 = 0u64
+    while ui < a.summaries.common.rows {
+        assert a.strings.get_str(a.summaries.common.metric_name_ids[ui]) == b.strings.get_str(b.summaries.common.metric_name_ids[ui])
+        assert a.summaries.common.time_ns[ui] == b.summaries.common.time_ns[ui]
+        assert a.summaries.common.start_time_ns[ui] == b.summaries.common.start_time_ns[ui]
+        assert a.summaries.counts[ui] == b.summaries.counts[ui]
+        assert a.summaries.sums[ui] == b.summaries.sums[ui]
+        let (aq, av): (Vec<f64>, Vec<f64>) = tp_test_summary_quantiles(a, ui)
+        let (bq, bv): (Vec<f64>, Vec<f64>) = tp_test_summary_quantiles(b, ui)
+        assert aq == bq
+        assert av == bv
+        ui += 1u64
+    }
+}
+
+test "parser_typed OpenMetrics 1.0 full fixture with exemplars, UNIT, _created, and exact ns timestamps" {
+    let payload: str = ""
+    payload.push("# HELP node_temp Temperature in \"celsius\"\\nline2\n")
+    payload.push("# TYPE node_temp gauge\n")
+    payload.push("# UNIT node_temp celsius\n")
+    payload.push("node_temp{zone=\"a\"} 42.5 1700000000.123456789\n")
+    payload.push("# HELP http_requests Total HTTP requests\n")
+    payload.push("# TYPE http_requests counter\n")
+    payload.push("# UNIT http_requests requests\n")
+    payload.push("http_requests_total{method=\"GET\"} 15 1700000001.5 # {trace_id=\"abc123\"} 1 1700000001.5\n")
+    payload.push("http_requests_created{method=\"GET\"} 1699999900.25 1700000001.5\n")
+    payload.push("# HELP req_duration Request duration\n")
+    payload.push("# TYPE req_duration histogram\n")
+    payload.push("# UNIT req_duration seconds\n")
+    payload.push("req_duration_bucket{path=\"/api\",le=\"0.1\"} 2 1700000002 # {trace_id=\"h1\"} 0.08 1700000002.1\n")
+    payload.push("req_duration_bucket{path=\"/api\",le=\"0.5\"} 5 1700000002\n")
+    payload.push("req_duration_bucket{path=\"/api\",le=\"+Inf\"} 8 1700000002\n")
+    payload.push("req_duration_sum{path=\"/api\"} 3.75 1700000002\n")
+    payload.push("req_duration_count{path=\"/api\"} 8 1700000002\n")
+    payload.push("req_duration_created{path=\"/api\"} 1699999800 1700000002\n")
+    payload.push("# HELP rpc_latency RPC latency summary\n")
+    payload.push("# TYPE rpc_latency summary\n")
+    payload.push("# UNIT rpc_latency seconds\n")
+    payload.push("rpc_latency{svc=\"auth\",quantile=\"0.99\"} 0.42 1700000003\n")
+    payload.push("rpc_latency{svc=\"auth\",quantile=\"0.5\"} 0.12 1700000003\n")
+    payload.push("rpc_latency_sum{svc=\"auth\"} 12.5 1700000003\n")
+    payload.push("rpc_latency_count{svc=\"auth\"} 50 1700000003\n")
+    payload.push("rpc_latency_created{svc=\"auth\"} 1699999700.5 1700000003\n")
+    payload.push("# HELP build_info Build metadata\n")
+    payload.push("# TYPE build_info info\n")
+    payload.push("build_info{version=\"1.2.3\"} 1 1.7e9\n")
+    payload.push("# HELP mode_state Active mode\n")
+    payload.push("# TYPE mode_state stateset\n")
+    payload.push("mode_state{mode_state=\"active\"} 1 1700000004\n")
+    payload.push("# EOF\n")
+
+    let ctx: ParseTargetContext = tp_test_ctx(
+        "api",
+        "10.0.0.1:9100",
+        [("env", "prod")],
+        1_700_000_010_000_000_000i64,
+        false,
+        true,
+        0u64,
+        DEFAULT_MAX_EXPANDED_BYTES,
+    )
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+
+    let stats: ScrapeStats = parse_exposition_typed(
+        payload,
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        mut batch,
+        mut scratch,
+        mut state,
+    ) catch { e => { dbg(e.msg); assert false; ScrapeStats.empty() } }
+
+    assert stats.exemplars_seen == 2u64
+    assert batch.exemplars_count == 2u64
+    assert stats.counter_resets == 0u64
+    assert stats.incomplete_families == 0u64
+    assert stats.stale_markers == 0u64
+    assert batch.gauges.common.rows == 3u64
+    assert batch.sums.common.rows == 1u64
+    assert batch.histograms.common.rows == 1u64
+    assert batch.summaries.common.rows == 1u64
+    assert stats.samples_emitted == 6u64
+
+    // Gauge check (with quote+newline unescape, unit, exact ns timestamp, resource attrs)
+    let g_idx: u64 = tp_test_find_gauge_row(batch, "node_temp") ?? 999u64
+    assert g_idx == 0u64
+    assert batch.gauges.values[g_idx] == 42.5f64
+    assert batch.gauges.common.time_ns[g_idx] == 1_700_000_000_123_456_789i64
+    assert batch.strings.get_str(batch.gauges.common.unit_ids[g_idx]) == "celsius"
+    assert batch.strings.get_str(batch.gauges.common.description_ids[g_idx]) == "Temperature in \"celsius\"\nline2"
+    assert tp_test_find_attr(batch, batch.gauges.common, g_idx, "zone") == .Some("a")
+    assert tp_test_find_attr(batch, batch.gauges.common, g_idx, "env") == .Some("prod")
+    assert tp_test_find_res_attr(batch, batch.gauges.common, g_idx, "service.name") == .Some("api")
+    assert tp_test_find_res_attr(batch, batch.gauges.common, g_idx, "service.instance.id") == .Some("10.0.0.1:9100")
+
+    // Info & stateset emitted as gauges with scientific-notation timestamp
+    let info_idx: u64 = tp_test_find_gauge_row(batch, "build_info") ?? 999u64
+    assert info_idx == 1u64
+    assert batch.gauges.common.time_ns[info_idx] == 1_700_000_000_000_000_000i64
+    assert tp_test_find_attr(batch, batch.gauges.common, info_idx, "version") == .Some("1.2.3")
+    let ss_idx: u64 = tp_test_find_gauge_row(batch, "mode_state") ?? 999u64
+    assert ss_idx == 2u64
+    assert batch.gauges.values[ss_idx] == 1.0f64
+
+    // Counter check (_total kept, _created -> start_time_ns, NOT emitted as separate row)
+    assert batch.strings.get_str(batch.sums.common.metric_name_ids[0u64]) == "http_requests_total"
+    assert batch.strings.get_str(batch.sums.common.unit_ids[0u64]) == "requests"
+    assert batch.sums.values[0u64] == 15.0f64
+    assert batch.sums.common.start_time_ns[0u64] == 1_699_999_900_250_000_000i64
+    assert batch.sums.common.time_ns[0u64] == 1_700_000_001_500_000_000i64
+    assert batch.sums.is_monotonic[0u64]
+    assert batch.sums.aggregation_temporality[0u64] == bs_core.TEMPORALITY_CUMULATIVE
+    assert batch.sums.common.flags[0u64] == bs_core.FLAG_NONE
+
+    // Histogram check (per-bucket deltas: [2, 3, 3], bounds: [0.1, 0.5], _created -> start_time_ns)
+    assert batch.strings.get_str(batch.histograms.common.metric_name_ids[0u64]) == "req_duration"
+    assert batch.strings.get_str(batch.histograms.common.unit_ids[0u64]) == "seconds"
+    assert batch.histograms.common.start_time_ns[0u64] == 1_699_999_800_000_000_000i64
+    assert batch.histograms.counts[0u64] == 8u64
+    assert batch.histograms.sums[0u64] == 3.75f64
+    assert tp_test_hist_bounds(batch, 0u64) == [0.1f64, 0.5f64]
+    assert tp_test_hist_buckets(batch, 0u64) == [2u64, 3u64, 3u64]
+    assert batch.histograms.aggregation_temporality[0u64] == bs_core.TEMPORALITY_CUMULATIVE
+
+    // Summary check (quantiles sorted [0.5, 0.99], _created -> start_time_ns)
+    assert batch.strings.get_str(batch.summaries.common.metric_name_ids[0u64]) == "rpc_latency"
+    assert batch.strings.get_str(batch.summaries.common.unit_ids[0u64]) == "seconds"
+    assert batch.summaries.common.start_time_ns[0u64] == 1_699_999_700_500_000_000i64
+    assert batch.summaries.counts[0u64] == 50u64
+    assert batch.summaries.sums[0u64] == 12.5f64
+    let (qs, qvs): (Vec<f64>, Vec<f64>) = tp_test_summary_quantiles(batch, 0u64)
+    assert qs == [0.5f64, 0.99f64]
+    assert qvs == [0.12f64, 0.42f64]
+}
+
+test "parser_typed OpenMetrics EOF validation rejects missing EOF and trailing lines" {
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    tp_test_assert_fails(
+        "# TYPE up gauge\nup 1\n",
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        ScrapeErrorKind.Parse,
+    )
+    tp_test_assert_fails(
+        "# TYPE up gauge\nup 1\n# EOF\nextra_metric 2\n",
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        ScrapeErrorKind.Parse,
+    )
+    tp_test_assert_fails(
+        "# TYPE up gauge\nup 1\n# EOF\n# stray comment\n",
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        ScrapeErrorKind.Parse,
+    )
+}
+
+test "parser_typed 1-byte chunked streaming parity for OpenMetrics and Prometheus 0.0.4" {
+    let om_payload: str =
+        "# HELP reqs requests\n# TYPE reqs counter\nreqs_total{a=\"1\"} 9 1700000000.25 # {id=\"x\"} 1\nreqs_created{a=\"1\"} 1699999999\n# TYPE lat histogram\nlat_bucket{le=\"1\"} 3 1700000001\nlat_bucket{le=\"+Inf\"} 5 1700000001\nlat_sum 4.2 1700000001\nlat_count 5 1700000001\n# EOF\n"
+
+    let prom_payload: str =
+        "# HELP temp C\r\n# TYPE temp gauge\r\ntemp{z=\"1\"} 21.5 1700000000000\r\n# TYPE hits_total counter\r\nhits_total 42 1700000001000\r\n# TYPE dur summary\r\ndur{quantile=\"0.95\"} 0.8 1700000002000\r\ndur{quantile=\"0.5\"} 0.2 1700000002000\r\ndur_sum 10 1700000002000\r\ndur_count 20 1700000002000"
+
+    let ctx: ParseTargetContext = tp_test_ctx("app", "127.0.0.1:8080", [], 5_000_000_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+
+    // OpenMetrics single vs 1-byte
+    let om_single: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let om_s1: ScrapeScratch = ScrapeScratch.new()
+    let om_st1: TargetScrapeState = TargetScrapeState.default()
+    let _ = parse_exposition_typed(om_payload, ctx, ExpositionFormat.OpenMetrics, mut om_single, mut om_s1, mut om_st1) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    let om_chunked: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let om_s2: ScrapeScratch = ScrapeScratch.new()
+    let om_st2: TargetScrapeState = TargetScrapeState.default()
+    let om_p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
+    let om_bytes: [u8] = om_payload
+    let i: u64 = 0u64
+    while i < om_bytes.len {
+        om_p.feed(om_bytes[i..i + 1u64], mut om_chunked, mut om_s2) catch { _ => assert false }
+        i += 1u64
+    }
+    let _ = om_p.finish(mut om_chunked, mut om_s2, mut om_st2) catch { _ => { assert false; ScrapeStats.empty() } }
+    tp_test_assert_batches_equal(om_single, om_chunked)
+
+    // Prometheus 0.0.4 single vs 1-byte (no trailing newline, CRLF)
+    let pr_single: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let pr_s1: ScrapeScratch = ScrapeScratch.new()
+    let pr_st1: TargetScrapeState = TargetScrapeState.default()
+    let _ = parse_exposition_typed(prom_payload, ctx, ExpositionFormat.PrometheusText, mut pr_single, mut pr_s1, mut pr_st1) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    let pr_chunked: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let pr_s2: ScrapeScratch = ScrapeScratch.new()
+    let pr_st2: TargetScrapeState = TargetScrapeState.default()
+    let pr_p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.PrometheusText)
+    let pr_bytes: [u8] = prom_payload
+    let j: u64 = 0u64
+    while j < pr_bytes.len {
+        pr_p.feed(pr_bytes[j..j + 1u64], mut pr_chunked, mut pr_s2) catch { _ => assert false }
+        j += 1u64
+    }
+    let _ = pr_p.finish(mut pr_chunked, mut pr_s2, mut pr_st2) catch { _ => { assert false; ScrapeStats.empty() } }
+    tp_test_assert_batches_equal(pr_single, pr_chunked)
+}
+
+test "parser_typed classic histogram sorting, multi-label, and incomplete family rules" {
+    let payload: str = ""
+    payload.push("# TYPE req_dur histogram\n")
+    payload.push("req_dur_bucket{route=\"/a\",le=\"+Inf\"} 10 1000\n")
+    payload.push("req_dur_bucket{route=\"/a\",le=\"0.5\"} 7 1000\n")
+    payload.push("req_dur_bucket{route=\"/a\",le=\"0.1\"} 2 1000\n")
+    payload.push("req_dur_sum{route=\"/a\"} 4.0 1000\n")
+    payload.push("req_dur_count{route=\"/a\"} 10 1000\n")
+    // Second label set: missing +Inf, has _count -> synthesize inf_count=6, incomplete_families += 1
+    payload.push("req_dur_bucket{route=\"/b\",le=\"1.0\"} 4 2000\n")
+    payload.push("req_dur_sum{route=\"/b\"} 3.0 2000\n")
+    payload.push("req_dur_count{route=\"/b\"} 6 2000\n")
+    // Third label set: bucketless _sum/_count -> skipped, incomplete_families += 1
+    payload.push("req_dur_sum{route=\"/c\"} 9.0 3000\n")
+    payload.push("req_dur_count{route=\"/c\"} 2 3000\n")
+
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 99_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    assert batch.histograms.common.rows == 2u64
+    assert stats.incomplete_families == 2u64
+    assert batch.incomplete_families == 2u64
+
+    // Row 0 (/a): bounds sorted [0.1, 0.5], deltas [2, 5, 3]
+    assert tp_test_find_attr(batch, batch.histograms.common, 0u64, "route") == .Some("/a")
+    assert tp_test_hist_bounds(batch, 0u64) == [0.1f64, 0.5f64]
+    assert tp_test_hist_buckets(batch, 0u64) == [2u64, 5u64, 3u64]
+    assert batch.histograms.counts[0u64] == 10u64
+    assert batch.histograms.common.time_ns[0u64] == 1_000_000_000i64
+
+    // Row 1 (/b): synthesized +Inf from _count=6 -> deltas [4, 2]
+    assert tp_test_find_attr(batch, batch.histograms.common, 1u64, "route") == .Some("/b")
+    assert tp_test_hist_bounds(batch, 1u64) == [1.0f64]
+    assert tp_test_hist_buckets(batch, 1u64) == [4u64, 2u64]
+    assert batch.histograms.counts[1u64] == 6u64
+    assert batch.histograms.common.time_ns[1u64] == 2_000_000_000i64
+}
+
+test "parser_typed summary reconstruction sorting and multiple label sets" {
+    let payload: str = ""
+    payload.push("# TYPE job_sec summary\n")
+    payload.push("job_sec{q=\"b\",quantile=\"0.99\"} 5.0\n")
+    payload.push("job_sec{q=\"b\",quantile=\"0.5\"} 1.0\n")
+    payload.push("job_sec_sum{q=\"b\"} 20.0\n")
+    payload.push("job_sec_count{q=\"b\"} 8\n")
+    payload.push("job_sec{q=\"a\",quantile=\"0.9\"} 2.5\n")
+    payload.push("job_sec{q=\"a\",quantile=\"0.1\"} 0.3\n")
+    payload.push("job_sec{q=\"a\",quantile=\"0.5\"} 1.2\n")
+    payload.push("job_sec_sum{q=\"a\"} 14.0\n")
+    payload.push("job_sec_count{q=\"a\"} 10\n")
+
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 50_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    assert batch.summaries.common.rows == 2u64
+    assert stats.samples_emitted == 2u64
+
+    assert tp_test_find_attr(batch, batch.summaries.common, 0u64, "q") == .Some("b")
+    let (q0, v0): (Vec<f64>, Vec<f64>) = tp_test_summary_quantiles(batch, 0u64)
+    assert q0 == [0.5f64, 0.99f64]
+    assert v0 == [1.0f64, 5.0f64]
+    assert batch.summaries.counts[0u64] == 8u64
+
+    assert tp_test_find_attr(batch, batch.summaries.common, 1u64, "q") == .Some("a")
+    let (q1, v1): (Vec<f64>, Vec<f64>) = tp_test_summary_quantiles(batch, 1u64)
+    assert q1 == [0.1f64, 0.5f64, 0.9f64]
+    assert v1 == [0.3f64, 1.2f64, 2.5f64]
+    assert batch.summaries.counts[1u64] == 10u64
+}
+
+test "parser_typed counter reset detection and _created override across consecutive scrapes" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: val=10 at t1
+    let t1: i64 = 1_700_000_010_000_000_000i64
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("api", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total{code=\"200\"} 10\n# EOF\n",
+        c1,
+        ExpositionFormat.OpenMetrics,
+        mut b1,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.counter_resets == 0u64
+    assert b1.sums.common.start_time_ns[0u64] == t1
+
+    // Scrape 2: val=25 at t2 -> monotonic increase, preserves start=t1
+    let t2: i64 = 1_700_000_025_000_000_000i64
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("api", "h:1", [], t2, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st2: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total{code=\"200\"} 25\n# EOF\n",
+        c2,
+        ExpositionFormat.OpenMetrics,
+        mut b2,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st2.counter_resets == 0u64
+    assert b2.sums.common.start_time_ns[0u64] == t1
+
+    // Scrape 3: val=3 at t3 -> counter reset detected, start updated to t3
+    let t3: i64 = 1_700_000_040_000_000_000i64
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("api", "h:1", [], t3, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total{code=\"200\"} 3\n# EOF\n",
+        c3,
+        ExpositionFormat.OpenMetrics,
+        mut b3,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.counter_resets == 1u64
+    assert b3.sums.common.start_time_ns[0u64] == t3
+
+    // Scrape 4: explicit _created overrides start_time_ns and triggers reset detection
+    let t4: i64 = 1_700_000_055_000_000_000i64
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c4: ParseTargetContext = tp_test_ctx("api", "h:1", [], t4, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st4: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total{code=\"200\"} 5\nreqs_created{code=\"200\"} 1700000050.5\n# EOF\n",
+        c4,
+        ExpositionFormat.OpenMetrics,
+        mut b4,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st4.counter_resets == 1u64
+    assert b4.sums.common.start_time_ns[0u64] == 1_700_000_050_500_000_000i64
+}
+
+test "parser_typed staleness semantics on series disappearance and target down transition" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: gauge + counter + histogram active
+    let t1: i64 = 1_000_000_000i64
+    let p1: str = ""
+    p1.push("# TYPE temp gauge\ntemp 10\n")
+    p1.push("# TYPE reqs counter\nreqs_total 5\n")
+    p1.push("# TYPE lat histogram\nlat_bucket{le=\"1\"} 1\nlat_bucket{le=\"+Inf\"} 2\nlat_sum 1.5\nlat_count 2\n")
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.stale_markers == 0u64
+    assert state.active_count() == 3u64
+
+    // Scrape 2: temp & lat disappear, only reqs_total remains -> 2 staleness markers emitted
+    let t2: i64 = 2_000_000_000i64
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t2, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st2: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total 8\n",
+        c2,
+        ExpositionFormat.PrometheusText,
+        mut b2,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st2.stale_markers == 2u64
+    assert state.active_count() == 1u64
+    assert b2.gauges.common.rows == 1u64
+    assert b2.gauges.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(b2.gauges.values[0u64])
+    assert b2.gauges.common.time_ns[0u64] == t2
+    assert b2.histograms.common.rows == 1u64
+    assert b2.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(b2.histograms.sums[0u64])
+    assert b2.histograms.counts[0u64] == 0u64
+    assert b2.histograms.common.start_time_ns[0u64] == t1
+
+    // Scrape 3: still only reqs_total -> NO repeated staleness markers
+    let t3: i64 = 3_000_000_000i64
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t3, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total 9\n",
+        c3,
+        ExpositionFormat.PrometheusText,
+        mut b3,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.stale_markers == 0u64
+    assert b3.gauges.common.rows == 0u64
+    assert b3.histograms.common.rows == 0u64
+
+    // Target Down transition: emit_stale_all marks remaining active series once and clears state
+    let t4: i64 = 4_000_000_000i64
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let down_count: u64 = state.emit_stale_all(t4, mut b4)
+    assert down_count == 1u64
+    assert state.active_count() == 0u64
+    assert b4.sums.common.rows == 1u64
+    assert b4.sums.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(b4.sums.values[0u64])
+    assert b4.sums.common.start_time_ns[0u64] == t1
+    assert b4.sums.common.time_ns[0u64] == t4
+
+    // Second emit_stale_all while still Down emits nothing
+    let b5: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(5_000_000_000i64, mut b5) == 0u64
+}
+
+test "parser_typed missing metadata defaults to gauge and enforces safety bounds" {
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.PrometheusText)
+    p.feed("mystery_metric{k=\"v\"} 7.25\n", mut batch, mut scratch) catch { _ => assert false }
+    let stats: ScrapeStats = p.finish_stateless(mut batch, mut scratch) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert stats.samples_emitted == 1u64
+    assert batch.gauges.common.rows == 1u64
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[0u64]) == "mystery_metric"
+    assert batch.gauges.values[0u64] == 7.25f64
+
+    // sample_limit bound
+    let lim_ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 1u64, DEFAULT_MAX_EXPANDED_BYTES)
+    tp_test_assert_fails("m1 1\nm2 2\n", lim_ctx, ExpositionFormat.PrometheusText, ScrapeErrorKind.SampleLimit)
+
+    // max_expanded_bytes bound
+    let exp_ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, 16u64)
+    tp_test_assert_fails("a_very_long_metric_name 1\n", exp_ctx, ExpositionFormat.PrometheusText, ScrapeErrorKind.BodyTooLarge)
+
+    // DEFAULT_MAX_LINE_BYTES bound
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DEFAULT_MAX_LINE_BYTES + 16u64)
+    bytes.push_str("# ")
+    let i: u64 = 0u64
+    while i < DEFAULT_MAX_LINE_BYTES + 4u64 {
+        bytes.push_byte(97u8)
+        i += 1u64
+    }
+    bytes.push_byte(10u8)
+    let lb_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let lb_scratch: ScrapeScratch = ScrapeScratch.new()
+    let lb_state: TargetScrapeState = TargetScrapeState.default()
+    let lb_res: Result<ScrapeStats, ScrapeError> = try parse_exposition_typed(
+        bytes.view_of(),
+        ctx,
+        ExpositionFormat.PrometheusText,
+        mut lb_batch,
+        mut lb_scratch,
+        mut lb_state,
+    )
+    match lb_res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+    }
+}
+
+test "parser_typed exported_ renaming, fingerprint parity, and bounded TargetScrapeState" {
+    // Fingerprint parity between string slice and StringPool ID helpers
+    let pool: bs_core.StringPool = bs_core.StringPool.new()
+    let m_id: u32 = pool.intern("reqs_total")
+    let job_id: u32 = pool.intern("api")
+    let inst_id: u32 = pool.intern("10.0.0.1:8080")
+    let other_job_id: u32 = pool.intern("worker")
+    let other_inst_id: u32 = pool.intern("10.0.0.2:8080")
+    let k1: u32 = pool.intern("a")
+    let v1: u32 = pool.intern("1")
+    let k2: u32 = pool.intern("b")
+    let v2: u32 = pool.intern("2")
+    let fp_str: u64 = compute_series_fingerprint(
+        bs_core.MetricTableKind.Sum,
+        "reqs_total",
+        "api",
+        "10.0.0.1:8080",
+        [("a", "1"), ("b", "2")],
+    )
+    let fp_ids: u64 = compute_series_fingerprint_ids(
+        bs_core.MetricTableKind.Sum,
+        pool,
+        m_id,
+        job_id,
+        inst_id,
+        [k1, k2],
+        [v1, v2],
+    )
+    assert fp_str == fp_ids
+    let fp_diff_job: u64 = compute_series_fingerprint_ids(
+        bs_core.MetricTableKind.Sum,
+        pool,
+        m_id,
+        other_job_id,
+        inst_id,
+        [k1, k2],
+        [v1, v2],
+    )
+    let fp_diff_inst: u64 = compute_series_fingerprint_ids(
+        bs_core.MetricTableKind.Sum,
+        pool,
+        m_id,
+        job_id,
+        other_inst_id,
+        [k1, k2],
+        [v1, v2],
+    )
+    assert fp_str != fp_diff_job
+    assert fp_str != fp_diff_inst
+
+    // Collision-free exported_ renaming when honor_labels=false
+    let ctx: ParseTargetContext = tp_test_ctx(
+        "svc",
+        "h:1",
+        [("env", "prod")],
+        100i64,
+        false,
+        false,
+        0u64,
+        DEFAULT_MAX_EXPANDED_BYTES,
+    )
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.new(2u64)
+    let _ = parse_exposition_typed(
+        "m{env=\"sample\",exported_env=\"orig\"} 1 999999\nm2 2\nm3 3\n",
+        ctx,
+        ExpositionFormat.PrometheusText,
+        mut batch,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert batch.gauges.common.rows == 3u64
+    assert state.active_count() == 2u64
+    // honor_timestamps=false uses scrape_time_ns=100
+    assert batch.gauges.common.time_ns[0u64] == 100i64
+    assert tp_test_find_attr(batch, batch.gauges.common, 0u64, "env") == .Some("prod")
+    assert tp_test_find_attr(batch, batch.gauges.common, 0u64, "exported_env") == .Some("orig")
+    assert tp_test_find_attr(batch, batch.gauges.common, 0u64, "exported_exported_env") == .Some("sample")
+}
+
+test "parser_typed H2 honor_labels distinguishes job and instance in fingerprint" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: same metric & attrs, differing only in job and instance
+    let t1: i64 = 1_000_000_000i64
+    let p1: str = ""
+    p1.push("# TYPE reqs counter\n")
+    p1.push("reqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 100\n")
+    p1.push("reqs_total{job=\"svc_b\",instance=\"h:2\",env=\"prod\"} 5\n")
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("default", "d:0", [], t1, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.counter_resets == 0u64
+    assert st1.stale_markers == 0u64
+    assert state.active_count() == 2u64
+    assert b1.sums.common.rows == 2u64
+
+    // Scrape 2: both increase monotonically; no collision or false reset
+    let t2: i64 = 2_000_000_000i64
+    let p2: str = ""
+    p2.push("# TYPE reqs counter\n")
+    p2.push("reqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 110\n")
+    p2.push("reqs_total{job=\"svc_b\",instance=\"h:2\",env=\"prod\"} 9\n")
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("default", "d:0", [], t2, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st2: ScrapeStats = parse_exposition_typed(p2, c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st2.counter_resets == 0u64
+    assert st2.stale_markers == 0u64
+    assert b2.sums.common.start_time_ns[0u64] == t1
+    assert b2.sums.common.start_time_ns[1u64] == t1
+
+    // Scrape 3: only svc_a remains -> svc_b emits staleness independently
+    let t3: i64 = 3_000_000_000i64
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("default", "d:0", [], t3, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed(
+        "# TYPE reqs counter\nreqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 120\n",
+        c3,
+        ExpositionFormat.PrometheusText,
+        mut b3,
+        mut scratch,
+        mut state,
+    ) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.counter_resets == 0u64
+    assert st3.stale_markers == 1u64
+    assert state.active_count() == 1u64
+    assert b3.sums.common.rows == 2u64
+    assert b3.sums.common.flags[1u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert b3.strings.get_str(b3.sums.common.service_name_ids[1u64]) == "svc_b"
+    assert b3.strings.get_str(b3.sums.common.instance_ids[1u64]) == "h:2"
+}
+
+test "parser_typed M1 parity defaults, bucket dip, and H4 bucket cap & dedup" {
+    // Missing _sum defaults to 0.0; min/max default to 0.0; bucket dip [5, 3, 7] -> [5, 0, 2]
+    let payload: str = ""
+    payload.push("# TYPE lat histogram\n")
+    payload.push("lat_bucket{le=\"1.0\"} 1\n")
+    payload.push("lat_bucket{le=\"0.1\"} 5\n")
+    payload.push("lat_bucket{le=\"0.5\"} 3\n")
+    payload.push("lat_bucket{le=\"1.0\"} 7\n")
+    payload.push("lat_bucket{le=\"+Inf\"} 9\n")
+    payload.push("lat_count 9\n")
+    payload.push("# TYPE rpc summary\n")
+    payload.push("rpc{quantile=\"0.5\"} 1.2\n")
+    payload.push("rpc_count 4\n")
+
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let _ = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    assert batch.histograms.common.rows == 1u64
+    assert batch.histograms.sums[0u64] == 0.0f64
+    assert batch.histograms.mins[0u64] == 0.0f64
+    assert batch.histograms.maxs[0u64] == 0.0f64
+    assert tp_test_hist_bounds(batch, 0u64) == [0.1f64, 0.5f64, 1.0f64]
+    // Duplicate le="1.0" last-wins (7), dip [5, 3, 7] -> [5, 0, 2], overflow 9 - 7 = 2
+    assert tp_test_hist_buckets(batch, 0u64) == [5u64, 0u64, 2u64, 2u64]
+
+    assert batch.summaries.common.rows == 1u64
+    assert batch.summaries.sums[0u64] == 0.0f64
+
+    // Stale histogram has empty arrays and min/max == 0.0
+    let b_stale: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(200i64, mut b_stale) == 2u64
+    assert b_stale.histograms.common.rows == 1u64
+    assert b_stale.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(b_stale.histograms.sums[0u64])
+    assert b_stale.histograms.counts[0u64] == 0u64
+    assert b_stale.histograms.mins[0u64] == 0.0f64
+    assert b_stale.histograms.maxs[0u64] == 0.0f64
+    assert tp_test_hist_buckets(b_stale, 0u64) == []
+    assert tp_test_hist_bounds(b_stale, 0u64) == [0.1f64, 0.5f64, 1.0f64]
+
+    // H4: exceeding TP_MAX_BUCKETS_PER_GROUP fails with ScrapeErrorKind.Parse
+    let big: str = "# TYPE big_h histogram\n"
+    let bi: u64 = 0u64
+    while bi <= TP_MAX_BUCKETS_PER_GROUP {
+        big.push("big_h_bucket{le=\"$bi\"} $bi\n")
+        bi += 1u64
+    }
+    big.push("big_h_bucket{le=\"+Inf\"} 2000\n")
+    tp_test_assert_fails(big, ctx, ExpositionFormat.PrometheusText, ScrapeErrorKind.Parse)
+}
+
+test "parser_typed M2 OpenMetrics gaugehistogram with _gsum and _gcount" {
+    let payload: str = ""
+    payload.push("# HELP queue_age Age of queued items\n")
+    payload.push("# TYPE queue_age gaugehistogram\n")
+    payload.push("queue_age_bucket{le=\"5\"} 4\n")
+    payload.push("queue_age_bucket{le=\"1\"} 2\n")
+    payload.push("queue_age_bucket{le=\"+Inf\"} 7\n")
+    payload.push("queue_age_gsum 18.5\n")
+    payload.push("queue_age_gcount 7\n")
+    payload.push("# EOF\n")
+
+    let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.OpenMetrics, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    assert stats.samples_emitted == 1u64
+    assert stats.incomplete_families == 0u64
+    assert batch.histograms.common.rows == 1u64
+    assert batch.strings.get_str(batch.histograms.common.metric_name_ids[0u64]) == "queue_age"
+    assert batch.histograms.counts[0u64] == 7u64
+    assert batch.histograms.sums[0u64] == 18.5f64
+    assert batch.histograms.mins[0u64] == 0.0f64
+    assert batch.histograms.maxs[0u64] == 0.0f64
+    assert batch.histograms.aggregation_temporality[0u64] == bs_core.TEMPORALITY_UNSPECIFIED
+    assert tp_test_hist_bounds(batch, 0u64) == [1.0f64, 5.0f64]
+    assert tp_test_hist_buckets(batch, 0u64) == [2u64, 2u64, 3u64]
+}
+
+test "parser_typed M3 Up->Down->Up preserves counter start_time_ns and evicts after retention window" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let t1: i64 = 1_000_000_000i64
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE reqs counter\nreqs_total 10\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+
+    // Down #1 -> emits staleness once, retains tombstone
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(2_000_000_000i64, mut b2) == 1u64
+    assert state.active_count() == 0u64
+
+    // Down #2 -> no duplicate marker, tombstone still retained (stale_age == 2)
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(3_000_000_000i64, mut b3) == 0u64
+
+    // Target returns Up with higher value -> start_time_ns preserved (ZERO false reset!)
+    let t4: i64 = 4_000_000_000i64
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t4, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st4: ScrapeStats = parse_exposition_typed("# TYPE reqs counter\nreqs_total 15\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st4.counter_resets == 0u64
+    assert state.active_count() == 1u64
+    assert b4.sums.common.start_time_ns[0u64] == t1
+
+    // Now stay Down for 3 cycles so stale_age > 2 evicts the tombstone
+    let d1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(5_000_000_000i64, mut d1) == 1u64 // age = 1
+    let d2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(6_000_000_000i64, mut d2) == 0u64 // age = 2
+    let d3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(7_000_000_000i64, mut d3) == 0u64 // age = 3 -> evicted
+
+    // Returning after eviction starts fresh with start_time_ns == t8
+    let t8: i64 = 8_000_000_000i64
+    let b8: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c8: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t8, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st8: ScrapeStats = parse_exposition_typed("# TYPE reqs counter\nreqs_total 20\n", c8, ExpositionFormat.PrometheusText, mut b8, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st8.counter_resets == 0u64
+    assert b8.sums.common.start_time_ns[0u64] == t8
+}
+
+test "parser_typed M4 rearm_last_stale re-emits staleness after dropped batch" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE up gauge\nup 1\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(200i64, mut b2) == 1u64
+    // Simulate downstream enqueue drop -> re-arm
+    state.rearm_last_stale()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(300i64, mut b3) == 1u64
+    assert b3.gauges.common.rows == 1u64
+    assert b3.gauges.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+
+    // Without rearm, next emit_stale_all emits 0
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    assert state.emit_stale_all(400i64, mut b4) == 0u64
+}
+
+test "parser_typed M6 deduplicates family HELP metadata and enforces max_state_bytes" {
+    let long_help: str = ""
+    let i: u64 = 0u64
+    while i < 1000u64 {
+        long_help.push("h")
+        i += 1u64
+    }
+    let state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 3_000u64)
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let payload: str = ""
+    payload.push("# HELP big_m ")
+    payload.push(long_help)
+    payload.push("\n# TYPE big_m gauge\n")
+    payload.push("big_m{id=\"1\"} 1\n")
+    payload.push("big_m{id=\"2\"} 2\n")
+    payload.push("big_m{id=\"3\"} 3\n")
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed(payload, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+
+    // 3 series with 1 KiB HELP fit cleanly under 3 KiB cap because HELP is stored ONCE!
+    assert state.active_count() == 3u64
+    assert state.family_meta_count() == 1u64
+    assert state.approx_bytes() <= 3_000u64
+
+    // Adding many more series hits max_state_bytes cap instead of growing unboundedly
+    let p2: str = "# TYPE big_m gauge\n"
+    let j: u64 = 0u64
+    while j < 40u64 {
+        p2.push("big_m{id=\"$j\"} $j\n")
+        j += 1u64
+    }
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 200i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed(p2, c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.approx_bytes() <= 3_000u64
+    assert state.active_count() < 40u64
+}
+
+test "parser_typed M7 include_untyped_as_gauge=false skips untyped samples" {
+    let payload: str = ""
+    payload.push("# TYPE known_g gauge\nknown_g 3\n")
+    payload.push("# TYPE explicit_u untyped\nexplicit_u 4\n")
+    payload.push("implicit_u 5\n")
+
+    let ctx_skip: ParseTargetContext = tp_test_ctx_untyped("svc", "h:1", 100i64, false)
+    let b_skip: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let s_skip: ScrapeScratch = ScrapeScratch.new()
+    let st_skip: TargetScrapeState = TargetScrapeState.default()
+    let stats_skip: ScrapeStats = parse_exposition_typed(payload, ctx_skip, ExpositionFormat.PrometheusText, mut b_skip, mut s_skip, mut st_skip) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert b_skip.gauges.common.rows == 1u64
+    assert stats_skip.samples_emitted == 1u64
+    assert stats_skip.unsupported_untyped == 2u64
+
+    let ctx_inc: ParseTargetContext = tp_test_ctx_untyped("svc", "h:1", 100i64, true)
+    let b_inc: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let s_inc: ScrapeScratch = ScrapeScratch.new()
+    let st_inc: TargetScrapeState = TargetScrapeState.default()
+    let stats_inc: ScrapeStats = parse_exposition_typed(payload, ctx_inc, ExpositionFormat.PrometheusText, mut b_inc, mut s_inc, mut st_inc) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert b_inc.gauges.common.rows == 3u64
+    assert stats_inc.samples_emitted == 3u64
+    assert stats_inc.unsupported_untyped == 0u64
+}
+
+test "parser_typed L2 summary without _count does not cause false resets" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: summary with quantile only (no _count)
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.0\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.counter_resets == 0u64
+    assert b1.summaries.common.start_time_ns[0u64] == 0i64
+
+    // Scrape 2: _count=10 appears -> no reset, start_time_ns initialized to 2_000
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 2_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st2: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.0\nlat_count 10\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st2.counter_resets == 0u64
+    assert b2.summaries.common.start_time_ns[0u64] == 2_000i64
+
+    // Scrape 3: _count missing again -> no synthetic 0 reset!
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 3_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.5\n", c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.counter_resets == 0u64
+    assert b3.summaries.common.start_time_ns[0u64] == 0i64
+
+    // Scrape 4: _count=12 returns -> still preserves start_time_ns=2_000 with zero false reset!
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 4_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st4: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.5\nlat_count 12\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st4.counter_resets == 0u64
+    assert b4.summaries.common.start_time_ns[0u64] == 2_000i64
+}
+
+test "TargetScrapeState avoids O(N^2) compaction storm when cap reached with zero stale entries" {
+    let state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 4_096u64)
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: 400 series far exceeding the 4 KiB state cap -> zero compactions because no stale entries exist.
+    let p1: str = "# TYPE ksm_m gauge\n"
+    let i: u64 = 0u64
+    while i < 400u64 {
+        p1.push("ksm_m{id=\"s_$i\"} $i\n")
+        i += 1u64
+    }
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 1_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st1.samples_emitted == 400u64
+    assert state.active_count() > 0u64
+    assert state.active_count() < 400u64
+    assert state.stale_count() == 0u64
+    assert state.compaction_count() == 0u64
+
+    // Scrape 2: only series 0 remains -> all other tracked entries become stale tombstones.
+    let tracked_before: u64 = state.active_count()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 2_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE ksm_m gauge\nksm_m{id=\"s_0\"} 1\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == tracked_before - 1u64
+    assert state.compaction_count() == 0u64
+
+    // Re-arming resets stale_count cleanly to 0; emitting stale_all marks every entry stale.
+    state.rearm_last_stale()
+    assert state.stale_count() == 0u64
+    assert state.active_count() == tracked_before
+    let b_down: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let stale_all_n: u64 = state.emit_stale_all(2_500i64, mut b_down)
+    assert stale_all_n == tracked_before
+    assert state.stale_count() == tracked_before
+    assert state.active_count() == 0u64
+
+    // Reviving one entry decrements stale_count by 1.
+    let b_revive: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c_rev: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 3_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE ksm_m gauge\nksm_m{id=\"s_0\"} 2\n", c_rev, ExpositionFormat.PrometheusText, mut b_revive, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == tracked_before - 1u64
+
+    // Scrape 3: 400 brand-new series exceed cap -> compacts ONCE to evict stale tombstones, then 0 more compactions!
+    let p3: str = "# TYPE ksm_m gauge\n"
+    let j: u64 = 0u64
+    while j < 400u64 {
+        p3.push("ksm_m{id=\"new_$j\"} $j\n")
+        j += 1u64
+    }
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("ksm", "10.0.0.1:8080", [("namespace", "o11y"), ("pod", "ksm-0")], 4_000i64, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let st3: ScrapeStats = parse_exposition_typed(p3, c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert st3.samples_emitted == 400u64
+    assert state.compaction_count() == 1u64
+    assert state.stale_count() == 1u64 // only s_0 disappeared in scrape 3
+}
+
+test "TargetScrapeState stale_count tracks counter/histogram revives and mixed-age st_compact(false)" {
+    let state: TargetScrapeState = TargetScrapeState.default()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Scrape 1: 1 gauge + 1 counter + 1 histogram -> 3 active, 0 stale
+    let p_all: str = ""
+    p_all.push("# TYPE g1 gauge\ng1 1\n")
+    p_all.push("# TYPE c1_total counter\nc1_total 10\n")
+    p_all.push("# TYPE h1 histogram\nh1_bucket{le=\"1\"} 2\nh1_bucket{le=\"+Inf\"} 3\nh1_sum 4\nh1_count 3\n")
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed(p_all, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 3u64
+    assert state.stale_count() == 0u64
+
+    // Scrape 2: counter and histogram disappear -> 1 active, 2 stale (age 1)
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 2_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE g1 gauge\ng1 2\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 1u64
+    assert state.stale_count() == 2u64
+
+    // Scrape 3: counter revives, histogram stays absent (age 2), gauge stays active
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 3_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE g1 gauge\ng1 3\n# TYPE c1_total counter\nc1_total 12\n", c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.active_count() == 2u64
+    assert state.stale_count() == 1u64
+    assert b3.sums.common.start_time_ns[0u64] == 1_000i64 // preserved across transient absence
+
+    // Scrape 4: gauge disappears (new stale age 1), histogram hits age 3 -> st_compact(false) evicts histogram, keeps gauge stale!
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 4_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
+    let _ = parse_exposition_typed("# TYPE c1_total counter\nc1_total 15\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
+    assert state.compaction_count() == 1u64
+    assert state.active_count() == 1u64
+    assert state.stale_count() == 1u64 // gauge tombstone survived; histogram tombstone evicted
+}

@@ -1,0 +1,669 @@
+/// Tests for the streaming Prometheus Text Exposition (`0.0.4`) parser.
+namespace bs_scrape
+
+priv fn make_ctx(
+    job_name: str,
+    instance: str,
+    target_labels: Vec<(str, str)>,
+    scrape_time_ns: i64,
+    honor_labels: bool,
+    honor_timestamps: bool,
+    sample_limit: u64,
+    include_untyped_as_gauge: bool,
+) -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        target_labels: target_labels.clone()
+        scrape_time_ns: scrape_time_ns
+        honor_labels: honor_labels
+        honor_timestamps: honor_timestamps
+        sample_limit: sample_limit
+        include_untyped_as_gauge: include_untyped_as_gauge
+    }
+}
+
+priv fn find_attr(batch: bs_core.SampleBatch, row: u64, key: str) -> Option<str> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.attr_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.attr_offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        if batch.attr_key(i) == key {
+            return .Some(batch.attr_value(i))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn row_attr_count(batch: bs_core.SampleBatch, row: u64) -> u64 {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.attr_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.attr_offsets[row].to_u64()
+    end - start
+}
+
+priv fn find_res_attr(batch: bs_core.SampleBatch, row: u64, key: str) -> Option<str> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.res_attr_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.res_attr_offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        if batch.res_attr_key(i) == key {
+            return .Some(batch.res_attr_value(i))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assert_parse_fails(payload: str, ctx: ParseTargetContext, expected: ScrapeErrorKind) {
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let res: Result<ScrapeStats, ScrapeError> = try parse_prometheus_text(payload, ctx, mut batch, mut scratch)
+    match res {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == expected,
+    }
+}
+
+test "parser_text gauges with labels, escapes, HELP docstring, LF and CRLF" {
+    let payload: str = "# random comment line\r\n# HELP node_temp_celsius Temperature in \\\\rack\\nsecond line\r\n# TYPE node_temp_celsius gauge\nnode_temp_celsius{zone=\"a\\\"b\", path=\"c\\\\d\", note=\"line1\\nline2\", } 42.5\r\n\n   \t  \r\n# TYPE up gauge\n# HELP up Target is up\nup { } 1"
+
+    let ctx: ParseTargetContext = make_ctx(
+        "node",
+        "10.0.0.1:9100",
+        [("env", "prod")],
+        1_700_000_000_000_000_000i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let stats: ScrapeStats = parse_prometheus_text(payload, ctx, mut batch, mut scratch) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+
+    assert stats.samples_scraped == 2u64
+    assert stats.samples_emitted == 2u64
+    assert stats.unsupported_total() == 0u64
+    assert stats.decoded_bytes == payload.len()
+    assert batch.len() == 2u64
+
+    assert batch.metric_name(0u64) == "node_temp_celsius"
+    assert batch.description(0u64) == "Temperature in \\rack\nsecond line"
+    assert batch.unit(0u64) == ""
+    assert batch.service_name(0u64) == "node"
+    assert batch.instance(0u64) == "10.0.0.1:9100"
+    assert batch.time_ns[0u64] == 1_700_000_000_000_000_000i64
+    assert batch.values[0u64] == 42.5
+    assert find_attr(batch, 0u64, "env") == .Some("prod")
+    assert find_attr(batch, 0u64, "zone") == .Some("a\"b")
+    assert find_attr(batch, 0u64, "path") == .Some("c\\d")
+    assert find_attr(batch, 0u64, "note") == .Some("line1\nline2")
+    assert find_res_attr(batch, 0u64, "service.name") == .Some("node")
+    assert find_res_attr(batch, 0u64, "service.instance.id") == .Some("10.0.0.1:9100")
+
+    assert batch.metric_name(1u64) == "up"
+    assert batch.description(1u64) == "Target is up"
+    assert batch.values[1u64] == 1.0
+    assert row_attr_count(batch, 1u64) == 1u64
+    assert find_attr(batch, 1u64, "env") == .Some("prod")
+}
+
+test "parser_text 1-byte chunked streaming matches single-chunk parse identically" {
+    let payload: str = "# HELP metric_a First gauge\\nwith newline\r\n# TYPE metric_a gauge\r\nmetric_a{k=\"v\\\"1\",x=\"y\"} 12.25 1700000000123\r\n# TYPE metric_c counter\nmetric_c 7\n# TYPE metric_b gauge\nmetric_b -3.5e-2"
+
+    let raw: [u8] = payload
+    let ctx1: ParseTargetContext = make_ctx(
+        "api",
+        "10.0.0.2:8080",
+        [("region", "eu-west-1")],
+        9_999i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let batch1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let scratch1: ScrapeScratch = ScrapeScratch.new()
+    let stats1: ScrapeStats = parse_prometheus_text(raw, ctx1, mut batch1, mut scratch1) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+
+    let ctx2: ParseTargetContext = make_ctx(
+        "api",
+        "10.0.0.2:8080",
+        [("region", "eu-west-1")],
+        9_999i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let batch2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let scratch2: ScrapeScratch = ScrapeScratch.new()
+    let parser: TextParser = TextParser.new(ctx2)
+    let i: u64 = 0u64
+    while i < raw.len {
+        parser.feed(raw[i..i + 1u64], mut batch2, mut scratch2) catch {
+            _ => assert false,
+        }
+        i += 1u64
+    }
+    let stats2: ScrapeStats = parser.finish(mut batch2, mut scratch2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+
+    assert stats1 == stats2
+    assert batch1.len() == batch2.len()
+    assert batch1.len() == 2u64
+    assert batch1.expanded_str_bytes == batch2.expanded_str_bytes
+    assert batch1.strings == batch2.strings
+    let r: u64 = 0u64
+    while r < batch1.len() {
+        assert batch1.metric_name(r) == batch2.metric_name(r)
+        assert batch1.service_name(r) == batch2.service_name(r)
+        assert batch1.instance(r) == batch2.instance(r)
+        assert batch1.description(r) == batch2.description(r)
+        assert batch1.time_ns[r] == batch2.time_ns[r]
+        assert batch1.values[r] == batch2.values[r]
+        assert batch1.attr_offsets[r] == batch2.attr_offsets[r]
+        assert batch1.res_attr_offsets[r] == batch2.res_attr_offsets[r]
+        r += 1u64
+    }
+}
+
+test "parser_text special float values and scientific notation" {
+    let payload: str = "# TYPE f gauge\nf{n=\"pinf\"} +Inf\nf{n=\"inf\"} Inf\nf{n=\"ninf\"} -inf\nf{n=\"nan\"} NaN\nf{n=\"sci\"} 1.5e-3\nf{n=\"neg\"} -42.25\n"
+
+    let ctx: ParseTargetContext = make_ctx("j", "i", [], 100i64, false, true, 0u64, false)
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let stats: ScrapeStats = parse_prometheus_text(payload, ctx, mut batch, mut scratch) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+
+    assert stats.samples_emitted == 6u64
+    assert batch.values[0u64] == std.f64.INFINITY
+    assert batch.values[1u64] == std.f64.INFINITY
+    assert batch.values[2u64] == std.f64.NEG_INFINITY
+    assert std.f64.is_nan(batch.values[3u64])
+    assert batch.values[4u64] == 0.0015
+    assert batch.values[5u64] == -42.25
+}
+
+test "parser_text honor_timestamps converts ms to ns or falls back to scrape_time_ns" {
+    let payload: str = "# TYPE g gauge\ng{id=\"a\"} 1 1700000000123\ng{id=\"b\"} 2 -50\ng{id=\"c\"} 3\n"
+
+    let ctx_honor: ParseTargetContext = make_ctx("j", "i", [], 555_000_000i64, false, true, 0u64, false)
+    let b1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s1: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx_honor, mut b1, mut s1) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b1.time_ns[0u64] == 1_700_000_000_123_000_000i64
+    assert b1.time_ns[1u64] == -50_000_000i64
+    assert b1.time_ns[2u64] == 555_000_000i64
+
+    let ctx_override: ParseTargetContext = make_ctx("j", "i", [], 555_000_000i64, false, false, 0u64, false)
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s2: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx_override, mut b2, mut s2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b2.time_ns[0u64] == 555_000_000i64
+    assert b2.time_ns[1u64] == 555_000_000i64
+    assert b2.time_ns[2u64] == 555_000_000i64
+}
+
+test "parser_text honor_labels false renames collisions to exported_* and true preserves sample labels" {
+    let payload: str = "# TYPE g gauge\ng{job=\"app\",instance=\"pod-1\",env=\"staging\",extra=\"ok\"} 7\n"
+
+    let ctx_false: ParseTargetContext = make_ctx(
+        "target-job",
+        "target-inst",
+        [("env", "prod"), ("team", "infra")],
+        10i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let b1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s1: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx_false, mut b1, mut s1) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b1.service_name(0u64) == "target-job"
+    assert b1.instance(0u64) == "target-inst"
+    assert find_res_attr(b1, 0u64, "service.name") == .Some("target-job")
+    assert find_res_attr(b1, 0u64, "service.instance.id") == .Some("target-inst")
+    assert find_attr(b1, 0u64, "env") == .Some("prod")
+    assert find_attr(b1, 0u64, "team") == .Some("infra")
+    assert find_attr(b1, 0u64, "exported_job") == .Some("app")
+    assert find_attr(b1, 0u64, "exported_instance") == .Some("pod-1")
+    assert find_attr(b1, 0u64, "exported_env") == .Some("staging")
+    assert find_attr(b1, 0u64, "extra") == .Some("ok")
+
+    let ctx_true: ParseTargetContext = make_ctx(
+        "target-job",
+        "target-inst",
+        [("env", "prod"), ("team", "infra")],
+        10i64,
+        true,
+        true,
+        0u64,
+        false,
+    )
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s2: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx_true, mut b2, mut s2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b2.service_name(0u64) == "app"
+    assert b2.instance(0u64) == "pod-1"
+    assert find_res_attr(b2, 0u64, "service.name") == .Some("app")
+    assert find_res_attr(b2, 0u64, "service.instance.id") == .Some("pod-1")
+    assert find_attr(b2, 0u64, "env") == .Some("staging")
+    assert find_attr(b2, 0u64, "team") == .Some("infra")
+    assert find_attr(b2, 0u64, "exported_job") == .None
+    assert find_attr(b2, 0u64, "exported_instance") == .None
+    assert find_attr(b2, 0u64, "exported_env") == .None
+    assert find_attr(b2, 0u64, "extra") == .Some("ok")
+}
+
+test "parser_text counts unsupported metric types explicitly and handles include_untyped_as_gauge" {
+    let payload: str = "# TYPE g gauge\ng 1\n# TYPE c counter\nc 10\n# TYPE h histogram\nh_bucket{le=\"0.1\"} 2\nh_bucket{le=\"+Inf\"} 5\nh_sum 1.2\nh_count 5\n# TYPE s summary\ns{quantile=\"0.5\"} 0.3\ns_sum 4.5\ns_count 9\nmystery_metric 42\n# TYPE build_info info\nbuild_info{version=\"1\"} 1\n# TYPE state stateset\nstate{state=\"ok\"} 1\n"
+
+    let ctx_skip: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+    let b1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s1: ScrapeScratch = ScrapeScratch.new()
+    let st1: ScrapeStats = parse_prometheus_text(payload, ctx_skip, mut b1, mut s1) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st1.samples_scraped == 12u64
+    assert st1.samples_emitted == 1u64
+    assert st1.unsupported_counter == 1u64
+    assert st1.unsupported_histogram == 4u64
+    assert st1.unsupported_summary == 3u64
+    assert st1.unsupported_untyped == 1u64
+    assert st1.unsupported_other == 2u64
+    assert b1.len() == 1u64
+    assert b1.metric_name(0u64) == "g"
+
+    let ctx_inc: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, true)
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s2: ScrapeScratch = ScrapeScratch.new()
+    let st2: ScrapeStats = parse_prometheus_text(payload, ctx_inc, mut b2, mut s2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st2.samples_scraped == 12u64
+    assert st2.samples_emitted == 2u64
+    assert st2.unsupported_untyped == 0u64
+    assert b2.len() == 2u64
+    assert b2.metric_name(0u64) == "g"
+    assert b2.metric_name(1u64) == "mystery_metric"
+}
+
+test "parser_text enforces sample_limit" {
+    let payload: str = "# TYPE g gauge\ng{i=\"1\"} 1\ng{i=\"2\"} 2\ng{i=\"3\"} 3\n"
+
+    let ctx_ok: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 3u64, false)
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s: ScrapeScratch = ScrapeScratch.new()
+    let st: ScrapeStats = parse_prometheus_text(payload, ctx_ok, mut b, mut s) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st.samples_scraped == 3u64
+    assert st.samples_emitted == 3u64
+
+    let ctx_fail: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 2u64, false)
+    assert_parse_fails(payload, ctx_fail, ScrapeErrorKind.SampleLimit)
+}
+
+priv fn assert_no_duplicate_attrs(batch: bs_core.SampleBatch, row: u64) {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.attr_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.attr_offsets[row].to_u64()
+    let i: u64 = start
+    while i < end {
+        let ki: str = batch.attr_key(i)
+        let j: u64 = i + 1u64
+        while j < end {
+            assert batch.attr_key(j) != ki
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn repeat_byte(b: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+priv fn build_labeled_sample(metric: str, count: u64) -> str {
+    let s: str = "# TYPE $metric gauge\n$metric{"
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            s.push(",")
+        }
+        s.push("l$i=\"v\"")
+        i += 1u64
+    }
+    s.push("} 1\n")
+    s
+}
+
+test "parser_text rejects malformed lines with ScrapeErrorKind.Parse" {
+    let ctx: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+    // Bad metric name
+    assert_parse_fails("1bad 1\n", ctx, ScrapeErrorKind.Parse)
+    // Unterminated quote
+    assert_parse_fails("m{a=\"unterminated} 1\n", ctx, ScrapeErrorKind.Parse)
+    // Trailing lone backslash before EOF / unterminated quote
+    assert_parse_fails("m{a=\"foo\\", ctx, ScrapeErrorKind.Parse)
+    // Raw CR inside quoted label value
+    assert_parse_fails("m{a=\"foo\rbar\"} 1\n", ctx, ScrapeErrorKind.Parse)
+    // Raw LF inside quoted label value
+    assert_parse_fails("m{a=\"foo\nbar\"} 1\n", ctx, ScrapeErrorKind.Parse)
+    // Missing value
+    assert_parse_fails("m{a=\"1\"}\n", ctx, ScrapeErrorKind.Parse)
+    assert_parse_fails("m\n", ctx, ScrapeErrorKind.Parse)
+    // Duplicate label name
+    assert_parse_fails("m{a=\"1\",a=\"2\"} 1\n", ctx, ScrapeErrorKind.Parse)
+    // Invalid float
+    assert_parse_fails("m notanumber\n", ctx, ScrapeErrorKind.Parse)
+    // Trailing garbage
+    assert_parse_fails("m 1.0 1000 extra\n", ctx, ScrapeErrorKind.Parse)
+    // Unknown # TYPE
+    assert_parse_fails("# TYPE m bogus\n", ctx, ScrapeErrorKind.Parse)
+    // Missing # TYPE metric name
+    assert_parse_fails("# TYPE\n", ctx, ScrapeErrorKind.Parse)
+}
+
+test "parser_text H1 enforces max_expanded_bytes budget and truncates long HELP on UTF-8 boundary" {
+    // 1) max_expanded_bytes triggers BodyTooLarge before pushing row that exceeds budget.
+    let help_pad: Vec<u8> = repeat_byte(120u8, 80u64)
+    let help_str: str = std.text.from_utf8(help_pad) catch {
+        _ => {
+            assert false
+            ""
+        },
+    }
+    let payload_exp: str = "# HELP g $help_str\n# TYPE g gauge\ng{a=\"1\"} 1\ng{a=\"2\"} 2\ng{a=\"3\"} 3\n"
+    let ctx_cap: ParseTargetContext = ParseTargetContext {
+        job_name: "svc"
+        instance: "inst"
+        target_labels: []
+        scrape_time_ns: 10i64
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: 0u64
+        max_expanded_bytes: 220u64
+        include_untyped_as_gauge: false
+    }
+    assert_parse_fails(payload_exp, ctx_cap, ScrapeErrorKind.BodyTooLarge)
+
+    // 2) # HELP > 4 KiB truncated on valid UTF-8 character boundary.
+    let help_buf: Vec<u8> = []
+    help_buf.push_bytes("# HELP h ")
+    let i: u64 = 0u64
+    while i < 4095u64 {
+        help_buf.push(97u8) // 'a'
+        i += 1u64
+    }
+    // 3-byte UTF-8 sequence '€' (0xE2 0x82 0xAC) crossing the 4096-byte boundary
+    help_buf.push(226u8)
+    help_buf.push(130u8)
+    help_buf.push(172u8)
+    help_buf.push_bytes("tail\n# TYPE h gauge\nh 1\n")
+
+    let ctx_ok: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(help_buf.view_of(), ctx_ok, mut b, mut s) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    let desc: str = b.description(0u64)
+    assert desc.len() == 4095u64
+    let db: [u8] = desc
+    assert db[0u64] == 97u8
+    assert db[4094u64] == 97u8
+    assert (try std.bytes.validate_utf8(db)) is .Ok(_)
+}
+
+test "parser_text M1 enforces max_line_bytes and max labels per sample" {
+    let ctx: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+
+    // Single-chunk line exceeding DEFAULT_MAX_LINE_BYTES fails with BodyTooLarge.
+    let long_line: Vec<u8> = []
+    long_line.push_bytes("# ")
+    let i: u64 = 0u64
+    while i < DEFAULT_MAX_LINE_BYTES {
+        long_line.push(97u8)
+        i += 1u64
+    }
+    long_line.push(10u8)
+    let long_line_str: str = std.text.from_utf8(long_line) catch {
+        _ => {
+            assert false
+            ""
+        },
+    }
+    assert_parse_fails(
+        long_line_str,
+        ctx,
+        ScrapeErrorKind.BodyTooLarge,
+    )
+
+    // Multi-chunk buffered line exceeding DEFAULT_MAX_LINE_BYTES fails before unbounded buffering.
+    let half_len: u64 = (DEFAULT_MAX_LINE_BYTES / 2u64) + 16u64
+    let chunk: Vec<u8> = repeat_byte(97u8, half_len)
+    let p: TextParser = TextParser.new(ctx)
+    let b_chunk: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s_chunk: ScrapeScratch = ScrapeScratch.new()
+    let first: Result<(), ScrapeError> = try p.feed(chunk.view_of(), mut b_chunk, mut s_chunk)
+    assert first is .Ok(_)
+    let second: Result<(), ScrapeError> = try p.feed(chunk.view_of(), mut b_chunk, mut s_chunk)
+    match second {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+    }
+
+    // 128 labels succeeds; 129 labels fails with Parse.
+    let ok_128: str = build_labeled_sample("g128", DEFAULT_MAX_LABELS_PER_SAMPLE)
+    let b128: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s128: ScrapeScratch = ScrapeScratch.new()
+    let st128: ScrapeStats = parse_prometheus_text(ok_128, ctx, mut b128, mut s128) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st128.samples_emitted == 1u64
+
+    let bad_129: str = build_labeled_sample("g129", DEFAULT_MAX_LABELS_PER_SAMPLE + 1u64)
+    assert_parse_fails(bad_129, ctx, ScrapeErrorKind.Parse)
+}
+
+test "parser_text M3 avoids duplicate keys on exported_ collisions when honor_labels is false" {
+    let payload: str = "# TYPE g gauge\ng{job=\"a\",exported_job=\"b\"} 5\n"
+    let ctx: ParseTargetContext = make_ctx(
+        "target-job",
+        "target-inst",
+        [("env", "prod")],
+        10i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx, mut b, mut s) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b.service_name(0u64) == "target-job"
+    assert find_attr(b, 0u64, "exported_exported_job") == .Some("a")
+    assert find_attr(b, 0u64, "exported_job") == .Some("b")
+    assert find_attr(b, 0u64, "env") == .Some("prod")
+    assert_no_duplicate_attrs(b, 0u64)
+
+    // Also handle collision where target itself has exported_job.
+    let ctx2: ParseTargetContext = make_ctx(
+        "target-job",
+        "target-inst",
+        [("exported_job", "t_exp")],
+        10i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s2: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx2, mut b2, mut s2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert find_attr(b2, 0u64, "exported_job") == .Some("t_exp")
+    assert find_attr(b2, 0u64, "exported_exported_job") == .Some("a")
+    assert find_attr(b2, 0u64, "exported_exported_exported_job") == .Some("b")
+    assert_no_duplicate_attrs(b2, 0u64)
+}
+
+test "parser_text M4 matches resolve_target_identity and excludes job/instance from attrs" {
+    let payload: str = "# TYPE g gauge\ng 1\n"
+    let ctx_empty_override: ParseTargetContext = make_ctx(
+        "default-job",
+        "default-inst",
+        [("job", ""), ("instance", ""), ("env", "prod")],
+        10i64,
+        false,
+        true,
+        0u64,
+        false,
+    )
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(payload, ctx_empty_override, mut b, mut s) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert b.service_name(0u64) == "default-job"
+    assert b.instance(0u64) == "default-inst"
+    assert find_res_attr(b, 0u64, "service.name") == .Some("default-job")
+    assert find_res_attr(b, 0u64, "service.instance.id") == .Some("default-inst")
+    assert find_attr(b, 0u64, "job") == .None
+    assert find_attr(b, 0u64, "instance") == .None
+    assert find_attr(b, 0u64, "env") == .Some("prod")
+}
+
+test "parser_text M7 preserves unrecognized backslash escapes in label values" {
+    let payload: str = "# TYPE win_path gauge\nwin_path{path=\"C:\\dir\",tab=\"\\t\"} 3\n"
+    let ctx: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+    let b: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s: ScrapeScratch = ScrapeScratch.new()
+    let st: ScrapeStats = parse_prometheus_text(payload, ctx, mut b, mut s) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st.samples_emitted == 1u64
+    assert find_attr(b, 0u64, "path") == .Some("C:\\dir")
+    assert find_attr(b, 0u64, "tab") == .Some("\\t")
+}
+
+test "parser_text L5 does not intern strings for skipped samples and L4 current_stats works" {
+    let base_payload: str = "# TYPE g gauge\ng{k=\"v\"} 1\n"
+    let with_skipped: str = "# TYPE g gauge\ng{k=\"v\"} 1\n# TYPE c counter\nc{unique_c=\"val_c\"} 10\n# TYPE h histogram\nh_bucket{le=\"0.5\",unique_h=\"val_h\"} 3\nh_sum{unique_h2=\"val_h2\"} 2.5\n# TYPE s summary\ns{quantile=\"0.9\",unique_s=\"val_s\"} 4\n"
+
+    let ctx: ParseTargetContext = make_ctx("j", "i", [], 1i64, false, true, 0u64, false)
+    let b1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s1: ScrapeScratch = ScrapeScratch.new()
+    let _ = parse_prometheus_text(base_payload, ctx, mut b1, mut s1) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+
+    let b2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s2: ScrapeScratch = ScrapeScratch.new()
+    let st2: ScrapeStats = parse_prometheus_text(with_skipped, ctx, mut b2, mut s2) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert st2.samples_scraped == 5u64
+    assert st2.samples_emitted == 1u64
+    assert st2.unsupported_counter == 1u64
+    assert st2.unsupported_histogram == 2u64
+    assert st2.unsupported_summary == 1u64
+    assert b2.strings.len() == b1.strings.len()
+
+    // Duplicate label in skipped sample is still rejected.
+    assert_parse_fails("# TYPE c counter\nc{a=\"1\",a=\"2\"} 1\n", ctx, ScrapeErrorKind.Parse)
+
+    // current_stats preserves partial samples_scraped on failure.
+    let parser: TextParser = TextParser.new(ctx)
+    let b3: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let s3: ScrapeScratch = ScrapeScratch.new()
+    let res: Result<(), ScrapeError> = try parser.feed("# TYPE g gauge\ng 1\ng 2\nbadline\n", mut b3, mut s3)
+    assert res is .Err(_)
+    let partial: ScrapeStats = parser.current_stats()
+    assert partial.samples_scraped == 2u64
+    assert partial.samples_emitted == 2u64
+}

@@ -1,0 +1,1269 @@
+/// Per-target cumulative counter reset tracking and staleness marker state for `bs_scrape`.
+namespace bs_scrape
+
+const ST_FP_SEED: u64 = 0x517cc1b727220a95u64
+
+/// Default maximum approximate in-memory state retained per target (64 MiB),
+/// sized to match `DEFAULT_SAMPLE_LIMIT` (100k series) including high-cardinality
+/// targets such as `kube-state-metrics`.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 67_108_864u64
+
+const ST_STALE_RETENTION_CYCLES: u32 = 2u32
+const ST_ENTRY_OVERHEAD_BYTES: u64 = 128u64
+const ST_PAIR_OVERHEAD_BYTES: u64 = 16u64
+const ST_FAMILY_META_OVERHEAD_BYTES: u64 = 64u64
+
+/// Canonical identity and metadata retained per tracked series so staleness markers
+/// can be emitted deterministically when a series disappears or a target goes down.
+@derive(Eq, Show)
+pub struct TrackedSeriesMeta {
+    pub kind: bs_core.MetricTableKind
+    pub metric_name: str
+    pub description: str = ""
+    pub unit: str = ""
+    pub service_name: str = ""
+    pub instance: str = ""
+    pub attrs: Vec<(str, str)> = []
+    pub res_attrs: Vec<(str, str)> = []
+    pub is_monotonic: bool = true
+    pub temporality: i32 = bs_core.TEMPORALITY_CUMULATIVE
+    pub bounds: Vec<f64> = []
+    pub quantiles: Vec<f64> = []
+}
+
+priv struct TrackedSeriesEntry {
+    fp: u64
+    kind: bs_core.MetricTableKind
+    metric_name: str
+    service_name: str
+    instance: str
+    attrs: Vec<(str, str)>
+    res_attrs: Vec<(str, str)>
+    is_monotonic: bool
+    temporality: i32
+    last_bounds: Vec<f64>
+    last_quantiles: Vec<f64>
+    start_time_ns: i64
+    last_value: f64
+    last_sum: f64
+    last_count: u64
+    has_last: bool
+    has_last_count: bool
+    seen_this_scrape: bool
+    stale_emitted: bool
+    stale_age: u32
+    marked_stale_last_cycle: bool
+    approx_bytes: u64
+}
+
+/// Bounded per-target series tracker across consecutive scrapes.
+///
+/// Tracks `start_time_ns`, last observed counter/count value, and presence within
+/// the current scrape so counter resets are detected accurately and disappeared
+/// series emit Prometheus `StaleNaN` (`FLAG_NO_RECORDED_VALUE`) markers once.
+/// Stale entries are retained for a bounded tombstone window so a single failed
+/// scrape (`Up -> Down -> Up`) does not trigger false counter resets, and family
+/// `(description, unit)` metadata is stored once per metric name.
+pub struct TargetScrapeState {
+    priv max_tracked_series: u64
+    priv max_state_bytes: u64
+    priv approx_state_bytes: u64
+    priv stale_count: u64
+    priv compactions: u64
+    priv index: Map<u64, u64>
+    priv entries: Vec<TrackedSeriesEntry>
+    priv family_meta: Map<str, (str, str)>
+}
+
+/// Creates a new per-target scrape state capped at `max_tracked_series` entries
+/// and `max_state_bytes` approximate memory (`0` disables the respective cap).
+pub fn TargetScrapeState.with_limits(
+    max_tracked_series: u64,
+    max_state_bytes: u64,
+) -> TargetScrapeState {
+    TargetScrapeState {
+        max_tracked_series: max_tracked_series
+        max_state_bytes: max_state_bytes
+        approx_state_bytes: 0u64
+        stale_count: 0u64
+        compactions: 0u64
+        index: Map.new()
+        entries: []
+        family_meta: Map.new()
+    }
+}
+
+/// Creates a new per-target scrape state capped at `max_tracked_series` entries
+/// (`0` disables the cap) and `DEFAULT_MAX_STATE_BYTES`.
+pub fn TargetScrapeState.new(max_tracked_series: u64) -> TargetScrapeState {
+    TargetScrapeState.with_limits(max_tracked_series, DEFAULT_MAX_STATE_BYTES)
+}
+
+/// Creates a new per-target scrape state with `DEFAULT_SAMPLE_LIMIT` and
+/// `DEFAULT_MAX_STATE_BYTES`.
+pub fn TargetScrapeState.default() -> TargetScrapeState {
+    TargetScrapeState.with_limits(DEFAULT_SAMPLE_LIMIT, DEFAULT_MAX_STATE_BYTES)
+}
+
+/// Returns the number of currently active (non-stale) tracked series for this target.
+pub fn TargetScrapeState.active_count(st: TargetScrapeState) -> u64 {
+    std.u64.saturating_sub(st.entries.len(), st.stale_count)
+}
+
+/// Returns the number of retained stale tombstones currently held for this target.
+pub fn TargetScrapeState.stale_count(st: TargetScrapeState) -> u64 {
+    st.stale_count
+}
+
+/// Returns the total number of state compactions executed for this target.
+pub fn TargetScrapeState.compaction_count(st: TargetScrapeState) -> u64 {
+    st.compactions
+}
+
+/// Returns the approximate tracked memory footprint in bytes (entries + interned family metadata).
+pub fn TargetScrapeState.approx_bytes(st: TargetScrapeState) -> u64 {
+    st.approx_state_bytes
+}
+
+/// Returns the number of deduplicated metric-family metadata entries currently held.
+pub fn TargetScrapeState.family_meta_count(st: TargetScrapeState) -> u64 {
+    st.family_meta.len()
+}
+
+/// Marks all tracked series as unseen for the upcoming scrape cycle and clears
+/// the last-cycle stale marker flags.
+pub fn TargetScrapeState.begin_scrape(mut st: TargetScrapeState) {
+    let i: u64 = 0u64
+    let n: u64 = st.entries.len()
+    while i < n {
+        st.entries[i].seen_this_scrape = false
+        st.entries[i].marked_stale_last_cycle = false
+        i += 1u64
+    }
+}
+
+/// Re-arms every entry that was marked stale in the most recent cycle so the next
+/// `emit_stale_unseen` or `emit_stale_all` call re-emits its staleness marker
+/// (used when downstream enqueue drops a batch under backpressure).
+pub fn TargetScrapeState.rearm_last_stale(mut st: TargetScrapeState) {
+    let i: u64 = 0u64
+    let n: u64 = st.entries.len()
+    while i < n {
+        if st.entries[i].marked_stale_last_cycle {
+            if st.entries[i].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+            }
+            st.entries[i].stale_emitted = false
+            st.entries[i].stale_age = 0u32
+            st.entries[i].marked_stale_last_cycle = false
+        }
+        i += 1u64
+    }
+}
+
+/// Computes a deterministic 64-bit `xxh64` series fingerprint from table kind,
+/// metric name, `service_name` (`job`), `instance`, and canonically sorted
+/// attribute key/value pairs (all length-prefixed).
+pub fn compute_series_fingerprint(
+    kind: bs_core.MetricTableKind,
+    metric_name: str,
+    service_name: str,
+    instance: str,
+    sorted_attrs: [(str, str)],
+) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(ST_FP_SEED)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_byte(st_kind_tag(kind))
+    st_push_len_bytes(mut buf, metric_name)
+    st_push_len_bytes(mut buf, service_name)
+    st_push_len_bytes(mut buf, instance)
+    buf.push_u32_le(sorted_attrs.len.to_u32())
+    let i: u64 = 0u64
+    let n: u64 = sorted_attrs.len
+    while i < n {
+        let (k, v): (str, str) = sorted_attrs[i]
+        st_push_len_bytes(mut buf, k)
+        st_push_len_bytes(mut buf, v)
+        i += 1u64
+    }
+    h.update(buf.view_of())
+    h.finish()
+}
+
+/// Computes the exact same 64-bit series fingerprint directly from a `StringPool`
+/// and interned string IDs (all length-prefixed).
+pub fn compute_series_fingerprint_ids(
+    kind: bs_core.MetricTableKind,
+    pool: bs_core.StringPool,
+    metric_name_id: u32,
+    service_name_id: u32,
+    instance_id: u32,
+    sorted_attr_keys: [u32],
+    sorted_attr_vals: [u32],
+) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(ST_FP_SEED)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_byte(st_kind_tag(kind))
+    let mb: [u8] = pool.get_bytes(metric_name_id)
+    let sb: [u8] = pool.get_bytes(service_name_id)
+    let ib: [u8] = pool.get_bytes(instance_id)
+    buf.push_u32_le(mb.len.to_u32())
+    buf.push_bytes(mb)
+    buf.push_u32_le(sb.len.to_u32())
+    buf.push_bytes(sb)
+    buf.push_u32_le(ib.len.to_u32())
+    buf.push_bytes(ib)
+    let n: u64 = std.num.min<u64>(sorted_attr_keys.len, sorted_attr_vals.len)
+    buf.push_u32_le(n.to_u32())
+    let i: u64 = 0u64
+    while i < n {
+        let kb: [u8] = pool.get_bytes(sorted_attr_keys[i])
+        let vb: [u8] = pool.get_bytes(sorted_attr_vals[i])
+        buf.push_u32_le(kb.len.to_u32())
+        buf.push_bytes(kb)
+        buf.push_u32_le(vb.len.to_u32())
+        buf.push_bytes(vb)
+        i += 1u64
+    }
+    h.update(buf.view_of())
+    h.finish()
+}
+
+/// Observes a cumulative counter/sum sample and returns `(resolved_start_time_ns, was_reset)`.
+pub fn TargetScrapeState.observe_counter(
+    mut st: TargetScrapeState,
+    fp: u64,
+    meta: TrackedSeriesMeta,
+    value: f64,
+    explicit_created_ns: i64,
+    sample_time_ns: i64,
+) -> (i64, bool) {
+    let existing: Option<u64> = std.Map.index_of_opt(st.index, fp)
+    match existing {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            let prev_start: i64 = st.entries[idx].start_time_ns
+            let prev_val: f64 = st.entries[idx].last_value
+            let has_prev: bool = st.entries[idx].has_last
+            let val_dropped: bool = has_prev
+                && std.f64.is_finite(value)
+                && std.f64.is_finite(prev_val)
+                && value < prev_val
+
+            let start_ns: i64 = prev_start
+            let was_reset: bool = false
+            if explicit_created_ns > 0i64 {
+                start_ns = explicit_created_ns
+                was_reset = (prev_start > 0i64 && prev_start != explicit_created_ns) || val_dropped
+            } else if val_dropped {
+                start_ns = sample_time_ns
+                was_reset = true
+            } else if prev_start == 0i64 {
+                start_ns = sample_time_ns
+            }
+
+            st.st_update_entry_meta(idx, meta)
+            st.entries[idx].start_time_ns = start_ns
+            st.entries[idx].last_value = value
+            st.entries[idx].has_last = true
+            st.entries[idx].seen_this_scrape = true
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
+            st.entries[idx].stale_age = 0u32
+            st.entries[idx].marked_stale_last_cycle = false
+            (start_ns, was_reset)
+        },
+        .None => {
+            let start_ns: i64 = if explicit_created_ns > 0i64 {
+                explicit_created_ns
+            } else {
+                sample_time_ns
+            }
+            let entry_bytes: u64 = st_entry_bytes(
+                meta.metric_name,
+                meta.service_name,
+                meta.instance,
+                meta.attrs.view_of(),
+                meta.res_attrs.view_of(),
+                meta.bounds.view_of(),
+                meta.quantiles.view_of(),
+            )
+            let meta_delta: u64 = st.st_family_meta_add_bytes(meta.metric_name, meta.description, meta.unit)
+            if st.st_can_insert(std.u64.saturating_add(entry_bytes, meta_delta)) {
+                st.st_record_family_meta(meta.metric_name, meta.description, meta.unit)
+                let idx: u64 = st.entries.len()
+                st.entries.push(TrackedSeriesEntry {
+                    fp: fp
+                    kind: meta.kind
+                    metric_name: meta.metric_name.clone()
+                    service_name: meta.service_name.clone()
+                    instance: meta.instance.clone()
+                    attrs: st_clone_pairs(meta.attrs.view_of())
+                    res_attrs: st_clone_pairs(meta.res_attrs.view_of())
+                    is_monotonic: meta.is_monotonic
+                    temporality: meta.temporality
+                    last_bounds: st_clone_f64s(meta.bounds.view_of())
+                    last_quantiles: st_clone_f64s(meta.quantiles.view_of())
+                    start_time_ns: start_ns
+                    last_value: value
+                    last_sum: 0.0f64
+                    last_count: 0u64
+                    has_last: true
+                    has_last_count: false
+                    seen_this_scrape: true
+                    stale_emitted: false
+                    stale_age: 0u32
+                    marked_stale_last_cycle: false
+                    approx_bytes: entry_bytes
+                })
+                std.Map.insert(mut st.index, fp, idx)
+                st.approx_state_bytes = std.u64.saturating_add(st.approx_state_bytes, entry_bytes)
+            }
+            (start_ns, false)
+        },
+    }
+}
+
+/// Observes a cumulative histogram/summary count and returns `(resolved_start_time_ns, was_reset)`.
+pub fn TargetScrapeState.observe_cumulative_count(
+    mut st: TargetScrapeState,
+    fp: u64,
+    meta: TrackedSeriesMeta,
+    count: u64,
+    explicit_created_ns: i64,
+    sample_time_ns: i64,
+) -> (i64, bool) {
+    let existing: Option<u64> = std.Map.index_of_opt(st.index, fp)
+    match existing {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            let prev_start: i64 = st.entries[idx].start_time_ns
+            let prev_count: u64 = st.entries[idx].last_count
+            let has_prev: bool = st.entries[idx].has_last_count
+            let count_dropped: bool = has_prev && count < prev_count
+
+            let start_ns: i64 = prev_start
+            let was_reset: bool = false
+            if explicit_created_ns > 0i64 {
+                start_ns = explicit_created_ns
+                was_reset = (prev_start > 0i64 && prev_start != explicit_created_ns) || count_dropped
+            } else if count_dropped {
+                start_ns = sample_time_ns
+                was_reset = true
+            } else if prev_start == 0i64 {
+                start_ns = sample_time_ns
+            }
+
+            st.st_update_entry_meta(idx, meta)
+            st.entries[idx].start_time_ns = start_ns
+            st.entries[idx].last_value = count.to_f64()
+            st.entries[idx].last_count = count
+            st.entries[idx].has_last = true
+            st.entries[idx].has_last_count = true
+            st.entries[idx].seen_this_scrape = true
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
+            st.entries[idx].stale_age = 0u32
+            st.entries[idx].marked_stale_last_cycle = false
+            (start_ns, was_reset)
+        },
+        .None => {
+            let start_ns: i64 = if explicit_created_ns > 0i64 {
+                explicit_created_ns
+            } else {
+                sample_time_ns
+            }
+            let entry_bytes: u64 = st_entry_bytes(
+                meta.metric_name,
+                meta.service_name,
+                meta.instance,
+                meta.attrs.view_of(),
+                meta.res_attrs.view_of(),
+                meta.bounds.view_of(),
+                meta.quantiles.view_of(),
+            )
+            let meta_delta: u64 = st.st_family_meta_add_bytes(meta.metric_name, meta.description, meta.unit)
+            if st.st_can_insert(std.u64.saturating_add(entry_bytes, meta_delta)) {
+                st.st_record_family_meta(meta.metric_name, meta.description, meta.unit)
+                let idx: u64 = st.entries.len()
+                st.entries.push(TrackedSeriesEntry {
+                    fp: fp
+                    kind: meta.kind
+                    metric_name: meta.metric_name.clone()
+                    service_name: meta.service_name.clone()
+                    instance: meta.instance.clone()
+                    attrs: st_clone_pairs(meta.attrs.view_of())
+                    res_attrs: st_clone_pairs(meta.res_attrs.view_of())
+                    is_monotonic: meta.is_monotonic
+                    temporality: meta.temporality
+                    last_bounds: st_clone_f64s(meta.bounds.view_of())
+                    last_quantiles: st_clone_f64s(meta.quantiles.view_of())
+                    start_time_ns: start_ns
+                    last_value: count.to_f64()
+                    last_sum: 0.0f64
+                    last_count: count
+                    has_last: true
+                    has_last_count: true
+                    seen_this_scrape: true
+                    stale_emitted: false
+                    stale_age: 0u32
+                    marked_stale_last_cycle: false
+                    approx_bytes: entry_bytes
+                })
+                std.Map.insert(mut st.index, fp, idx)
+                st.approx_state_bytes = std.u64.saturating_add(st.approx_state_bytes, entry_bytes)
+            }
+            (start_ns, false)
+        },
+    }
+}
+
+/// Marks a gauge-like series as observed in the current scrape cycle so its later
+/// disappearance emits a staleness marker.
+pub fn TargetScrapeState.observe_gauge(
+    mut st: TargetScrapeState,
+    fp: u64,
+    meta: TrackedSeriesMeta,
+) {
+    let existing: Option<u64> = std.Map.index_of_opt(st.index, fp)
+    match existing {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.st_update_entry_meta(idx, meta)
+            st.entries[idx].seen_this_scrape = true
+            if st.entries[idx].stale_emitted {
+                st.stale_count = std.u64.saturating_sub(st.stale_count, 1u64)
+                st.entries[idx].stale_emitted = false
+            }
+            st.entries[idx].stale_age = 0u32
+            st.entries[idx].marked_stale_last_cycle = false
+        },
+        .None => {
+            let entry_bytes: u64 = st_entry_bytes(
+                meta.metric_name,
+                meta.service_name,
+                meta.instance,
+                meta.attrs.view_of(),
+                meta.res_attrs.view_of(),
+                meta.bounds.view_of(),
+                meta.quantiles.view_of(),
+            )
+            let meta_delta: u64 = st.st_family_meta_add_bytes(meta.metric_name, meta.description, meta.unit)
+            if st.st_can_insert(std.u64.saturating_add(entry_bytes, meta_delta)) {
+                st.st_record_family_meta(meta.metric_name, meta.description, meta.unit)
+                let idx: u64 = st.entries.len()
+                st.entries.push(TrackedSeriesEntry {
+                    fp: fp
+                    kind: meta.kind
+                    metric_name: meta.metric_name.clone()
+                    service_name: meta.service_name.clone()
+                    instance: meta.instance.clone()
+                    attrs: st_clone_pairs(meta.attrs.view_of())
+                    res_attrs: st_clone_pairs(meta.res_attrs.view_of())
+                    is_monotonic: meta.is_monotonic
+                    temporality: meta.temporality
+                    last_bounds: st_clone_f64s(meta.bounds.view_of())
+                    last_quantiles: st_clone_f64s(meta.quantiles.view_of())
+                    start_time_ns: 0i64
+                    last_value: 0.0f64
+                    last_sum: 0.0f64
+                    last_count: 0u64
+                    has_last: false
+                    has_last_count: false
+                    seen_this_scrape: true
+                    stale_emitted: false
+                    stale_age: 0u32
+                    marked_stale_last_cycle: false
+                    approx_bytes: entry_bytes
+                })
+                std.Map.insert(mut st.index, fp, idx)
+                st.approx_state_bytes = std.u64.saturating_add(st.approx_state_bytes, entry_bytes)
+            }
+        },
+    }
+}
+
+/// Emits staleness markers (`FLAG_NO_RECORDED_VALUE` + `StaleNaN`) once for every
+/// tracked active series not seen in the current scrape, retains tombstones for
+/// `ST_STALE_RETENTION_CYCLES` cycles to avoid false counter resets on transient
+/// gaps, evicts expired tombstones, and returns the number of emitted markers.
+pub fn TargetScrapeState.emit_stale_unseen(
+    mut st: TargetScrapeState,
+    scrape_time_ns: i64,
+    mut batch: bs_core.TypedMetricBatch,
+) -> u64 {
+    let emitted: u64 = 0u64
+    let needs_compact: bool = false
+    let i: u64 = 0u64
+    let n: u64 = st.entries.len()
+    while i < n {
+        st.entries[i].marked_stale_last_cycle = false
+        if !st.entries[i].seen_this_scrape {
+            if !st.entries[i].stale_emitted {
+                let (desc, unit): (str, str) = st.st_lookup_family_meta(st.entries[i].metric_name)
+                st_emit_stale_entry(st.entries[i], desc, unit, scrape_time_ns, mut batch)
+                st.entries[i].stale_emitted = true
+                st.stale_count += 1u64
+                st.entries[i].stale_age = 1u32
+                st.entries[i].marked_stale_last_cycle = true
+                emitted += 1u64
+            } else {
+                st.entries[i].stale_age += 1u32
+                if st.entries[i].stale_age > ST_STALE_RETENTION_CYCLES {
+                    needs_compact = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    if needs_compact {
+        st.st_compact(false)
+    }
+    emitted
+}
+
+/// Emits staleness markers once for ALL currently active series (called on target
+/// `Up -> Down` transition or target removal) while retaining tombstones for
+/// `ST_STALE_RETENTION_CYCLES` cycles so a single failed scrape (`Up -> Down -> Up`)
+/// preserves counter `start_time_ns` and avoids false resets.
+pub fn TargetScrapeState.emit_stale_all(
+    mut st: TargetScrapeState,
+    scrape_time_ns: i64,
+    mut batch: bs_core.TypedMetricBatch,
+) -> u64 {
+    let emitted: u64 = 0u64
+    let needs_compact: bool = false
+    let i: u64 = 0u64
+    let n: u64 = st.entries.len()
+    while i < n {
+        st.entries[i].marked_stale_last_cycle = false
+        st.entries[i].seen_this_scrape = false
+        if !st.entries[i].stale_emitted {
+            let (desc, unit): (str, str) = st.st_lookup_family_meta(st.entries[i].metric_name)
+            st_emit_stale_entry(st.entries[i], desc, unit, scrape_time_ns, mut batch)
+            st.entries[i].stale_emitted = true
+            st.stale_count += 1u64
+            st.entries[i].stale_age = 1u32
+            st.entries[i].marked_stale_last_cycle = true
+            emitted += 1u64
+        } else {
+            st.entries[i].stale_age += 1u32
+            if st.entries[i].stale_age > ST_STALE_RETENTION_CYCLES {
+                needs_compact = true
+            }
+        }
+        i += 1u64
+    }
+    if needs_compact {
+        st.st_compact(false)
+    }
+    emitted
+}
+
+priv fn st_extract_row_meta(
+    kind: bs_core.MetricTableKind,
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    is_monotonic: bool,
+    temporality: i32,
+) -> (u64, TrackedSeriesMeta) {
+    let (a_start, a_end): (u64, u64) = c.attr_range(row)
+    let (r_start, r_end): (u64, u64) = c.res_attr_range(row)
+    let attr_keys_slice: [u32] = c.attr_key_ids.view_of()[a_start..a_end]
+    let attr_vals_slice: [u32] = c.attr_val_ids.view_of()[a_start..a_end]
+    let fp: u64 = compute_series_fingerprint_ids(
+        kind,
+        pool,
+        c.metric_name_ids[row],
+        c.service_name_ids[row],
+        c.instance_ids[row],
+        attr_keys_slice,
+        attr_vals_slice,
+    )
+    let attrs: Vec<(str, str)> = Vec.with_capacity(a_end - a_start)
+    let ai: u64 = a_start
+    while ai < a_end {
+        attrs.push((pool.get_str(c.attr_key_ids[ai]), pool.get_str(c.attr_val_ids[ai])))
+        ai += 1u64
+    }
+    let res_attrs: Vec<(str, str)> = Vec.with_capacity(r_end - r_start)
+    let ri: u64 = r_start
+    while ri < r_end {
+        res_attrs.push((pool.get_str(c.res_attr_key_ids[ri]), pool.get_str(c.res_attr_val_ids[ri])))
+        ri += 1u64
+    }
+    let meta: TrackedSeriesMeta = TrackedSeriesMeta {
+        kind: kind
+        metric_name: pool.get_str(c.metric_name_ids[row])
+        description: pool.get_str(c.description_ids[row])
+        unit: pool.get_str(c.unit_ids[row])
+        service_name: pool.get_str(c.service_name_ids[row])
+        instance: pool.get_str(c.instance_ids[row])
+        attrs: attrs
+        res_attrs: res_attrs
+        is_monotonic: is_monotonic
+        temporality: temporality
+    }
+    (fp, meta)
+}
+
+/// Returns whether `fp` has already been observed during the current scrape cycle.
+pub fn TargetScrapeState.is_seen_this_scrape(st: TargetScrapeState, fp: u64) -> bool {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].seen_this_scrape
+        },
+        .None => false,
+    }
+}
+
+/// Returns whether `fp` already has a tracked cumulative count (`has_last_count == true`).
+pub fn TargetScrapeState.has_tracked_count(st: TargetScrapeState, fp: u64) -> bool {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].has_last_count
+        },
+        .None => false,
+    }
+}
+
+priv fn TargetScrapeState.st_entry_start_time_ns(st: TargetScrapeState, fp: u64) -> i64 {
+    match std.Map.index_of_opt(st.index, fp) {
+        .Some(slot) => {
+            let idx: u64 = st.index.values_view()[slot]
+            st.entries[idx].start_time_ns
+        },
+        .None => 0i64,
+    }
+}
+
+/// Applies stateful counter-reset tracking, `StartTimeUnix` resolution, and staleness
+/// emission for disappeared series across all post-relabel rows in `batch`.
+///
+/// Within-scrape duplicate fingerprints (e.g. produced when `labeldrop` collapses two
+/// series into the same post-relabel identity) reuse the first row's resolved
+/// `start_time_ns` and are not treated as counter resets.
+///
+/// Returns `(counter_resets, stale_markers)`.
+pub fn TargetScrapeState.reconcile_batch(
+    mut st: TargetScrapeState,
+    mut batch: bs_core.TypedMetricBatch,
+    scrape_time_ns: i64,
+) -> (u64, u64) {
+    st.begin_scrape()
+    let resets: u64 = 0u64
+
+    let gi: u64 = 0u64
+    while gi < batch.gauges.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Gauge,
+            batch.strings,
+            batch.gauges.common,
+            gi,
+            false,
+            bs_core.TEMPORALITY_UNSPECIFIED,
+        )
+        if !st.is_seen_this_scrape(fp) {
+            st.observe_gauge(fp, meta)
+        }
+        gi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < batch.sums.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Sum,
+            batch.strings,
+            batch.sums.common,
+            ci,
+            batch.sums.is_monotonic[ci],
+            batch.sums.aggregation_temporality[ci],
+        )
+        if st.is_seen_this_scrape(fp) {
+            batch.sums.common.start_time_ns[ci] = st.st_entry_start_time_ns(fp)
+        } else {
+            let explicit_start: i64 = batch.sums.common.start_time_ns[ci]
+            let sample_ts: i64 = batch.sums.common.time_ns[ci]
+            let (start_ns, was_reset): (i64, bool) = st.observe_counter(
+                fp,
+                meta,
+                batch.sums.values[ci],
+                explicit_start,
+                sample_ts,
+            )
+            batch.sums.common.start_time_ns[ci] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        }
+        ci += 1u64
+    }
+
+    let hi: u64 = 0u64
+    while hi < batch.histograms.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Histogram,
+            batch.strings,
+            batch.histograms.common,
+            hi,
+            false,
+            batch.histograms.aggregation_temporality[hi],
+        )
+        let (b_start, b_end): (u64, u64) = batch.histograms.bounds_range(hi)
+        meta.bounds = st_clone_f64s(batch.histograms.explicit_bounds.view_of()[b_start..b_end])
+        if st.is_seen_this_scrape(fp) {
+            batch.histograms.common.start_time_ns[hi] = st.st_entry_start_time_ns(fp)
+        } else {
+            let explicit_start: i64 = batch.histograms.common.start_time_ns[hi]
+            let sample_ts: i64 = batch.histograms.common.time_ns[hi]
+            let (start_ns, was_reset): (i64, bool) = st.observe_cumulative_count(
+                fp,
+                meta,
+                batch.histograms.counts[hi],
+                explicit_start,
+                sample_ts,
+            )
+            batch.histograms.common.start_time_ns[hi] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        }
+        hi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < batch.summaries.common.rows {
+        let (fp, meta): (u64, TrackedSeriesMeta) = st_extract_row_meta(
+            bs_core.MetricTableKind.Summary,
+            batch.strings,
+            batch.summaries.common,
+            si,
+            false,
+            bs_core.TEMPORALITY_CUMULATIVE,
+        )
+        let (q_start, q_end): (u64, u64) = batch.summaries.quantile_range(si)
+        meta.quantiles = st_clone_f64s(batch.summaries.quantiles.view_of()[q_start..q_end])
+        if st.is_seen_this_scrape(fp) {
+            let resolved: i64 = st.st_entry_start_time_ns(fp)
+            if resolved > 0i64 {
+                batch.summaries.common.start_time_ns[si] = resolved
+            }
+        } else if batch.summaries.counts[si] > 0u64 || st.has_tracked_count(fp) {
+            let explicit_start: i64 = batch.summaries.common.start_time_ns[si]
+            let sample_ts: i64 = batch.summaries.common.time_ns[si]
+            let (start_ns, was_reset): (i64, bool) = st.observe_cumulative_count(
+                fp,
+                meta,
+                batch.summaries.counts[si],
+                explicit_start,
+                sample_ts,
+            )
+            batch.summaries.common.start_time_ns[si] = start_ns
+            if was_reset {
+                resets += 1u64
+            }
+        } else {
+            st.observe_gauge(fp, meta)
+        }
+        si += 1u64
+    }
+
+    let stale_n: u64 = st.emit_stale_unseen(scrape_time_ns, mut batch)
+    (resets, stale_n)
+}
+
+priv fn st_pairs_eq(a: [(str, str)], b: [(str, str)]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        let (ak, av): (str, str) = a[i]
+        let (bk, bv): (str, str) = b[i]
+        if ak != bk || av != bv {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn st_f64s_eq(a: [f64], b: [f64]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len {
+        if a[i].to_bits() != b[i].to_bits() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn TargetScrapeState.st_update_entry_meta(
+    mut st: TargetScrapeState,
+    idx: u64,
+    meta: TrackedSeriesMeta,
+) {
+    st.st_record_family_meta(meta.metric_name, meta.description, meta.unit)
+    // Fast-path: in steady state an existing fingerprinted series has identical
+    // metadata across scrapes; skip redundant deep-clones and byte recounts.
+    if st.entries[idx].kind == meta.kind
+        && st.entries[idx].is_monotonic == meta.is_monotonic
+        && st.entries[idx].temporality == meta.temporality
+        && st.entries[idx].metric_name == meta.metric_name
+        && st.entries[idx].service_name == meta.service_name
+        && st.entries[idx].instance == meta.instance
+        && st_pairs_eq(st.entries[idx].attrs.view_of(), meta.attrs.view_of())
+        && st_pairs_eq(st.entries[idx].res_attrs.view_of(), meta.res_attrs.view_of())
+        && st_f64s_eq(st.entries[idx].last_bounds.view_of(), meta.bounds.view_of())
+        && st_f64s_eq(st.entries[idx].last_quantiles.view_of(), meta.quantiles.view_of())
+    {
+        return
+    }
+    let new_bytes: u64 = st_entry_bytes(
+        meta.metric_name,
+        meta.service_name,
+        meta.instance,
+        meta.attrs.view_of(),
+        meta.res_attrs.view_of(),
+        meta.bounds.view_of(),
+        meta.quantiles.view_of(),
+    )
+    let old_bytes: u64 = st.entries[idx].approx_bytes
+    st.entries[idx].kind = meta.kind
+    st.entries[idx].metric_name = meta.metric_name.clone()
+    st.entries[idx].service_name = meta.service_name.clone()
+    st.entries[idx].instance = meta.instance.clone()
+    st.entries[idx].attrs = st_clone_pairs(meta.attrs.view_of())
+    st.entries[idx].res_attrs = st_clone_pairs(meta.res_attrs.view_of())
+    st.entries[idx].is_monotonic = meta.is_monotonic
+    st.entries[idx].temporality = meta.temporality
+    st.entries[idx].last_bounds = st_clone_f64s(meta.bounds.view_of())
+    st.entries[idx].last_quantiles = st_clone_f64s(meta.quantiles.view_of())
+    st.entries[idx].approx_bytes = new_bytes
+    st.approx_state_bytes = std.u64.saturating_add(
+        std.u64.saturating_sub(st.approx_state_bytes, old_bytes),
+        new_bytes,
+    )
+}
+
+priv fn TargetScrapeState.st_lookup_family_meta(
+    st: TargetScrapeState,
+    metric_name: str,
+) -> (str, str) {
+    let mb: [u8] = metric_name
+    match std.Map.lookup_bytes(st.family_meta, mb) {
+        .Some(pair) => {
+            let (d, u): (str, str) = pair
+            (d.clone(), u.clone())
+        },
+        .None => ("", ""),
+    }
+}
+
+priv fn TargetScrapeState.st_family_meta_add_bytes(
+    st: TargetScrapeState,
+    metric_name: str,
+    desc: str,
+    unit: str,
+) -> u64 {
+    if desc.len() == 0u64 && unit.len() == 0u64 {
+        return 0u64
+    }
+    let mb: [u8] = metric_name
+    match std.Map.lookup_bytes(st.family_meta, mb) {
+        .Some(existing) => {
+            let (old_d, old_u): (str, str) = existing
+            let old_b: u64 = st_family_meta_bytes(metric_name, old_d, old_u)
+            let new_b: u64 = st_family_meta_bytes(metric_name, desc, unit)
+            if new_b > old_b { new_b - old_b } else { 0u64 }
+        },
+        .None => st_family_meta_bytes(metric_name, desc, unit),
+    }
+}
+
+priv fn TargetScrapeState.st_record_family_meta(
+    mut st: TargetScrapeState,
+    metric_name: str,
+    desc: str,
+    unit: str,
+) {
+    if desc.len() == 0u64 && unit.len() == 0u64 {
+        return
+    }
+    let mb: [u8] = metric_name
+    match std.Map.lookup_bytes(st.family_meta, mb) {
+        .Some(existing) => {
+            let (old_d, old_u): (str, str) = existing
+            if old_d == desc && old_u == unit {
+                return
+            }
+            let old_b: u64 = st_family_meta_bytes(metric_name, old_d, old_u)
+            let new_b: u64 = st_family_meta_bytes(metric_name, desc, unit)
+            if st.max_state_bytes > 0u64 && new_b > old_b {
+                let delta: u64 = new_b - old_b
+                if std.u64.saturating_add(st.approx_state_bytes, delta) > st.max_state_bytes {
+                    return
+                }
+            }
+            std.Map.insert(mut st.family_meta, metric_name.clone(), (desc.clone(), unit.clone()))
+            st.approx_state_bytes = std.u64.saturating_add(
+                std.u64.saturating_sub(st.approx_state_bytes, old_b),
+                new_b,
+            )
+        },
+        .None => {
+            let add_b: u64 = st_family_meta_bytes(metric_name, desc, unit)
+            if st.max_state_bytes > 0u64 && std.u64.saturating_add(st.approx_state_bytes, add_b) > st.max_state_bytes {
+                return
+            }
+            std.Map.insert(mut st.family_meta, metric_name.clone(), (desc.clone(), unit.clone()))
+            st.approx_state_bytes = std.u64.saturating_add(st.approx_state_bytes, add_b)
+        },
+    }
+}
+
+priv fn TargetScrapeState.st_can_insert(mut st: TargetScrapeState, add_bytes: u64) -> bool {
+    let count_ok: bool = st.max_tracked_series == 0u64 || st.entries.len() < st.max_tracked_series
+    let bytes_ok: bool = st.max_state_bytes == 0u64
+        || std.u64.saturating_add(st.approx_state_bytes, add_bytes) <= st.max_state_bytes
+    if count_ok && bytes_ok {
+        return true
+    }
+    // Without retained stale tombstones, compaction cannot reclaim any entry or bytes;
+    // returning immediately prevents O(N^2) compaction storms on high-cardinality targets.
+    if st.stale_count == 0u64 {
+        return false
+    }
+    st.st_compact(true)
+    let count_ok2: bool = st.max_tracked_series == 0u64 || st.entries.len() < st.max_tracked_series
+    let bytes_ok2: bool = st.max_state_bytes == 0u64
+        || std.u64.saturating_add(st.approx_state_bytes, add_bytes) <= st.max_state_bytes
+    count_ok2 && bytes_ok2
+}
+
+priv fn TargetScrapeState.st_compact(mut st: TargetScrapeState, evict_all_stale: bool) {
+    if st.stale_count == 0u64 {
+        return
+    }
+    st.compactions += 1u64
+    let old_entries: Vec<TrackedSeriesEntry> = std.mem.replace(mut st.entries, [])
+    st.index.clear()
+
+    let new_family_meta: Map<str, (str, str)> = Map.new()
+    let total_bytes: u64 = 0u64
+    let kept_stale: u64 = 0u64
+
+    let j: u64 = 0u64
+    let old_len: u64 = old_entries.len()
+    while j < old_len {
+        let drop_it: bool = if evict_all_stale {
+            old_entries[j].stale_emitted
+        } else {
+            old_entries[j].stale_emitted && old_entries[j].stale_age > ST_STALE_RETENTION_CYCLES
+        }
+        if !drop_it {
+            if old_entries[j].stale_emitted {
+                kept_stale += 1u64
+            }
+            let new_idx: u64 = st.entries.len()
+            let fp: u64 = old_entries[j].fp
+            let mname: str = old_entries[j].metric_name.clone()
+            let ebytes: u64 = old_entries[j].approx_bytes
+            let cloned: TrackedSeriesEntry = TrackedSeriesEntry {
+                fp: fp
+                kind: old_entries[j].kind
+                metric_name: mname.clone()
+                service_name: old_entries[j].service_name.clone()
+                instance: old_entries[j].instance.clone()
+                attrs: st_clone_pairs(old_entries[j].attrs.view_of())
+                res_attrs: st_clone_pairs(old_entries[j].res_attrs.view_of())
+                is_monotonic: old_entries[j].is_monotonic
+                temporality: old_entries[j].temporality
+                last_bounds: st_clone_f64s(old_entries[j].last_bounds.view_of())
+                last_quantiles: st_clone_f64s(old_entries[j].last_quantiles.view_of())
+                start_time_ns: old_entries[j].start_time_ns
+                last_value: old_entries[j].last_value
+                last_sum: old_entries[j].last_sum
+                last_count: old_entries[j].last_count
+                has_last: old_entries[j].has_last
+                has_last_count: old_entries[j].has_last_count
+                seen_this_scrape: old_entries[j].seen_this_scrape
+                stale_emitted: old_entries[j].stale_emitted
+                stale_age: old_entries[j].stale_age
+                marked_stale_last_cycle: old_entries[j].marked_stale_last_cycle
+                approx_bytes: ebytes
+            }
+            st.entries.push(move cloned)
+            std.Map.insert(mut st.index, fp, new_idx)
+            total_bytes = std.u64.saturating_add(total_bytes, ebytes)
+
+            let mb: [u8] = mname
+            if std.Map.lookup_bytes(new_family_meta, mb) is .None {
+                match std.Map.lookup_bytes(st.family_meta, mb) {
+                    .Some(pair) => {
+                        let (d, u): (str, str) = pair
+                        total_bytes = std.u64.saturating_add(total_bytes, st_family_meta_bytes(mname, d, u))
+                        std.Map.insert(mut new_family_meta, mname, (d.clone(), u.clone()))
+                    },
+                    .None => {},
+                }
+            }
+        }
+        j += 1u64
+    }
+
+    st.family_meta = move new_family_meta
+    st.approx_state_bytes = total_bytes
+    st.stale_count = kept_stale
+}
+
+priv fn st_clone_pairs(src: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        let (k, v): (str, str) = src[i]
+        out.push((k.clone(), v.clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_clone_f64s(src: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn st_entry_bytes(
+    metric_name: str,
+    service_name: str,
+    instance: str,
+    attrs: [(str, str)],
+    res_attrs: [(str, str)],
+    bounds: [f64],
+    quantiles: [f64],
+) -> u64 {
+    let total: u64 = ST_ENTRY_OVERHEAD_BYTES
+    total = std.u64.saturating_add(total, metric_name.len())
+    total = std.u64.saturating_add(total, service_name.len())
+    total = std.u64.saturating_add(total, instance.len())
+    let ai: u64 = 0u64
+    while ai < attrs.len {
+        let (ak, av): (str, str) = attrs[ai]
+        total = std.u64.saturating_add(total, ST_PAIR_OVERHEAD_BYTES)
+        total = std.u64.saturating_add(total, ak.len())
+        total = std.u64.saturating_add(total, av.len())
+        ai += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < res_attrs.len {
+        let (rk, rv): (str, str) = res_attrs[ri]
+        total = std.u64.saturating_add(total, ST_PAIR_OVERHEAD_BYTES)
+        total = std.u64.saturating_add(total, rk.len())
+        total = std.u64.saturating_add(total, rv.len())
+        ri += 1u64
+    }
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(bounds.len, 8u64))
+    total = std.u64.saturating_add(total, std.u64.saturating_mul(quantiles.len, 8u64))
+    total
+}
+
+priv fn st_family_meta_bytes(metric_name: str, desc: str, unit: str) -> u64 {
+    std.u64.saturating_add(
+        ST_FAMILY_META_OVERHEAD_BYTES,
+        std.u64.saturating_add(
+            metric_name.len(),
+            std.u64.saturating_add(desc.len(), unit.len()),
+        ),
+    )
+}
+
+priv fn st_kind_tag(kind: bs_core.MetricTableKind) -> u8 {
+    match kind {
+        bs_core.MetricTableKind.Gauge => 0u8,
+        bs_core.MetricTableKind.Sum => 1u8,
+        bs_core.MetricTableKind.Histogram => 2u8,
+        bs_core.MetricTableKind.ExpHistogram => 3u8,
+        bs_core.MetricTableKind.Summary => 4u8,
+    }
+}
+
+priv fn st_push_len_bytes(mut buf: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    buf.push_u32_le(raw.len.to_u32())
+    buf.push_bytes(raw)
+}
+
+priv fn st_emit_stale_entry(
+    entry: TrackedSeriesEntry,
+    description: str,
+    unit: str,
+    scrape_time_ns: i64,
+    mut batch: bs_core.TypedMetricBatch,
+) {
+    let metric_name_id: u32 = batch.strings.intern(entry.metric_name)
+    let service_name_id: u32 = batch.strings.intern(entry.service_name)
+    let instance_id: u32 = batch.strings.intern(entry.instance)
+    let description_id: u32 = batch.strings.intern(description)
+    let unit_id: u32 = batch.strings.intern(unit)
+
+    let attr_keys: Vec<u32> = Vec.with_capacity(entry.attrs.len())
+    let attr_vals: Vec<u32> = Vec.with_capacity(entry.attrs.len())
+    let res_keys: Vec<u32> = Vec.with_capacity(entry.res_attrs.len())
+    let res_vals: Vec<u32> = Vec.with_capacity(entry.res_attrs.len())
+
+    let row_bytes: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(
+            batch.strings.get_len(metric_name_id),
+            batch.strings.get_len(service_name_id),
+        ),
+        std.u64.saturating_add(
+            batch.strings.get_len(instance_id),
+            std.u64.saturating_add(
+                batch.strings.get_len(description_id),
+                batch.strings.get_len(unit_id),
+            ),
+        ),
+    )
+
+    let ai: u64 = 0u64
+    let alen: u64 = entry.attrs.len()
+    while ai < alen {
+        let (ak, av): (str, str) = entry.attrs[ai]
+        let kid: u32 = batch.strings.intern(ak)
+        let vid: u32 = batch.strings.intern(av)
+        attr_keys.push(kid)
+        attr_vals.push(vid)
+        row_bytes = std.u64.saturating_add(
+            row_bytes,
+            std.u64.saturating_add(batch.strings.get_len(kid), batch.strings.get_len(vid)),
+        )
+        ai += 1u64
+    }
+
+    let ri: u64 = 0u64
+    let rlen: u64 = entry.res_attrs.len()
+    while ri < rlen {
+        let (rk, rv): (str, str) = entry.res_attrs[ri]
+        let kid: u32 = batch.strings.intern(rk)
+        let vid: u32 = batch.strings.intern(rv)
+        res_keys.push(kid)
+        res_vals.push(vid)
+        row_bytes = std.u64.saturating_add(
+            row_bytes,
+            std.u64.saturating_add(batch.strings.get_len(kid), batch.strings.get_len(vid)),
+        )
+        ri += 1u64
+    }
+
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: metric_name_id
+        service_name_id: service_name_id
+        instance_id: instance_id
+        description_id: description_id
+        unit_id: unit_id
+        start_time_ns: entry.start_time_ns
+        time_ns: scrape_time_ns
+        flags: bs_core.FLAG_NO_RECORDED_VALUE
+    }
+
+    match entry.kind {
+        bs_core.MetricTableKind.Gauge => {
+            batch.push_gauge_ids(
+                hdr,
+                bs_core.stale_nan(),
+                attr_keys.view_of(),
+                attr_vals.view_of(),
+                res_keys.view_of(),
+                res_vals.view_of(),
+                row_bytes,
+            )
+        },
+        bs_core.MetricTableKind.Sum => {
+            batch.push_sum_ids(
+                hdr,
+                bs_core.stale_nan(),
+                entry.temporality,
+                entry.is_monotonic,
+                attr_keys.view_of(),
+                attr_vals.view_of(),
+                res_keys.view_of(),
+                res_vals.view_of(),
+                row_bytes,
+            )
+        },
+        bs_core.MetricTableKind.Histogram => {
+            batch.push_histogram_ids(
+                hdr,
+                0u64,
+                bs_core.stale_nan(),
+                [],
+                entry.last_bounds.view_of(),
+                0.0f64,
+                0.0f64,
+                entry.temporality,
+                attr_keys.view_of(),
+                attr_vals.view_of(),
+                res_keys.view_of(),
+                res_vals.view_of(),
+                row_bytes,
+            )
+        },
+        bs_core.MetricTableKind.ExpHistogram => {
+            batch.push_exp_histogram_ids(
+                hdr,
+                0u64,
+                bs_core.stale_nan(),
+                0i32,
+                0u64,
+                0i32,
+                [],
+                0i32,
+                [],
+                0.0f64,
+                0.0f64,
+                entry.temporality,
+                attr_keys.view_of(),
+                attr_vals.view_of(),
+                res_keys.view_of(),
+                res_vals.view_of(),
+                row_bytes,
+            )
+        },
+        bs_core.MetricTableKind.Summary => {
+            let stale_qvals: Vec<f64> = Vec.with_capacity(entry.last_quantiles.len())
+            let qi: u64 = 0u64
+            while qi < entry.last_quantiles.len() {
+                stale_qvals.push(bs_core.stale_nan())
+                qi += 1u64
+            }
+            batch.push_summary_ids(
+                hdr,
+                0u64,
+                bs_core.stale_nan(),
+                entry.last_quantiles.view_of(),
+                stale_qvals.view_of(),
+                attr_keys.view_of(),
+                attr_vals.view_of(),
+                res_keys.view_of(),
+                res_vals.view_of(),
+                row_bytes,
+            )
+        },
+    }
+}

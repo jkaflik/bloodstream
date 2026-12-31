@@ -1,0 +1,1022 @@
+/// Tests for `typed_encode.blood`: 5-table name resolution, URL building,
+/// direct Native & RowBinary wire verification (including variable-length arrays,
+/// Bool, signed Int32, StaleNaN, FLAG_NO_RECORDED_VALUE), compression, and
+/// `PreparedTypedInserts.send` routing over `http.Client.Stub`.
+namespace bs_clickhouse
+
+// ---------------------------------------------------------------------------
+// Minimal ClickHouse Native / RowBinary wire reader for test verification.
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct WireReader {
+    data: [u8]
+    pos: u64
+}
+
+priv fn WireReader.new(data: [u8]) -> WireReader {
+    WireReader { data: data, pos: 0u64 }
+}
+
+priv fn WireReader.remaining(r: WireReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+priv fn WireReader.read_u8(mut r: WireReader) -> u8 {
+    assert r.pos < r.data.len()
+    let b: u8 = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+priv fn WireReader.read_varuint(mut r: WireReader) -> u64 {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    loop {
+        let b: u8 = r.read_u8()
+        value = value | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return value
+        }
+        shift += 7u64
+        assert shift < 64u64
+    }
+}
+
+priv fn WireReader.read_str(mut r: WireReader) -> str {
+    let n: u64 = r.read_varuint()
+    assert r.pos + n <= r.data.len()
+    let s: str = std.text.from_utf8_lossy(r.data[r.pos..r.pos + n])
+    r.pos += n
+    s
+}
+
+priv fn WireReader.read_u32_le(mut r: WireReader) -> u32 {
+    assert r.pos + 4u64 <= r.data.len()
+    let b0: u32 = r.data[r.pos].to_u32()
+    let b1: u32 = r.data[r.pos + 1u64].to_u32()
+    let b2: u32 = r.data[r.pos + 2u64].to_u32()
+    let b3: u32 = r.data[r.pos + 3u64].to_u32()
+    r.pos += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn WireReader.read_i32_le(mut r: WireReader) -> i32 {
+    r.read_u32_le().to_i32()
+}
+
+priv fn WireReader.read_u64_le(mut r: WireReader) -> u64 {
+    let lo: u64 = r.read_u32_le().to_u64()
+    let hi: u64 = r.read_u32_le().to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn WireReader.read_i64_le(mut r: WireReader) -> i64 {
+    r.read_u64_le().to_i64()
+}
+
+priv fn WireReader.read_f64_bits(mut r: WireReader) -> u64 {
+    r.read_u64_le()
+}
+
+priv fn WireReader.read_f64_le(mut r: WireReader) -> f64 {
+    std.f64.from_bits(r.read_u64_le())
+}
+
+priv fn WireReader.read_lc_strings(mut r: WireReader, count: u64) -> Vec<str> {
+    if count == 0u64 {
+        return []
+    }
+    let flags: u64 = r.read_u64_le()
+    let idx_type: u64 = flags & 0xffu64
+    assert (flags & 0x0600u64) == 0x0600u64
+    let dict_len: u64 = r.read_u64_le()
+    let dict: Vec<str> = []
+    let d: u64 = 0u64
+    while d < dict_len {
+        dict.push(r.read_str())
+        d += 1u64
+    }
+    let num_keys: u64 = r.read_u64_le()
+    assert num_keys == count
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < num_keys {
+        let idx: u64 = if idx_type == 0u64 {
+            r.read_u8().to_u64()
+        } else if idx_type == 1u64 {
+            let b0: u64 = r.read_u8().to_u64()
+            let b1: u64 = r.read_u8().to_u64()
+            b0 | (b1 << 8u64)
+        } else {
+            r.read_u32_le().to_u64()
+        }
+        out.push(dict[idx].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn assert_col_header(mut r: WireReader, want_name: str, want_type: str) {
+    let name: str = r.read_str()
+    let tname: str = r.read_str()
+    assert name == want_name
+    assert tname == want_type
+}
+
+priv fn skip_and_check_native_common(
+    mut r: WireReader,
+    rows: u64,
+    want_scope_name: str,
+    want_scope_version: str,
+    want_services: [str],
+    want_metrics: [str],
+    want_descs: [str],
+    want_units: [str],
+    want_starts: [i64],
+    want_times: [i64],
+) {
+    // 1. ResourceAttributes
+    assert_col_header(mut r, "ResourceAttributes", "Map(LowCardinality(String), String)")
+    let res_prefix: u64 = r.read_u64_le()
+    assert res_prefix == 1u64
+    let res_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows {
+        res_total = r.read_u64_le()
+        i += 1u64
+    }
+    let _res_keys: Vec<str> = r.read_lc_strings(res_total)
+    i = 0u64
+    while i < res_total {
+        let _v: str = r.read_str()
+        i += 1u64
+    }
+
+    // 2. ScopeName
+    assert_col_header(mut r, "ScopeName", "String")
+    i = 0u64
+    while i < rows {
+        assert r.read_str() == want_scope_name
+        i += 1u64
+    }
+
+    // 3. ScopeVersion
+    assert_col_header(mut r, "ScopeVersion", "String")
+    i = 0u64
+    while i < rows {
+        assert r.read_str() == want_scope_version
+        i += 1u64
+    }
+
+    // 4. ServiceName
+    assert_col_header(mut r, "ServiceName", "LowCardinality(String)")
+    let svc_prefix: u64 = r.read_u64_le()
+    assert svc_prefix == 1u64
+    let svcs: Vec<str> = r.read_lc_strings(rows)
+    assert svcs.len() == want_services.len()
+    i = 0u64
+    while i < rows {
+        assert svcs[i] == want_services[i]
+        i += 1u64
+    }
+
+    // 5. MetricName
+    assert_col_header(mut r, "MetricName", "String")
+    i = 0u64
+    while i < rows {
+        assert r.read_str() == want_metrics[i]
+        i += 1u64
+    }
+
+    // 6. MetricDescription
+    assert_col_header(mut r, "MetricDescription", "String")
+    i = 0u64
+    while i < rows {
+        assert r.read_str() == want_descs[i]
+        i += 1u64
+    }
+
+    // 7. MetricUnit
+    assert_col_header(mut r, "MetricUnit", "String")
+    i = 0u64
+    while i < rows {
+        assert r.read_str() == want_units[i]
+        i += 1u64
+    }
+
+    // 8. Attributes
+    assert_col_header(mut r, "Attributes", "Map(LowCardinality(String), String)")
+    let attr_prefix: u64 = r.read_u64_le()
+    assert attr_prefix == 1u64
+    let attr_total: u64 = 0u64
+    i = 0u64
+    while i < rows {
+        attr_total = r.read_u64_le()
+        i += 1u64
+    }
+    let _attr_keys: Vec<str> = r.read_lc_strings(attr_total)
+    i = 0u64
+    while i < attr_total {
+        let _v: str = r.read_str()
+        i += 1u64
+    }
+
+    // 9. StartTimeUnix
+    assert_col_header(mut r, "StartTimeUnix", "DateTime64(9)")
+    i = 0u64
+    while i < rows {
+        assert r.read_i64_le() == want_starts[i]
+        i += 1u64
+    }
+
+    // 10. TimeUnix
+    assert_col_header(mut r, "TimeUnix", "DateTime64(9)")
+    i = 0u64
+    while i < rows {
+        assert r.read_i64_le() == want_times[i]
+        i += 1u64
+    }
+}
+
+priv fn read_row_map(mut r: WireReader) -> (Vec<str>, Vec<str>) {
+    let n: u64 = r.read_varuint()
+    let ks: Vec<str> = []
+    let vs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        ks.push(r.read_str())
+        vs.push(r.read_str())
+        i += 1u64
+    }
+    (ks, vs)
+}
+
+priv fn read_row_array_u64(mut r: WireReader) -> Vec<u64> {
+    let n: u64 = r.read_varuint()
+    let out: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r.read_u64_le())
+        i += 1u64
+    }
+    out
+}
+
+priv fn read_row_array_f64(mut r: WireReader) -> Vec<f64> {
+    let n: u64 = r.read_varuint()
+    let out: Vec<f64> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r.read_f64_le())
+        i += 1u64
+    }
+    out
+}
+
+priv fn assert_row_common(
+    mut r: WireReader,
+    want_scope_name: str,
+    want_scope_version: str,
+    want_service: str,
+    want_metric: str,
+    want_desc: str,
+    want_unit: str,
+    want_res_keys: [str],
+    want_res_vals: [str],
+    want_attr_keys: [str],
+    want_attr_vals: [str],
+    want_start: i64,
+    want_time: i64,
+) {
+    let (rk, rv): (Vec<str>, Vec<str>) = read_row_map(mut r)
+    assert strs_eq(rk, want_res_keys)
+    assert strs_eq(rv, want_res_vals)
+    assert r.read_str() == want_scope_name
+    assert r.read_str() == want_scope_version
+    assert r.read_str() == want_service
+    assert r.read_str() == want_metric
+    assert r.read_str() == want_desc
+    assert r.read_str() == want_unit
+    let (ak, av): (Vec<str>, Vec<str>) = read_row_map(mut r)
+    assert strs_eq(ak, want_attr_keys)
+    assert strs_eq(av, want_attr_vals)
+    assert r.read_i64_le() == want_start
+    assert r.read_i64_le() == want_time
+}
+
+priv fn f64s_eq(got: Vec<f64>, want: [f64]) -> bool {
+    if got.len() != want.len() {
+        return false
+    }
+    for i in 0..want.len() {
+        if std.f64.to_bits(got[i]) != std.f64.to_bits(want[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Fixture: TypedMetricBatch populated with all 5 metric families.
+// ---------------------------------------------------------------------------
+
+priv fn intern_hdr(
+    mut b: bs_core.TypedMetricBatch,
+    metric: str,
+    service: str,
+    instance: str,
+    desc: str,
+    unit: str,
+    start_ns: i64,
+    time_ns: i64,
+    flags: u32,
+) -> bs_core.RowHeaderIds {
+    bs_core.RowHeaderIds {
+        metric_name_id: b.strings.intern(metric)
+        service_name_id: b.strings.intern(service)
+        instance_id: b.strings.intern(instance)
+        description_id: b.strings.intern(desc)
+        unit_id: b.strings.intern(unit)
+        start_time_ns: start_ns
+        time_ns: time_ns
+        flags: flags
+    }
+}
+
+priv fn make_all_families_batch() -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let k_env: u32 = b.strings.intern("env")
+    let v_prod: u32 = b.strings.intern("prod")
+    let k_host: u32 = b.strings.intern("host")
+    let v_h1: u32 = b.strings.intern("n1")
+    let k_method: u32 = b.strings.intern("method")
+    let v_get: u32 = b.strings.intern("GET")
+
+    // 1. Gauges (2 rows: normal + StaleNaN / FLAG_NO_RECORDED_VALUE)
+    let g0 = intern_hdr(mut b, "cpu_usage", "api", "i1", "CPU", "1", 10i64, 20i64, bs_core.FLAG_NONE)
+    b.push_gauge_ids(g0, 0.75, [k_method], [v_get], [k_env], [v_prod], 0u64)
+    let g1 = intern_hdr(mut b, "cpu_usage", "api", "i2", "CPU", "1", 11i64, 21i64, bs_core.FLAG_NO_RECORDED_VALUE)
+    b.push_gauge_ids(g1, bs_core.stale_nan(), [], [], [], [], 0u64)
+
+    // 2. Sums (2 rows: monotonic true cumulative + monotonic false delta StaleNaN)
+    let s0 = intern_hdr(mut b, "req_total", "api", "i1", "Requests", "1", 100i64, 200i64, bs_core.FLAG_NONE)
+    b.push_sum_ids(s0, 42.5, bs_core.TEMPORALITY_CUMULATIVE, true, [k_method], [v_get], [k_env, k_host], [v_prod, v_h1], 0u64)
+    let s1 = intern_hdr(mut b, "temp_delta", "worker", "i2", "Temp Delta", "C", 101i64, 201i64, bs_core.FLAG_NO_RECORDED_VALUE)
+    b.push_sum_ids(s1, bs_core.stale_nan(), bs_core.TEMPORALITY_DELTA, false, [], [], [k_env], [v_prod], 0u64)
+
+    // 3. Histograms (3 rows: multi-bucket, empty arrays, multi-bucket)
+    let h0 = intern_hdr(mut b, "http_dur", "api", "i1", "Latency", "s", 1000i64, 2000i64, bs_core.FLAG_NONE)
+    b.push_histogram_ids(
+        h0, 10u64, 15.5, [2u64, 5u64, 3u64], [0.5, 1.0],
+        0.1, 4.2, bs_core.TEMPORALITY_CUMULATIVE,
+        [k_method], [v_get], [k_env], [v_prod], 0u64,
+    )
+    let h1 = intern_hdr(mut b, "http_dur", "api", "i2", "Latency", "s", 1001i64, 2001i64, bs_core.FLAG_NO_RECORDED_VALUE)
+    b.push_histogram_ids(
+        h1, 0u64, bs_core.stale_nan(), [], [],
+        0.0, 0.0, bs_core.TEMPORALITY_DELTA,
+        [], [], [], [], 0u64,
+    )
+    let h2 = intern_hdr(mut b, "db_dur", "db", "i3", "DB Latency", "ms", 1002i64, 2002i64, bs_core.FLAG_NONE)
+    b.push_histogram_ids(
+        h2, 7u64, 21.0, [1u64, 2u64, 3u64, 1u64], [1.0, 5.0, 10.0],
+        0.2, 12.0, bs_core.TEMPORALITY_CUMULATIVE,
+        [k_host], [v_h1], [k_env], [v_prod], 0u64,
+    )
+
+    // 4. ExpHistograms (3 rows: negative scale/offsets, empty arrays, positive scale + empty neg)
+    let e0 = intern_hdr(mut b, "exp_lat", "api", "i1", "ExpLat", "s", 3000i64, 4000i64, bs_core.FLAG_NONE)
+    b.push_exp_histogram_ids(
+        e0, 15u64, 33.25, -2i32, 3u64,
+        -3i32, [1u64, 2u64, 3u64],
+        -1i32, [4u64, 5u64],
+        -2.5, 8.75, bs_core.TEMPORALITY_CUMULATIVE,
+        [k_method], [v_get], [k_env], [v_prod], 0u64,
+    )
+    let e1 = intern_hdr(mut b, "exp_lat", "api", "i2", "ExpLat", "s", 3001i64, 4001i64, bs_core.FLAG_NO_RECORDED_VALUE)
+    b.push_exp_histogram_ids(
+        e1, 0u64, bs_core.stale_nan(), 0i32, 0u64,
+        0i32, [],
+        0i32, [],
+        0.0, 0.0, bs_core.TEMPORALITY_DELTA,
+        [], [], [], [], 0u64,
+    )
+    let e2 = intern_hdr(mut b, "exp_mem", "worker", "i3", "ExpMem", "By", 3002i64, 4002i64, bs_core.FLAG_NONE)
+    b.push_exp_histogram_ids(
+        e2, 9u64, 1024.0, 3i32, 1u64,
+        4i32, [9u64],
+        0i32, [],
+        10.0, 500.0, bs_core.TEMPORALITY_CUMULATIVE,
+        [], [], [k_env], [v_prod], 0u64,
+    )
+
+    // 5. Summaries (3 rows: 3 quantiles, 0 quantiles, 1 quantile)
+    let q0 = intern_hdr(mut b, "rpc_dur", "api", "i1", "RPC Summary", "s", 5000i64, 6000i64, bs_core.FLAG_NONE)
+    b.push_summary_ids(
+        q0, 20u64, 55.0, [0.5, 0.9, 0.99], [1.5, 2.5, 3.5],
+        [k_method], [v_get], [k_env], [v_prod], 0u64,
+    )
+    let q1 = intern_hdr(mut b, "rpc_dur", "api", "i2", "RPC Summary", "s", 5001i64, 6001i64, bs_core.FLAG_NO_RECORDED_VALUE)
+    b.push_summary_ids(
+        q1, 0u64, bs_core.stale_nan(), [], [],
+        [], [], [], [], 0u64,
+    )
+    let q2 = intern_hdr(mut b, "rpc_dur", "worker", "i3", "RPC Summary", "s", 5002i64, 6002i64, bs_core.FLAG_NONE)
+    b.push_summary_ids(
+        q2, 5u64, 12.0, [1.0], [9.0],
+        [], [], [k_env], [v_prod], 0u64,
+    )
+
+    b.freeze()
+    b
+}
+
+// ---------------------------------------------------------------------------
+// 1. resolve_typed_table_names
+// ---------------------------------------------------------------------------
+
+test "resolve_typed_table_names handles canonical otel_metrics_gauge and custom prefixes" {
+    let otel: TypedTableNames = resolve_typed_table_names("otel_metrics_gauge")?
+    assert otel.gauge == "otel_metrics_gauge"
+    assert otel.sum == "otel_metrics_sum"
+    assert otel.histogram == "otel_metrics_histogram"
+    assert otel.exp_histogram == "otel_metrics_exponential_histogram"
+    assert otel.summary == "otel_metrics_summary"
+
+    let custom: TypedTableNames = resolve_typed_table_names("custom_metrics")?
+    assert custom.gauge == "custom_metrics"
+    assert custom.sum == "custom_metrics_sum"
+    assert custom.histogram == "custom_metrics_histogram"
+    assert custom.exp_histogram == "custom_metrics_exponential_histogram"
+    assert custom.summary == "custom_metrics_summary"
+
+    // Exact length 6 "_gauge" must NOT strip to an empty prefix.
+    let edge: TypedTableNames = resolve_typed_table_names("_gauge")?
+    assert edge.gauge == "_gauge"
+    assert edge.sum == "_gauge_sum"
+    assert edge.histogram == "_gauge_histogram"
+    assert edge.exp_histogram == "_gauge_exponential_histogram"
+    assert edge.summary == "_gauge_summary"
+}
+
+test "resolve_typed_table_names rejects invalid SQL identifiers and suffix overflow" {
+    let bad_empty: bool = try {
+        let _ = resolve_typed_table_names("")?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert bad_empty
+
+    let bad_char: bool = try {
+        let _ = resolve_typed_table_names("otel; DROP TABLE x")?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert bad_char
+
+    let bad_digit: bool = try {
+        let _ = resolve_typed_table_names("1_metrics")?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert bad_digit
+
+    // 110 chars is valid by itself, but + "_exponential_histogram" (22 chars) = 132 > 128 bytes.
+    let long_base: str = "a"
+    while long_base.len() < 110u64 {
+        long_base.push("a")
+    }
+    let bad_long: bool = try {
+        let _ = resolve_typed_table_names(long_base)?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert bad_long
+}
+
+// ---------------------------------------------------------------------------
+// 2. build_typed_insert_url
+// ---------------------------------------------------------------------------
+
+test "build_typed_insert_url emits exact table names and column lists for all 5 tables" {
+    let cfg: ClickHouseConfig = ClickHouseConfig {
+        url: "http://ch.local:8123/"
+        database: "obs"
+        table: "otel_metrics_gauge"
+        format: WireFormat.Native
+        compression: Compression.Zstd
+        async_insert: true
+        wait_for_async_insert: true
+    }
+    let names: TypedTableNames = resolve_typed_table_names(cfg.table)?
+
+    let u_gauge: str = build_typed_insert_url(cfg, bs_core.MetricTableKind.Gauge, names.gauge)
+    let q_gauge: str = std.url.query_param(query_of(u_gauge), "query")?
+    assert q_gauge == "INSERT INTO obs.otel_metrics_gauge (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags) FORMAT Native"
+
+    let u_sum: str = build_typed_insert_url(cfg, bs_core.MetricTableKind.Sum, names.sum)
+    let q_sum: str = std.url.query_param(query_of(u_sum), "query")?
+    assert q_sum == "INSERT INTO obs.otel_metrics_sum (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Value, Flags, AggregationTemporality, IsMonotonic) FORMAT Native"
+
+    let u_hist: str = build_typed_insert_url(cfg, bs_core.MetricTableKind.Histogram, names.histogram)
+    let q_hist: str = std.url.query_param(query_of(u_hist), "query")?
+    assert q_hist == "INSERT INTO obs.otel_metrics_histogram (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, BucketCounts, ExplicitBounds, Flags, Min, Max, AggregationTemporality) FORMAT Native"
+
+    let u_exp: str = build_typed_insert_url(cfg, bs_core.MetricTableKind.ExpHistogram, names.exp_histogram)
+    let q_exp: str = std.url.query_param(query_of(u_exp), "query")?
+    assert q_exp == "INSERT INTO obs.otel_metrics_exponential_histogram (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, Scale, ZeroCount, PositiveOffset, PositiveBucketCounts, NegativeOffset, NegativeBucketCounts, Flags, Min, Max, AggregationTemporality) FORMAT Native"
+
+    let u_sumy: str = build_typed_insert_url(cfg, bs_core.MetricTableKind.Summary, names.summary)
+    let q_sumy: str = std.url.query_param(query_of(u_sumy), "query")?
+    assert q_sumy == "INSERT INTO obs.otel_metrics_summary (ResourceAttributes, ScopeName, ScopeVersion, ServiceName, MetricName, MetricDescription, MetricUnit, Attributes, StartTimeUnix, TimeUnix, Count, Sum, ValueAtQuantiles.Quantile, ValueAtQuantiles.Value, Flags) FORMAT Native"
+}
+
+// ---------------------------------------------------------------------------
+// 3. Native wire encoding verification for all 5 tables
+// ---------------------------------------------------------------------------
+
+test "encode_native_metric_table encodes all 5 tables accurately with offsets, arrays, Bool, Int32, StaleNaN" {
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
+    let sc: EncodeScratch = EncodeScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // --- Gauge (12 cols, 2 rows) ---
+    out.clear()
+    encode_native_metric_table(bs_core.MetricTableKind.Gauge, batch, "bs", "1.0", mut sc, mut out)
+    let rg: WireReader = WireReader.new(out.view_of())
+    assert rg.read_varuint() == 12u64
+    assert rg.read_varuint() == 2u64
+    skip_and_check_native_common(
+        mut rg, 2u64, "bs", "1.0",
+        ["api", "api"], ["cpu_usage", "cpu_usage"], ["CPU", "CPU"], ["1", "1"],
+        [10i64, 11i64], [20i64, 21i64],
+    )
+    assert_col_header(mut rg, "Value", "Float64")
+    assert rg.read_f64_bits() == std.f64.to_bits(0.75)
+    assert rg.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert_col_header(mut rg, "Flags", "UInt32")
+    assert rg.read_u32_le() == bs_core.FLAG_NONE
+    assert rg.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rg.remaining() == 0u64
+
+    // --- Sum (14 cols, 2 rows) ---
+    out.clear()
+    encode_native_metric_table(bs_core.MetricTableKind.Sum, batch, "bs", "1.0", mut sc, mut out)
+    let rs: WireReader = WireReader.new(out.view_of())
+    assert rs.read_varuint() == 14u64
+    assert rs.read_varuint() == 2u64
+    skip_and_check_native_common(
+        mut rs, 2u64, "bs", "1.0",
+        ["api", "worker"], ["req_total", "temp_delta"], ["Requests", "Temp Delta"], ["1", "C"],
+        [100i64, 101i64], [200i64, 201i64],
+    )
+    assert_col_header(mut rs, "Value", "Float64")
+    assert rs.read_f64_bits() == std.f64.to_bits(42.5)
+    assert rs.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert_col_header(mut rs, "Flags", "UInt32")
+    assert rs.read_u32_le() == bs_core.FLAG_NONE
+    assert rs.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert_col_header(mut rs, "AggregationTemporality", "Int32")
+    assert rs.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert rs.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    assert_col_header(mut rs, "IsMonotonic", "Bool")
+    assert rs.read_u8() == 1u8
+    assert rs.read_u8() == 0u8
+    assert rs.remaining() == 0u64
+
+    // --- Histogram (18 cols, 3 rows) ---
+    out.clear()
+    encode_native_metric_table(bs_core.MetricTableKind.Histogram, batch, "bs", "1.0", mut sc, mut out)
+    let rh: WireReader = WireReader.new(out.view_of())
+    assert rh.read_varuint() == 18u64
+    assert rh.read_varuint() == 3u64
+    skip_and_check_native_common(
+        mut rh, 3u64, "bs", "1.0",
+        ["api", "api", "db"], ["http_dur", "http_dur", "db_dur"], ["Latency", "Latency", "DB Latency"], ["s", "s", "ms"],
+        [1000i64, 1001i64, 1002i64], [2000i64, 2001i64, 2002i64],
+    )
+    assert_col_header(mut rh, "Count", "UInt64")
+    assert rh.read_u64_le() == 10u64
+    assert rh.read_u64_le() == 0u64
+    assert rh.read_u64_le() == 7u64
+    assert_col_header(mut rh, "Sum", "Float64")
+    assert rh.read_f64_bits() == std.f64.to_bits(15.5)
+    assert rh.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert rh.read_f64_bits() == std.f64.to_bits(21.0)
+    assert_col_header(mut rh, "BucketCounts", "Array(UInt64)")
+    assert rh.read_u64_le() == 3u64
+    assert rh.read_u64_le() == 3u64
+    assert rh.read_u64_le() == 7u64
+    let hb: Vec<u64> = []
+    for _i in 0..7u64 { hb.push(rh.read_u64_le()) }
+    assert u64s_eq(hb, [2u64, 5u64, 3u64, 1u64, 2u64, 3u64, 1u64])
+    assert_col_header(mut rh, "ExplicitBounds", "Array(Float64)")
+    assert rh.read_u64_le() == 2u64
+    assert rh.read_u64_le() == 2u64
+    assert rh.read_u64_le() == 5u64
+    let he: Vec<f64> = []
+    for _i in 0..5u64 { he.push(rh.read_f64_le()) }
+    assert f64s_eq(he, [0.5, 1.0, 1.0, 5.0, 10.0])
+    assert_col_header(mut rh, "Flags", "UInt32")
+    assert rh.read_u32_le() == bs_core.FLAG_NONE
+    assert rh.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rh.read_u32_le() == bs_core.FLAG_NONE
+    assert_col_header(mut rh, "Min", "Float64")
+    assert rh.read_f64_bits() == std.f64.to_bits(0.1)
+    assert rh.read_f64_bits() == std.f64.to_bits(0.0)
+    assert rh.read_f64_bits() == std.f64.to_bits(0.2)
+    assert_col_header(mut rh, "Max", "Float64")
+    assert rh.read_f64_bits() == std.f64.to_bits(4.2)
+    assert rh.read_f64_bits() == std.f64.to_bits(0.0)
+    assert rh.read_f64_bits() == std.f64.to_bits(12.0)
+    assert_col_header(mut rh, "AggregationTemporality", "Int32")
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert rh.remaining() == 0u64
+
+    // --- ExpHistogram (22 cols, 3 rows) ---
+    out.clear()
+    encode_native_metric_table(bs_core.MetricTableKind.ExpHistogram, batch, "bs", "1.0", mut sc, mut out)
+    let re: WireReader = WireReader.new(out.view_of())
+    assert re.read_varuint() == 22u64
+    assert re.read_varuint() == 3u64
+    skip_and_check_native_common(
+        mut re, 3u64, "bs", "1.0",
+        ["api", "api", "worker"], ["exp_lat", "exp_lat", "exp_mem"], ["ExpLat", "ExpLat", "ExpMem"], ["s", "s", "By"],
+        [3000i64, 3001i64, 3002i64], [4000i64, 4001i64, 4002i64],
+    )
+    assert_col_header(mut re, "Count", "UInt64")
+    assert re.read_u64_le() == 15u64
+    assert re.read_u64_le() == 0u64
+    assert re.read_u64_le() == 9u64
+    assert_col_header(mut re, "Sum", "Float64")
+    assert re.read_f64_bits() == std.f64.to_bits(33.25)
+    assert re.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert re.read_f64_bits() == std.f64.to_bits(1024.0)
+    assert_col_header(mut re, "Scale", "Int32")
+    assert re.read_i32_le() == -2i32
+    assert re.read_i32_le() == 0i32
+    assert re.read_i32_le() == 3i32
+    assert_col_header(mut re, "ZeroCount", "UInt64")
+    assert re.read_u64_le() == 3u64
+    assert re.read_u64_le() == 0u64
+    assert re.read_u64_le() == 1u64
+    assert_col_header(mut re, "PositiveOffset", "Int32")
+    assert re.read_i32_le() == -3i32
+    assert re.read_i32_le() == 0i32
+    assert re.read_i32_le() == 4i32
+    assert_col_header(mut re, "PositiveBucketCounts", "Array(UInt64)")
+    assert re.read_u64_le() == 3u64
+    assert re.read_u64_le() == 3u64
+    assert re.read_u64_le() == 4u64
+    let ep: Vec<u64> = []
+    for _i in 0..4u64 { ep.push(re.read_u64_le()) }
+    assert u64s_eq(ep, [1u64, 2u64, 3u64, 9u64])
+    assert_col_header(mut re, "NegativeOffset", "Int32")
+    assert re.read_i32_le() == -1i32
+    assert re.read_i32_le() == 0i32
+    assert re.read_i32_le() == 0i32
+    assert_col_header(mut re, "NegativeBucketCounts", "Array(UInt64)")
+    assert re.read_u64_le() == 2u64
+    assert re.read_u64_le() == 2u64
+    assert re.read_u64_le() == 2u64
+    let en: Vec<u64> = []
+    for _i in 0..2u64 { en.push(re.read_u64_le()) }
+    assert u64s_eq(en, [4u64, 5u64])
+    assert_col_header(mut re, "Flags", "UInt32")
+    assert re.read_u32_le() == bs_core.FLAG_NONE
+    assert re.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert re.read_u32_le() == bs_core.FLAG_NONE
+    assert_col_header(mut re, "Min", "Float64")
+    assert re.read_f64_bits() == std.f64.to_bits(-2.5)
+    assert re.read_f64_bits() == std.f64.to_bits(0.0)
+    assert re.read_f64_bits() == std.f64.to_bits(10.0)
+    assert_col_header(mut re, "Max", "Float64")
+    assert re.read_f64_bits() == std.f64.to_bits(8.75)
+    assert re.read_f64_bits() == std.f64.to_bits(0.0)
+    assert re.read_f64_bits() == std.f64.to_bits(500.0)
+    assert_col_header(mut re, "AggregationTemporality", "Int32")
+    assert re.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert re.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    assert re.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert re.remaining() == 0u64
+
+    // --- Summary (15 cols, 3 rows) ---
+    out.clear()
+    encode_native_metric_table(bs_core.MetricTableKind.Summary, batch, "bs", "1.0", mut sc, mut out)
+    let rq: WireReader = WireReader.new(out.view_of())
+    assert rq.read_varuint() == 15u64
+    assert rq.read_varuint() == 3u64
+    skip_and_check_native_common(
+        mut rq, 3u64, "bs", "1.0",
+        ["api", "api", "worker"], ["rpc_dur", "rpc_dur", "rpc_dur"], ["RPC Summary", "RPC Summary", "RPC Summary"], ["s", "s", "s"],
+        [5000i64, 5001i64, 5002i64], [6000i64, 6001i64, 6002i64],
+    )
+    assert_col_header(mut rq, "Count", "UInt64")
+    assert rq.read_u64_le() == 20u64
+    assert rq.read_u64_le() == 0u64
+    assert rq.read_u64_le() == 5u64
+    assert_col_header(mut rq, "Sum", "Float64")
+    assert rq.read_f64_bits() == std.f64.to_bits(55.0)
+    assert rq.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert rq.read_f64_bits() == std.f64.to_bits(12.0)
+    assert_col_header(mut rq, "ValueAtQuantiles.Quantile", "Array(Float64)")
+    assert rq.read_u64_le() == 3u64
+    assert rq.read_u64_le() == 3u64
+    assert rq.read_u64_le() == 4u64
+    let qs: Vec<f64> = []
+    for _i in 0..4u64 { qs.push(rq.read_f64_le()) }
+    assert f64s_eq(qs, [0.5, 0.9, 0.99, 1.0])
+    assert_col_header(mut rq, "ValueAtQuantiles.Value", "Array(Float64)")
+    assert rq.read_u64_le() == 3u64
+    assert rq.read_u64_le() == 3u64
+    assert rq.read_u64_le() == 4u64
+    let qv: Vec<f64> = []
+    for _i in 0..4u64 { qv.push(rq.read_f64_le()) }
+    assert f64s_eq(qv, [1.5, 2.5, 3.5, 9.0])
+    assert_col_header(mut rq, "Flags", "UInt32")
+    assert rq.read_u32_le() == bs_core.FLAG_NONE
+    assert rq.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rq.read_u32_le() == bs_core.FLAG_NONE
+    assert rq.remaining() == 0u64
+}
+
+test "zero-row typed metric tables emit zero bytes and empty payload" {
+    let empty: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let sc: EncodeScratch = EncodeScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cfg: ClickHouseConfig = ClickHouseConfig.default()
+    let kinds: [bs_core.MetricTableKind] = [
+        bs_core.MetricTableKind.Gauge,
+        bs_core.MetricTableKind.Sum,
+        bs_core.MetricTableKind.Histogram,
+        bs_core.MetricTableKind.ExpHistogram,
+        bs_core.MetricTableKind.Summary,
+    ]
+    for kind in kinds {
+        encode_native_metric_table(kind, empty, "bs", "1.0", mut sc, mut out)
+        assert out.len() == 0u64
+        encode_row_binary_metric_table(kind, empty, "bs", "1.0", mut out)
+        assert out.len() == 0u64
+        let (comp, payload): (Compression, Vec<u8>) = encode_and_compress_metric_table(kind, empty, cfg, mut sc)
+        assert comp == Compression.None
+        assert payload.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. RowBinary wire encoding verification for all 5 tables
+// ---------------------------------------------------------------------------
+
+test "encode_row_binary_metric_table encodes all 5 tables accurately including empty and multi-element arrays" {
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // --- Gauge ---
+    out.clear()
+    encode_row_binary_metric_table(bs_core.MetricTableKind.Gauge, batch, "bs", "1.0", mut out)
+    let rg: WireReader = WireReader.new(out.view_of())
+    assert_row_common(mut rg, "bs", "1.0", "api", "cpu_usage", "CPU", "1", ["env"], ["prod"], ["method"], ["GET"], 10i64, 20i64)
+    assert rg.read_f64_bits() == std.f64.to_bits(0.75)
+    assert rg.read_u32_le() == bs_core.FLAG_NONE
+    assert_row_common(mut rg, "bs", "1.0", "api", "cpu_usage", "CPU", "1", [], [], [], [], 11i64, 21i64)
+    assert rg.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert rg.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rg.remaining() == 0u64
+
+    // --- Sum ---
+    out.clear()
+    encode_row_binary_metric_table(bs_core.MetricTableKind.Sum, batch, "bs", "1.0", mut out)
+    let rs: WireReader = WireReader.new(out.view_of())
+    assert_row_common(mut rs, "bs", "1.0", "api", "req_total", "Requests", "1", ["env", "host"], ["prod", "n1"], ["method"], ["GET"], 100i64, 200i64)
+    assert rs.read_f64_bits() == std.f64.to_bits(42.5)
+    assert rs.read_u32_le() == bs_core.FLAG_NONE
+    assert rs.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert rs.read_u8() == 1u8
+    assert_row_common(mut rs, "bs", "1.0", "worker", "temp_delta", "Temp Delta", "C", ["env"], ["prod"], [], [], 101i64, 201i64)
+    assert rs.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert rs.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rs.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    assert rs.read_u8() == 0u8
+    assert rs.remaining() == 0u64
+
+    // --- Histogram ---
+    out.clear()
+    encode_row_binary_metric_table(bs_core.MetricTableKind.Histogram, batch, "bs", "1.0", mut out)
+    let rh: WireReader = WireReader.new(out.view_of())
+    assert_row_common(mut rh, "bs", "1.0", "api", "http_dur", "Latency", "s", ["env"], ["prod"], ["method"], ["GET"], 1000i64, 2000i64)
+    assert rh.read_u64_le() == 10u64
+    assert rh.read_f64_bits() == std.f64.to_bits(15.5)
+    assert u64s_eq(read_row_array_u64(mut rh), [2u64, 5u64, 3u64])
+    assert f64s_eq(read_row_array_f64(mut rh), [0.5, 1.0])
+    assert rh.read_u32_le() == bs_core.FLAG_NONE
+    assert rh.read_f64_bits() == std.f64.to_bits(0.1)
+    assert rh.read_f64_bits() == std.f64.to_bits(4.2)
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    // Row 1: empty arrays
+    assert_row_common(mut rh, "bs", "1.0", "api", "http_dur", "Latency", "s", [], [], [], [], 1001i64, 2001i64)
+    assert rh.read_u64_le() == 0u64
+    assert rh.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert u64s_eq(read_row_array_u64(mut rh), [])
+    assert f64s_eq(read_row_array_f64(mut rh), [])
+    assert rh.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert rh.read_f64_bits() == std.f64.to_bits(0.0)
+    assert rh.read_f64_bits() == std.f64.to_bits(0.0)
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    // Row 2: 4 buckets, 3 bounds
+    assert_row_common(mut rh, "bs", "1.0", "db", "db_dur", "DB Latency", "ms", ["env"], ["prod"], ["host"], ["n1"], 1002i64, 2002i64)
+    assert rh.read_u64_le() == 7u64
+    assert rh.read_f64_bits() == std.f64.to_bits(21.0)
+    assert u64s_eq(read_row_array_u64(mut rh), [1u64, 2u64, 3u64, 1u64])
+    assert f64s_eq(read_row_array_f64(mut rh), [1.0, 5.0, 10.0])
+    assert rh.read_u32_le() == bs_core.FLAG_NONE
+    assert rh.read_f64_bits() == std.f64.to_bits(0.2)
+    assert rh.read_f64_bits() == std.f64.to_bits(12.0)
+    assert rh.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert rh.remaining() == 0u64
+
+    // --- ExpHistogram ---
+    out.clear()
+    encode_row_binary_metric_table(bs_core.MetricTableKind.ExpHistogram, batch, "bs", "1.0", mut out)
+    let re: WireReader = WireReader.new(out.view_of())
+    assert_row_common(mut re, "bs", "1.0", "api", "exp_lat", "ExpLat", "s", ["env"], ["prod"], ["method"], ["GET"], 3000i64, 4000i64)
+    assert re.read_u64_le() == 15u64
+    assert re.read_f64_bits() == std.f64.to_bits(33.25)
+    assert re.read_i32_le() == -2i32
+    assert re.read_u64_le() == 3u64
+    assert re.read_i32_le() == -3i32
+    assert u64s_eq(read_row_array_u64(mut re), [1u64, 2u64, 3u64])
+    assert re.read_i32_le() == -1i32
+    assert u64s_eq(read_row_array_u64(mut re), [4u64, 5u64])
+    assert re.read_u32_le() == bs_core.FLAG_NONE
+    assert re.read_f64_bits() == std.f64.to_bits(-2.5)
+    assert re.read_f64_bits() == std.f64.to_bits(8.75)
+    assert re.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    // Row 1: empty arrays
+    assert_row_common(mut re, "bs", "1.0", "api", "exp_lat", "ExpLat", "s", [], [], [], [], 3001i64, 4001i64)
+    assert re.read_u64_le() == 0u64
+    assert re.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert re.read_i32_le() == 0i32
+    assert re.read_u64_le() == 0u64
+    assert re.read_i32_le() == 0i32
+    assert u64s_eq(read_row_array_u64(mut re), [])
+    assert re.read_i32_le() == 0i32
+    assert u64s_eq(read_row_array_u64(mut re), [])
+    assert re.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    assert re.read_f64_bits() == std.f64.to_bits(0.0)
+    assert re.read_f64_bits() == std.f64.to_bits(0.0)
+    assert re.read_i32_le() == bs_core.TEMPORALITY_DELTA
+    // Row 2: positive bucket only
+    assert_row_common(mut re, "bs", "1.0", "worker", "exp_mem", "ExpMem", "By", ["env"], ["prod"], [], [], 3002i64, 4002i64)
+    assert re.read_u64_le() == 9u64
+    assert re.read_f64_bits() == std.f64.to_bits(1024.0)
+    assert re.read_i32_le() == 3i32
+    assert re.read_u64_le() == 1u64
+    assert re.read_i32_le() == 4i32
+    assert u64s_eq(read_row_array_u64(mut re), [9u64])
+    assert re.read_i32_le() == 0i32
+    assert u64s_eq(read_row_array_u64(mut re), [])
+    assert re.read_u32_le() == bs_core.FLAG_NONE
+    assert re.read_f64_bits() == std.f64.to_bits(10.0)
+    assert re.read_f64_bits() == std.f64.to_bits(500.0)
+    assert re.read_i32_le() == bs_core.TEMPORALITY_CUMULATIVE
+    assert re.remaining() == 0u64
+
+    // --- Summary ---
+    out.clear()
+    encode_row_binary_metric_table(bs_core.MetricTableKind.Summary, batch, "bs", "1.0", mut out)
+    let rq: WireReader = WireReader.new(out.view_of())
+    assert_row_common(mut rq, "bs", "1.0", "api", "rpc_dur", "RPC Summary", "s", ["env"], ["prod"], ["method"], ["GET"], 5000i64, 6000i64)
+    assert rq.read_u64_le() == 20u64
+    assert rq.read_f64_bits() == std.f64.to_bits(55.0)
+    assert f64s_eq(read_row_array_f64(mut rq), [0.5, 0.9, 0.99])
+    assert f64s_eq(read_row_array_f64(mut rq), [1.5, 2.5, 3.5])
+    assert rq.read_u32_le() == bs_core.FLAG_NONE
+    // Row 1: empty quantiles
+    assert_row_common(mut rq, "bs", "1.0", "api", "rpc_dur", "RPC Summary", "s", [], [], [], [], 5001i64, 6001i64)
+    assert rq.read_u64_le() == 0u64
+    assert rq.read_f64_bits() == bs_core.PROM_STALE_NAN_BITS
+    assert f64s_eq(read_row_array_f64(mut rq), [])
+    assert f64s_eq(read_row_array_f64(mut rq), [])
+    assert rq.read_u32_le() == bs_core.FLAG_NO_RECORDED_VALUE
+    // Row 2: 1 quantile
+    assert_row_common(mut rq, "bs", "1.0", "worker", "rpc_dur", "RPC Summary", "s", ["env"], ["prod"], [], [], 5002i64, 6002i64)
+    assert rq.read_u64_le() == 5u64
+    assert rq.read_f64_bits() == std.f64.to_bits(12.0)
+    assert f64s_eq(read_row_array_f64(mut rq), [1.0])
+    assert f64s_eq(read_row_array_f64(mut rq), [9.0])
+    assert rq.read_u32_le() == bs_core.FLAG_NONE
+    assert rq.remaining() == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 5. encode_and_compress_metric_table + PreparedTypedInserts.send routing
+// ---------------------------------------------------------------------------
+
+test "PreparedTypedInserts.new validates database and table names" {
+    let bad_db: ClickHouseConfig = ClickHouseConfig { database: "bad-db" }
+    let db_err: bool = try {
+        let _ = PreparedTypedInserts.new(bad_db)?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert db_err
+
+    let bad_tbl: ClickHouseConfig = ClickHouseConfig { table: "bad;tbl" }
+    let tbl_err: bool = try {
+        let _ = PreparedTypedInserts.new(bad_tbl)?
+        false
+    } catch {
+        err => err.kind == bs_core.SinkErrorKind.Permanent,
+    }
+    assert tbl_err
+}
+
+test "PreparedTypedInserts.send routes all 5 MetricTableKind payloads to exact ClickHouse table URLs" {
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
+    let sc: EncodeScratch = EncodeScratch.new()
+    let cfg: ClickHouseConfig = ClickHouseConfig {
+        url: "http://localhost:8123"
+        database: "metrics_db"
+        table: "otel_metrics_gauge"
+        format: WireFormat.Native
+        compression: Compression.Zstd
+        username: "writer"
+        password: "pw"
+    }
+    let prepared: PreparedTypedInserts = PreparedTypedInserts.new(cfg)?
+    let names: TypedTableNames = resolve_typed_table_names(cfg.table)?
+    let kinds: [bs_core.MetricTableKind] = [
+        bs_core.MetricTableKind.Gauge,
+        bs_core.MetricTableKind.Sum,
+        bs_core.MetricTableKind.Histogram,
+        bs_core.MetricTableKind.ExpHistogram,
+        bs_core.MetricTableKind.Summary,
+    ]
+    let want_tables: [str] = [
+        names.gauge.clone(),
+        names.sum.clone(),
+        names.histogram.clone(),
+        names.exp_histogram.clone(),
+        names.summary.clone(),
+    ]
+    let want_cols: [u8] = [12u8, 14u8, 18u8, 22u8, 15u8]
+    let want_rows: [u8] = [2u8, 2u8, 3u8, 3u8, 3u8]
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/", 200u16, "")
+        for i in 0..5u64 {
+            let kind: bs_core.MetricTableKind = kinds[i]
+            let rows: u64 = batch.table_rows(kind)
+            let (comp, payload): (Compression, Vec<u8>) = encode_and_compress_metric_table(kind, batch, cfg, mut sc)
+            assert comp == Compression.Zstd
+            assert payload.len() > 0u64
+            let stats: bs_core.WriteStats = prepared.send(kind, rows, comp, move payload)?
+            assert stats.samples == rows
+            assert stats.bytes_sent > 0u64
+        }
+
+        assert http.ClientStubCtrl.request_count() == 5u64
+        let sent: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        for i in 0..5u64 {
+            let req: http.ClientRequest = sent[i].clone()
+            let want_url: str = build_typed_insert_url(cfg, kinds[i], want_tables[i])
+            assert req.url == want_url
+            assert req.headers.get("Content-Encoding") == .Some("zstd")
+            assert req.headers.get("X-ClickHouse-User") == .Some("writer")
+            assert req.headers.get("X-ClickHouse-Key") == .Some("pw")
+            assert !req.url.contains("decompress=1")
+            let body: Vec<u8> = request_body_bytes(req)
+            let raw: Vec<u8> = std.compress.zstd.decompress(body.view_of(), 4_194_304u64)?
+            assert raw[0u64] == want_cols[i]
+            assert raw[1u64] == want_rows[i]
+        }
+
+        // Verify LZ4 adds &decompress=1 and omits Content-Encoding.
+        let lz4_cfg: ClickHouseConfig = clone_config_with_table(cfg, cfg.table, Compression.Lz4)
+        let (lz4_comp, lz4_payload): (Compression, Vec<u8>) = encode_and_compress_metric_table(
+            bs_core.MetricTableKind.Histogram,
+            batch,
+            lz4_cfg,
+            mut sc,
+        )
+        assert lz4_comp == Compression.Lz4
+        let _ = prepared.send(bs_core.MetricTableKind.Histogram, 3u64, lz4_comp, move lz4_payload)?
+        assert http.ClientStubCtrl.request_count() == 6u64
+        let lz4_req: http.ClientRequest = http.ClientStubCtrl.requests()[5u64].clone()
+        assert lz4_req.url == "${build_typed_insert_url(cfg, bs_core.MetricTableKind.Histogram, names.histogram)}&decompress=1"
+        assert lz4_req.headers.get("Content-Encoding") == .None
+        let lz4_body: Vec<u8> = request_body_bytes(lz4_req)
+        let lz4_raw: Vec<u8> = lz4_decompress_blocks(lz4_body.view_of())?
+        assert lz4_raw[0u64] == 18u8
+        assert lz4_raw[1u64] == 3u8
+    }
+}

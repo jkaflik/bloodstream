@@ -9,9 +9,11 @@ Workspace {
         "packages/bs_clickhouse",
         "packages/bs_spool",
         "packages/bs_otel",
+        "packages/bs_scrape",
         "apps/bloodstream-prw",
         "apps/bloodstream-otel",
         "apps/bloodstream-metrics",
+        "apps/bloodstream-scraper",
         "tools/bs_chaos",
     ]
     grants: [

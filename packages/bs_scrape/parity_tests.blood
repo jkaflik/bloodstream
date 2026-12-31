@@ -1,0 +1,692 @@
+/// Cross-protocol parity tests verifying that equivalent Prometheus `0.0.4` text scrapes,
+/// OpenMetrics `1.0` text scrapes, and Prometheus Remote Write `2.0` protobuf payloads
+/// decode into equivalent `bs_core.TypedMetricBatch` rows across all shared fields.
+namespace bs_scrape
+
+const PARITY_TS_MS: i64 = 1_700_000_000_000i64
+const PARITY_TS_NS: i64 = 1_700_000_000_000_000_000i64
+const PARITY_CREATED_MS: i64 = 1_699_999_000_000i64
+const PARITY_CREATED_NS: i64 = 1_699_999_000_000_000_000i64
+
+priv fn parity_ctx() -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: "node"
+        instance: "10.0.0.1:9100"
+        target_labels: [("job", "node"), ("instance", "10.0.0.1:9100"), ("env", "prod")]
+        scrape_time_ns: PARITY_TS_NS
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: true
+    }
+}
+
+priv fn parity_prw_sample(value: f64, ts_ms: i64, start_ts_ms: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1u32, value)
+    w.int64(2u32, ts_ms)
+    if start_ts_ms != 0i64 {
+        w.int64(3u32, start_ts_ms)
+    }
+    w.finish()
+}
+
+priv fn parity_prw_series(
+    labels: [u32],
+    samples: [Vec<u8>],
+    meta_type: i32,
+    help_ref: u32,
+    unit_ref: u32,
+    created_ts_ms: i64,
+) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.packed_uint32(1u32, labels)
+    for s in samples {
+        w.message(2u32, s)
+    }
+    if meta_type != 0i32 || help_ref != 0u32 || unit_ref != 0u32 {
+        let mw = proto.Writer.new()
+        mw.enum_i32(1u32, meta_type)
+        mw.uint32(3u32, help_ref)
+        mw.uint32(4u32, unit_ref)
+        w.message(5u32, mw.finish())
+    }
+    if created_ts_ms != 0i64 {
+        w.int64(6u32, created_ts_ms)
+    }
+    w.finish()
+}
+
+priv fn parity_prw_req(symbols: [str], series: [Vec<u8>]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for s in symbols {
+        w.present_string(4u32, s)
+    }
+    for ts in series {
+        w.message(5u32, ts)
+    }
+    w.finish()
+}
+
+priv fn parity_attrs(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+) -> Vec<(str, str)> {
+    let (start, end): (u64, u64) = common.attr_range(row)
+    let out: Vec<(str, str)> = []
+    let i: u64 = start
+    while i < end {
+        out.push((
+            batch.strings.get_str(common.attr_key_ids[i]),
+            batch.strings.get_str(common.attr_val_ids[i]),
+        ))
+        i += 1u64
+    }
+    out
+}
+
+priv fn parity_res_attrs(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+) -> Vec<(str, str)> {
+    let (start, end): (u64, u64) = common.res_attr_range(row)
+    let out: Vec<(str, str)> = []
+    let i: u64 = start
+    while i < end {
+        out.push((
+            batch.strings.get_str(common.res_attr_key_ids[i]),
+            batch.strings.get_str(common.res_attr_val_ids[i]),
+        ))
+        i += 1u64
+    }
+    out
+}
+
+priv fn parity_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
+    let (start, end): (u64, u64) = batch.histograms.bucket_range(row)
+    let out: Vec<u64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.bucket_counts[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn parity_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
+    let (start, end): (u64, u64) = batch.histograms.bounds_range(row)
+    let out: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.explicit_bounds[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn parity_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+    let (start, end): (u64, u64) = batch.summaries.quantile_range(row)
+    let qs: Vec<f64> = []
+    let vs: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        qs.push(batch.summaries.quantiles[i])
+        vs.push(batch.summaries.quantile_values[i])
+        i += 1u64
+    }
+    (qs, vs)
+}
+
+priv fn assert_common_row_eq(
+    ab: bs_core.TypedMetricBatch,
+    ac: bs_core.CommonMetricCols,
+    bb: bs_core.TypedMetricBatch,
+    bc: bs_core.CommonMetricCols,
+    row: u64,
+    check_unit: bool,
+    check_start_time: bool,
+) {
+    assert ab.strings.get_str(ac.metric_name_ids[row]) == bb.strings.get_str(bc.metric_name_ids[row])
+    assert ab.strings.get_str(ac.service_name_ids[row]) == bb.strings.get_str(bc.service_name_ids[row])
+    assert ab.strings.get_str(ac.instance_ids[row]) == bb.strings.get_str(bc.instance_ids[row])
+    assert ab.strings.get_str(ac.description_ids[row]) == bb.strings.get_str(bc.description_ids[row])
+    if check_unit {
+        assert ab.strings.get_str(ac.unit_ids[row]) == bb.strings.get_str(bc.unit_ids[row])
+    }
+    assert ac.time_ns[row] == bc.time_ns[row]
+    if check_start_time {
+        assert ac.start_time_ns[row] == bc.start_time_ns[row]
+    }
+    assert ac.flags[row] == bc.flags[row]
+    assert parity_res_attrs(ab, ac, row) == parity_res_attrs(bb, bc, row)
+    assert parity_attrs(ab, ac, row) == parity_attrs(bb, bc, row)
+}
+
+priv fn assert_batches_equivalent(
+    a: bs_core.TypedMetricBatch,
+    b: bs_core.TypedMetricBatch,
+    check_unit: bool,
+    check_counter_start: bool,
+    check_dist_start: bool,
+) {
+    assert a.gauges.common.rows == b.gauges.common.rows
+    assert a.sums.common.rows == b.sums.common.rows
+    assert a.histograms.common.rows == b.histograms.common.rows
+    assert a.summaries.common.rows == b.summaries.common.rows
+
+    let gi: u64 = 0u64
+    while gi < a.gauges.common.rows {
+        assert_common_row_eq(a, a.gauges.common, b, b.gauges.common, gi, check_unit, true)
+        assert a.gauges.values[gi] == b.gauges.values[gi]
+        gi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < a.sums.common.rows {
+        assert_common_row_eq(a, a.sums.common, b, b.sums.common, ci, check_unit, check_counter_start)
+        assert a.sums.values[ci] == b.sums.values[ci]
+        assert a.sums.is_monotonic[ci] == b.sums.is_monotonic[ci]
+        assert a.sums.aggregation_temporality[ci] == b.sums.aggregation_temporality[ci]
+        ci += 1u64
+    }
+
+    let hi: u64 = 0u64
+    while hi < a.histograms.common.rows {
+        assert_common_row_eq(a, a.histograms.common, b, b.histograms.common, hi, check_unit, check_dist_start)
+        assert a.histograms.counts[hi] == b.histograms.counts[hi]
+        assert a.histograms.sums[hi] == b.histograms.sums[hi]
+        assert parity_hist_bounds(a, hi) == parity_hist_bounds(b, hi)
+        assert parity_hist_buckets(a, hi) == parity_hist_buckets(b, hi)
+        assert a.histograms.aggregation_temporality[hi] == b.histograms.aggregation_temporality[hi]
+        hi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < a.summaries.common.rows {
+        assert_common_row_eq(a, a.summaries.common, b, b.summaries.common, si, check_unit, check_dist_start)
+        assert a.summaries.counts[si] == b.summaries.counts[si]
+        assert a.summaries.sums[si] == b.summaries.sums[si]
+        let (aq, av): (Vec<f64>, Vec<f64>) = parity_summary_quantiles(a, si)
+        let (bq, bv): (Vec<f64>, Vec<f64>) = parity_summary_quantiles(b, si)
+        assert aq == bq
+        assert av == bv
+        si += 1u64
+    }
+}
+
+priv fn build_prom004_parity_payload() -> str {
+    let p: str = ""
+    p.push("# HELP node_memory_available_bytes Available memory in bytes\n")
+    p.push("# TYPE node_memory_available_bytes gauge\n")
+    p.push("node_memory_available_bytes 1048576.5 1700000000000\n")
+    p.push("# HELP http_requests_total Total HTTP requests\n")
+    p.push("# TYPE http_requests_total counter\n")
+    p.push("http_requests_total{status=\"200\",method=\"GET\"} 42 1700000000000\n")
+    p.push("# HELP http_request_duration_seconds HTTP request duration\n")
+    p.push("# TYPE http_request_duration_seconds histogram\n")
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"0.5\"} 7 1700000000000\n")
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"0.1\"} 2 1700000000000\n")
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"+Inf\"} 10 1700000000000\n")
+    p.push("http_request_duration_seconds_sum{route=\"/api\"} 2.75 1700000000000\n")
+    p.push("http_request_duration_seconds_count{route=\"/api\"} 10 1700000000000\n")
+    p.push("# HELP rpc_duration_seconds RPC duration\n")
+    p.push("# TYPE rpc_duration_seconds summary\n")
+    p.push("rpc_duration_seconds{service=\"auth\",quantile=\"0.99\"} 0.09 1700000000000\n")
+    p.push("rpc_duration_seconds{service=\"auth\",quantile=\"0.5\"} 0.01 1700000000000\n")
+    p.push("rpc_duration_seconds_sum{service=\"auth\"} 1.5 1700000000000\n")
+    p.push("rpc_duration_seconds_count{service=\"auth\"} 50 1700000000000\n")
+    p
+}
+
+priv fn build_om10_parity_payload(include_units: bool) -> str {
+    let p: str = ""
+    p.push("# HELP node_memory_available_bytes Available memory in bytes\n")
+    p.push("# TYPE node_memory_available_bytes gauge\n")
+    if include_units {
+        p.push("# UNIT node_memory_available_bytes bytes\n")
+    }
+    p.push("node_memory_available_bytes 1048576.5 1700000000\n")
+    p.push("# HELP http_requests Total HTTP requests\n")
+    p.push("# TYPE http_requests counter\n")
+    if include_units {
+        p.push("# UNIT http_requests requests\n")
+    }
+    p.push("http_requests_total{status=\"200\",method=\"GET\"} 42 1700000000\n")
+    p.push("http_requests_created{status=\"200\",method=\"GET\"} 1699999000 1700000000\n")
+    p.push("# HELP http_request_duration_seconds HTTP request duration\n")
+    p.push("# TYPE http_request_duration_seconds histogram\n")
+    if include_units {
+        p.push("# UNIT http_request_duration_seconds seconds\n")
+    }
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"0.5\"} 7 1700000000\n")
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"0.1\"} 2 1700000000\n")
+    p.push("http_request_duration_seconds_bucket{route=\"/api\",le=\"+Inf\"} 10 1700000000\n")
+    p.push("http_request_duration_seconds_sum{route=\"/api\"} 2.75 1700000000\n")
+    p.push("http_request_duration_seconds_count{route=\"/api\"} 10 1700000000\n")
+    p.push("http_request_duration_seconds_created{route=\"/api\"} 1699999000 1700000000\n")
+    p.push("# HELP rpc_duration_seconds RPC duration\n")
+    p.push("# TYPE rpc_duration_seconds summary\n")
+    if include_units {
+        p.push("# UNIT rpc_duration_seconds seconds\n")
+    }
+    p.push("rpc_duration_seconds{service=\"auth\",quantile=\"0.99\"} 0.09 1700000000\n")
+    p.push("rpc_duration_seconds{service=\"auth\",quantile=\"0.5\"} 0.01 1700000000\n")
+    p.push("rpc_duration_seconds_sum{service=\"auth\"} 1.5 1700000000\n")
+    p.push("rpc_duration_seconds_count{service=\"auth\"} 50 1700000000\n")
+    p.push("rpc_duration_seconds_created{service=\"auth\"} 1699999000 1700000000\n")
+    p.push("# EOF\n")
+    p
+}
+
+priv fn build_prw2_parity_wire(include_units: bool) -> Vec<u8> {
+    let syms = [
+        "",                                     // 0
+        "__name__",                             // 1
+        "job",                                  // 2
+        "node",                                 // 3
+        "instance",                             // 4
+        "10.0.0.1:9100",                        // 5
+        "env",                                  // 6
+        "prod",                                 // 7
+        "node_memory_available_bytes",          // 8
+        "Available memory in bytes",            // 9
+        "bytes",                                // 10
+        "http_requests_total",                  // 11
+        "Total HTTP requests",                  // 12
+        "requests",                             // 13
+        "method",                               // 14
+        "GET",                                  // 15
+        "status",                               // 16
+        "200",                                  // 17
+        "http_request_duration_seconds_bucket", // 18
+        "http_request_duration_seconds_sum",    // 19
+        "http_request_duration_seconds_count",  // 20
+        "HTTP request duration",                // 21
+        "seconds",                              // 22
+        "route",                                // 23
+        "/api",                                 // 24
+        "le",                                   // 25
+        "0.1",                                  // 26
+        "0.5",                                  // 27
+        "+Inf",                                 // 28
+        "rpc_duration_seconds",                 // 29
+        "rpc_duration_seconds_sum",             // 30
+        "rpc_duration_seconds_count",           // 31
+        "RPC duration",                         // 32
+        "service",                              // 33
+        "auth",                                 // 34
+        "quantile",                             // 35
+        "0.5",                                  // 36
+        "0.99",                                 // 37
+    ]
+    let u_bytes: u32 = if include_units { 10u32 } else { 0u32 }
+    let u_reqs: u32 = if include_units { 13u32 } else { 0u32 }
+    let u_secs: u32 = if include_units { 22u32 } else { 0u32 }
+
+    let s_gauge = parity_prw_series(
+        [1u32, 8u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+        [parity_prw_sample(1_048_576.5f64, PARITY_TS_MS, 0i64)],
+        2i32,
+        9u32,
+        u_bytes,
+        0i64,
+    )
+    let s_counter = parity_prw_series(
+        [1u32, 11u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 14u32, 15u32, 16u32, 17u32],
+        [parity_prw_sample(42.0f64, PARITY_TS_MS, 0i64)],
+        1i32,
+        12u32,
+        u_reqs,
+        PARITY_CREATED_MS,
+    )
+
+    // Intentionally send buckets out of order (0.5 before 0.1) to match scrape fixture.
+    let s_h_b05 = parity_prw_series(
+        [1u32, 18u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 23u32, 24u32, 25u32, 27u32],
+        [parity_prw_sample(7.0f64, PARITY_TS_MS, 0i64)],
+        3i32,
+        21u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_h_b01 = parity_prw_series(
+        [1u32, 18u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 23u32, 24u32, 25u32, 26u32],
+        [parity_prw_sample(2.0f64, PARITY_TS_MS, 0i64)],
+        3i32,
+        21u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_h_binf = parity_prw_series(
+        [1u32, 18u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 23u32, 24u32, 25u32, 28u32],
+        [parity_prw_sample(10.0f64, PARITY_TS_MS, 0i64)],
+        3i32,
+        21u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_h_sum = parity_prw_series(
+        [1u32, 19u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 23u32, 24u32],
+        [parity_prw_sample(2.75f64, PARITY_TS_MS, 0i64)],
+        3i32,
+        21u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_h_cnt = parity_prw_series(
+        [1u32, 20u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 23u32, 24u32],
+        [parity_prw_sample(10.0f64, PARITY_TS_MS, 0i64)],
+        3i32,
+        21u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+
+    // Intentionally send quantiles out of order (0.99 before 0.5).
+    let s_s_q99 = parity_prw_series(
+        [1u32, 29u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 33u32, 34u32, 35u32, 37u32],
+        [parity_prw_sample(0.09f64, PARITY_TS_MS, 0i64)],
+        5i32,
+        32u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_s_q50 = parity_prw_series(
+        [1u32, 29u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 33u32, 34u32, 35u32, 36u32],
+        [parity_prw_sample(0.01f64, PARITY_TS_MS, 0i64)],
+        5i32,
+        32u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_s_sum = parity_prw_series(
+        [1u32, 30u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 33u32, 34u32],
+        [parity_prw_sample(1.5f64, PARITY_TS_MS, 0i64)],
+        5i32,
+        32u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+    let s_s_cnt = parity_prw_series(
+        [1u32, 31u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 33u32, 34u32],
+        [parity_prw_sample(50.0f64, PARITY_TS_MS, 0i64)],
+        5i32,
+        32u32,
+        u_secs,
+        PARITY_CREATED_MS,
+    )
+
+    parity_prw_req(
+        syms,
+        [s_gauge, s_counter, s_h_b05, s_h_b01, s_h_binf, s_h_sum, s_h_cnt, s_s_q99, s_s_q50, s_s_sum, s_s_cnt],
+    )
+}
+
+test "parity Prometheus 0.0.4, OpenMetrics 1.0, and PRW 2.0 produce equivalent TypedMetricBatch rows" {
+    let ctx: ParseTargetContext = parity_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    let prom_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let prom_state: TargetScrapeState = TargetScrapeState.default()
+    let prom_stats: ScrapeStats = parse_exposition_typed(
+        build_prom004_parity_payload(),
+        ctx,
+        ExpositionFormat.PrometheusText,
+        mut prom_batch,
+        mut scratch,
+        mut prom_state,
+    )?
+    assert prom_stats.samples_emitted == 4u64
+
+    scratch.reset()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let om_state: TargetScrapeState = TargetScrapeState.default()
+    let om_stats: ScrapeStats = parse_exposition_typed(
+        build_om10_parity_payload(false),
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        mut om_batch,
+        mut scratch,
+        mut om_state,
+    )?
+    assert om_stats.samples_emitted == 4u64
+
+    let prw_res: bs_prw.TypedDecodeResult = bs_prw.decode_protobuf_v2_typed(
+        build_prw2_parity_wire(false),
+        bs_prw.DecodeOptions.default(),
+    )?
+
+    // Exact cross-protocol row counts
+    assert prom_batch.gauges.common.rows == 1u64
+    assert prom_batch.sums.common.rows == 1u64
+    assert prom_batch.histograms.common.rows == 1u64
+    assert prom_batch.summaries.common.rows == 1u64
+
+    // OpenMetrics 1.0 <-> PRW 2.0 full parity including StartTimeUnix (_created <-> created_timestamp).
+    assert_batches_equivalent(om_batch, prw_res.batch, true, true, true)
+    assert om_batch.sums.common.start_time_ns[0u64] == PARITY_CREATED_NS
+    assert om_batch.histograms.common.start_time_ns[0u64] == PARITY_CREATED_NS
+    assert om_batch.summaries.common.start_time_ns[0u64] == PARITY_CREATED_NS
+    assert parity_hist_bounds(om_batch, 0u64) == [0.1f64, 0.5f64]
+    assert parity_hist_buckets(om_batch, 0u64) == [2u64, 5u64, 3u64]
+    assert parity_attrs(om_batch, om_batch.sums.common, 0u64) == [("env", "prod"), ("method", "GET"), ("status", "200")]
+    assert parity_res_attrs(om_batch, om_batch.gauges.common, 0u64) == [("service.name", "node"), ("service.instance.id", "10.0.0.1:9100")]
+
+    // Prometheus 0.0.4 <-> OpenMetrics 1.0 / PRW 2.0 parity across all fields carried by 0.0.4.
+    assert_batches_equivalent(prom_batch, om_batch, true, false, false)
+    assert_batches_equivalent(prom_batch, prw_res.batch, true, false, false)
+}
+
+test "parity OpenMetrics # UNIT matches PRW 2.0 Metadata.unit_ref across all families" {
+    let ctx: ParseTargetContext = parity_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let om_state: TargetScrapeState = TargetScrapeState.default()
+    let _ = parse_exposition_typed(
+        build_om10_parity_payload(true),
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        mut om_batch,
+        mut scratch,
+        mut om_state,
+    )?
+
+    let prw_res: bs_prw.TypedDecodeResult = bs_prw.decode_protobuf_v2_typed(
+        build_prw2_parity_wire(true),
+        bs_prw.DecodeOptions.default(),
+    )?
+
+    assert_batches_equivalent(om_batch, prw_res.batch, true, true, true)
+    assert om_batch.strings.get_str(om_batch.gauges.common.unit_ids[0u64]) == "bytes"
+    assert om_batch.strings.get_str(om_batch.sums.common.unit_ids[0u64]) == "requests"
+    assert om_batch.strings.get_str(om_batch.histograms.common.unit_ids[0u64]) == "seconds"
+    assert om_batch.strings.get_str(om_batch.summaries.common.unit_ids[0u64]) == "seconds"
+}
+
+test "parity untyped Prometheus 0.0.4 scrape matches PRW 2.0 TYPE_UNSPECIFIED gauge" {
+    let prom_payload: str = "legacy_custom_metric{kind=\"raw\"} 13.5 1700000000000\n"
+    let ctx: ParseTargetContext = parity_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let prom_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let prom_state: TargetScrapeState = TargetScrapeState.default()
+    let stats: ScrapeStats = parse_exposition_typed(
+        prom_payload,
+        ctx,
+        ExpositionFormat.PrometheusText,
+        mut prom_batch,
+        mut scratch,
+        mut prom_state,
+    )?
+    assert stats.samples_emitted == 1u64
+
+    let syms = [
+        "",
+        "__name__",
+        "legacy_custom_metric",
+        "job",
+        "node",
+        "instance",
+        "10.0.0.1:9100",
+        "env",
+        "prod",
+        "kind",
+        "raw",
+    ]
+    let wire: Vec<u8> = parity_prw_req(
+        syms,
+        [
+            parity_prw_series(
+                [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32],
+                [parity_prw_sample(13.5f64, PARITY_TS_MS, 0i64)],
+                0i32,
+                0u32,
+                0u32,
+                0i64,
+            ),
+        ],
+    )
+    let prw_res: bs_prw.TypedDecodeResult = bs_prw.decode_protobuf_v2_typed(
+        wire,
+        bs_prw.DecodeOptions.default(),
+    )?
+
+    assert prom_batch.gauges.common.rows == 1u64
+    assert prom_batch.sums.common.rows == 0u64
+    assert prom_batch.histograms.common.rows == 0u64
+    assert prom_batch.summaries.common.rows == 0u64
+    assert_batches_equivalent(prom_batch, prw_res.batch, true, true, true)
+    assert prom_batch.strings.get_str(prom_batch.gauges.common.description_ids[0u64]) == ""
+    assert prom_batch.strings.get_str(prom_batch.gauges.common.unit_ids[0u64]) == ""
+}
+
+test "parity M1/M2 edge cases: dip buckets, missing sum, Min/Max=0, gaugehistogram _gsum/_gcount, StaleNaN" {
+    // OpenMetrics fixture with:
+    // 1. Histogram with non-monotonic cumulative buckets [5, 3, 7] and missing _sum
+    // 2. GaugeHistogram with _gsum / _gcount
+    let om_payload: str = ""
+    om_payload.push("# TYPE dip_hist histogram\n")
+    om_payload.push("dip_hist_bucket{le=\"1\"} 5 1700000000\n")
+    om_payload.push("dip_hist_bucket{le=\"2\"} 3 1700000000\n")
+    om_payload.push("dip_hist_bucket{le=\"+Inf\"} 7 1700000000\n")
+    om_payload.push("dip_hist_count 7 1700000000\n")
+    om_payload.push("# TYPE gh_mem gaugehistogram\n")
+    om_payload.push("gh_mem_bucket{le=\"10\"} 4 1700000000\n")
+    om_payload.push("gh_mem_bucket{le=\"+Inf\"} 6 1700000000\n")
+    om_payload.push("gh_mem_gsum 55.5 1700000000\n")
+    om_payload.push("gh_mem_gcount 6 1700000000\n")
+    om_payload.push("# EOF\n")
+
+    let ctx: ParseTargetContext = parity_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let om_state: TargetScrapeState = TargetScrapeState.default()
+    let _ = parse_exposition_typed(
+        om_payload,
+        ctx,
+        ExpositionFormat.OpenMetrics,
+        mut om_batch,
+        mut scratch,
+        mut om_state,
+    )?
+
+    let syms = [
+        "",               // 0
+        "__name__",       // 1
+        "job",            // 2
+        "node",           // 3
+        "instance",       // 4
+        "10.0.0.1:9100",  // 5
+        "env",            // 6
+        "prod",           // 7
+        "le",             // 8
+        "1",              // 9
+        "2",              // 10
+        "+Inf",           // 11
+        "dip_hist_bucket",// 12
+        "dip_hist_count", // 13
+        "gh_mem_bucket",  // 14
+        "gh_mem_gsum",    // 15
+        "gh_mem_gcount",  // 16
+        "10",             // 17
+    ]
+    let wire: Vec<u8> = parity_prw_req(
+        syms,
+        [
+            parity_prw_series(
+                [1u32, 12u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32],
+                [parity_prw_sample(5.0f64, PARITY_TS_MS, 0i64)],
+                3i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 12u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 10u32],
+                [parity_prw_sample(3.0f64, PARITY_TS_MS, 0i64)],
+                3i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 12u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 11u32],
+                [parity_prw_sample(7.0f64, PARITY_TS_MS, 0i64)],
+                3i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 13u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+                [parity_prw_sample(7.0f64, PARITY_TS_MS, 0i64)],
+                3i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 14u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 17u32],
+                [parity_prw_sample(4.0f64, PARITY_TS_MS, 0i64)],
+                4i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 14u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 11u32],
+                [parity_prw_sample(6.0f64, PARITY_TS_MS, 0i64)],
+                4i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 15u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+                [parity_prw_sample(55.5f64, PARITY_TS_MS, 0i64)],
+                4i32, 0u32, 0u32, 0i64,
+            ),
+            parity_prw_series(
+                [1u32, 16u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+                [parity_prw_sample(6.0f64, PARITY_TS_MS, 0i64)],
+                4i32, 0u32, 0u32, 0i64,
+            ),
+        ],
+    )
+    let prw_res: bs_prw.TypedDecodeResult = bs_prw.decode_protobuf_v2_typed(
+        wire,
+        bs_prw.DecodeOptions.default(),
+    )?
+
+    assert om_batch.histograms.common.rows == 2u64
+    assert prw_res.batch.histograms.common.rows == 2u64
+    assert_batches_equivalent(om_batch, prw_res.batch, true, false, false)
+
+    // Verify exact running-max [5, 3, 7] -> [5, 0, 2], missing _sum == 0.0, Min/Max == 0.0
+    assert parity_hist_buckets(om_batch, 0u64) == [5u64, 0u64, 2u64]
+    assert om_batch.histograms.sums[0u64] == 0.0f64
+    assert om_batch.histograms.mins[0u64] == 0.0f64
+    assert om_batch.histograms.maxs[0u64] == 0.0f64
+    assert prw_res.batch.histograms.mins[0u64] == 0.0f64
+    assert prw_res.batch.histograms.maxs[0u64] == 0.0f64
+
+    // Verify gaugehistogram _gsum/_gcount parity and UNSPECIFIED temporality
+    assert om_batch.histograms.sums[1u64] == 55.5f64
+    assert om_batch.histograms.counts[1u64] == 6u64
+    assert parity_hist_buckets(om_batch, 1u64) == [4u64, 2u64]
+    assert om_batch.histograms.aggregation_temporality[1u64] == bs_core.TEMPORALITY_UNSPECIFIED
+    assert prw_res.batch.histograms.aggregation_temporality[1u64] == bs_core.TEMPORALITY_UNSPECIFIED
+
+    // Verify StaleNaN + FLAG_NO_RECORDED_VALUE parity on stale histogram emitted by scraper vs PRW
+    let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let stale_n: u64 = om_state.emit_stale_all(PARITY_TS_NS + 15_000_000_000i64, mut stale_batch)
+    assert stale_n == 2u64
+    assert stale_batch.histograms.common.rows == 2u64
+    assert stale_batch.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(stale_batch.histograms.sums[0u64])
+    assert parity_hist_buckets(stale_batch, 0u64).is_empty()
+    assert parity_hist_bounds(stale_batch, 0u64) == [1.0f64, 2.0f64]
+}

@@ -1,0 +1,1450 @@
+/// End-to-end Milestone 1 scrape integration tests tying HTTP streaming, bounded
+/// decompression, Prometheus text parsing, synthetic metrics, `TargetRegistry`,
+/// and `ScraperMetrics` together.
+namespace bs_scrape
+
+priv fn make_e2e_target(url: str) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: "node"
+        instance: "10.0.0.1:9100"
+        url: url.clone()
+        labels: [("job", "node"), ("instance", "10.0.0.1:9100"), ("env", "prod")]
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: 0u64
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn make_e2e_stub_route(
+    path: str,
+    status: u16,
+    move headers: http.ClientHeaders,
+    move body: Vec<u8>,
+    chunk_size: u64,
+) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_chunk_size(chunk_size)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: path.clone() },
+            status,
+            move headers,
+            move body,
+        ))
+}
+
+priv fn find_batch_row(batch: bs_core.SampleBatch, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < batch.len() {
+        if batch.metric_name(i) == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assert_only_synthetic_down(batch: bs_core.SampleBatch) {
+    assert batch.len() == 4u64
+    assert batch.metric_name(0u64) == "up"
+    assert batch.values[0u64] == 0.0
+    assert batch.metric_name(1u64) == "scrape_duration_seconds"
+    assert batch.values[1u64] >= 0.0
+    assert batch.metric_name(2u64) == "scrape_samples_scraped"
+    assert batch.values[2u64] == 0.0
+    assert batch.metric_name(3u64) == "scrape_samples_post_metric_relabeling"
+    assert batch.values[3u64] == 0.0
+}
+
+test "e2e plaintext scrape emits gauges plus synthetic metrics, updates registry and self-metrics" {
+    let payload: str =
+        "# HELP node_load1 1m load average\n"
+    payload.push("# TYPE node_load1 gauge\n")
+    payload.push("node_load1 0.42\n")
+    payload.push("# HELP node_temp_celsius Sensor temperature\n")
+    payload.push("# TYPE node_temp_celsius gauge\n")
+    payload.push("node_temp_celsius{zone=\"cpu\"} 51.5\n")
+    payload.push("# TYPE http_requests_total counter\n")
+    payload.push("http_requests_total{code=\"200\"} 10\n")
+    payload.push("http_requests_total{code=\"500\"} 2\n")
+    payload.push("# TYPE http_duration_seconds histogram\n")
+    payload.push("http_duration_seconds_bucket{le=\"0.1\"} 5\n")
+    payload.push("http_duration_seconds_sum 1.2\n")
+    payload.push("http_duration_seconds_count 5\n")
+    payload.push("# TYPE rpc_latency_seconds summary\n")
+    payload.push("rpc_latency_seconds{quantile=\"0.5\"} 0.01\n")
+    payload.push("rpc_latency_seconds_sum 0.5\n")
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        17u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert outcome.up
+        assert outcome.error is .None
+        assert outcome.stats.samples_scraped == 9u64
+        assert outcome.stats.samples_emitted == 2u64
+        assert outcome.stats.unsupported_counter == 2u64
+        assert outcome.stats.unsupported_histogram == 3u64
+        assert outcome.stats.unsupported_summary == 2u64
+        assert outcome.stats.unsupported_untyped == 0u64
+        assert outcome.stats.unsupported_other == 0u64
+        assert outcome.stats.wire_bytes == payload.len()
+        assert outcome.stats.decoded_bytes == payload.len()
+        assert outcome.batch.len() == 6u64
+
+        assert outcome.batch.metric_name(0u64) == "node_load1"
+        assert outcome.batch.values[0u64] == 0.42
+        assert outcome.batch.metric_name(1u64) == "node_temp_celsius"
+        assert outcome.batch.values[1u64] == 51.5
+        assert outcome.batch.metric_name(2u64) == "up"
+        assert outcome.batch.values[2u64] == 1.0
+        assert outcome.batch.metric_name(3u64) == "scrape_duration_seconds"
+        assert outcome.batch.values[3u64] >= 0.0
+        assert outcome.batch.metric_name(4u64) == "scrape_samples_scraped"
+        assert outcome.batch.values[4u64] == 9.0
+        assert outcome.batch.metric_name(5u64) == "scrape_samples_post_metric_relabeling"
+        assert outcome.batch.values[5u64] == 2.0
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert batch.len() == 6u64
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap.len() == 1u64
+        assert snap[0u64].health == TargetHealth.Up
+        assert snap[0u64].last_samples_scraped == 9u64
+        assert snap[0u64].last_samples_emitted == 2u64
+        assert snap[0u64].last_unsupported_samples == 7u64
+        assert snap[0u64].last_error == ""
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"ok\"} 1")
+        assert prom.contains("bloodstream_scrape_samples_scraped_total{job=\"node\"} 9")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"counter\"} 2")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"histogram\"} 3")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"summary\"} 2")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e gzip and zstd compressed scrapes decompress into SampleBatch" {
+    let payload: str = "# TYPE app_gauge gauge\n"
+    for i in 0u64..25u64 {
+        payload.push("app_gauge{idx=\"$i\"} $i\n")
+    }
+    let gz_body: Vec<u8> = std.compress.gzip.compress(payload)
+    let gz_len: u64 = gz_body.len()
+    let zstd_body: Vec<u8> = std.compress.zstd.compress(payload)
+    let zstd_len: u64 = zstd_body.len()
+
+    let gz_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    gz_hdrs.set("Content-Encoding", "gzip")?
+    let zstd_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    zstd_hdrs.set("Content-Encoding", "zstd")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/gz" },
+            200u16,
+            move gz_hdrs,
+            move gz_body,
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/zstd" },
+            200u16,
+            move zstd_hdrs,
+            move zstd_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let gz_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/gz")
+        let gz_out: ScrapeOutcome = scrape_target_once(gz_target, mut ws.fetch, mut ws.parse)
+        assert gz_out.up
+        assert gz_out.error is .None
+        assert gz_out.stats.wire_bytes == gz_len
+        assert gz_out.stats.decoded_bytes == payload.len()
+        assert gz_out.stats.samples_scraped == 25u64
+        assert gz_out.stats.samples_emitted == 25u64
+        assert gz_out.batch.len() == 29u64
+        assert gz_out.batch.metric_name(0u64) == "app_gauge"
+        assert gz_out.batch.values[0u64] == 0.0
+        assert gz_out.batch.values[24u64] == 24.0
+        assert gz_out.batch.metric_name(25u64) == "up"
+        assert gz_out.batch.values[25u64] == 1.0
+
+        let zstd_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/zstd")
+        let zstd_out: ScrapeOutcome = scrape_target_once(zstd_target, mut ws.fetch, mut ws.parse)
+        assert zstd_out.up
+        assert zstd_out.error is .None
+        assert zstd_out.stats.wire_bytes == zstd_len
+        assert zstd_out.stats.decoded_bytes == payload.len()
+        assert zstd_out.stats.samples_scraped == 25u64
+        assert zstd_out.stats.samples_emitted == 25u64
+        assert zstd_out.batch.len() == 29u64
+        assert zstd_out.batch.metric_name(0u64) == "app_gauge"
+        assert zstd_out.batch.values[0u64] == 0.0
+        assert zstd_out.batch.values[24u64] == 24.0
+        assert zstd_out.batch.metric_name(25u64) == "up"
+        assert zstd_out.batch.values[25u64] == 1.0
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e mid-stream parse error discards partial samples and records parse failure" {
+    let payload: str =
+        "# TYPE ok_gauge gauge\n"
+    payload.push("ok_gauge{a=\"1\"} 10\n")
+    payload.push("ok_gauge{a=\"2\"} 20\n")
+    payload.push("broken_metric{unterminated=\"oops\n")
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        11u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => {
+                assert err.kind == ScrapeErrorKind.Parse
+                assert !err.msg.is_empty()
+            },
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap.len() == 1u64
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+        assert snap[0u64].last_samples_scraped == 0u64
+        assert snap[0u64].last_samples_emitted == 0u64
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"error\"} 1")
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"parse\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e sample limit exceeded mid-stream discards partial samples with sample_limit reason" {
+    let payload: str = "# TYPE lim_gauge gauge\n"
+    for i in 0u64..10u64 {
+        payload.push("lim_gauge{idx=\"$i\"} $i\n")
+    }
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        13u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        target.sample_limit = 3u64
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => assert err.kind == ScrapeErrorKind.SampleLimit,
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"sample_limit\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e gzip bomb exceeding body_size_limit discards partial samples with body_too_large reason" {
+    let payload: str = "# TYPE bomb_gauge gauge\n"
+    for i in 0u64..400u64 {
+        payload.push("bomb_gauge{idx=\"$i\",pad=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"} $i\n")
+    }
+    assert payload.len() > 16_384u64
+    let bomb: Vec<u8> = std.compress.gzip.compress(payload)
+    assert bomb.len() < 4_096u64
+
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Encoding", "gzip")?
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        move hdrs,
+        move bomb,
+        64u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        target.body_size_limit = 4_096u64
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"body_too_large\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e worker scratch reuse across success, failure, and success leaves no leaked state" {
+    let ok1_body: str =
+        "# TYPE first_g gauge\nfirst_g{k=\"1\"} 1\nfirst_g{k=\"2\"} 2\nfirst_g{k=\"3\"} 3\n"
+    let fail_body: str =
+        "# TYPE leak_g gauge\nleak_g 99\nnot_a_valid_line_without_newline"
+    let ok2_body: str =
+        "# TYPE second_g gauge\nsecond_g{k=\"a\"} 10\nsecond_g{k=\"b\"} 20\n"
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(7u64)
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/ok1" },
+            200u16,
+            ok1_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/fail" },
+            200u16,
+            fail_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/ok2" },
+            200u16,
+            ok2_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let t_ok1: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/ok1")
+        let t_fail: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/fail")
+        let t_ok2: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/ok2")
+
+        let registry: TargetRegistry = TargetRegistry.new([t_ok1.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+
+        let b1: bs_core.SampleBatch = scrape_and_record(t_ok1, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert b1.len() == 7u64
+        assert find_batch_row(b1, "first_g") is .Some(_)
+        assert registry.snapshot()[0u64].health == TargetHealth.Up
+
+        let b2: bs_core.SampleBatch = scrape_and_record(t_fail, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert_only_synthetic_down(b2)
+        assert find_batch_row(b2, "first_g") is .None
+        assert find_batch_row(b2, "leak_g") is .None
+        assert registry.snapshot()[0u64].health == TargetHealth.Down
+        assert !registry.snapshot()[0u64].last_error.is_empty()
+
+        let b3: bs_core.SampleBatch = scrape_and_record(t_ok2, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert b3.len() == 6u64
+        assert b3.metric_name(0u64) == "second_g"
+        assert b3.values[0u64] == 10.0
+        assert b3.metric_name(1u64) == "second_g"
+        assert b3.values[1u64] == 20.0
+        assert b3.metric_name(2u64) == "up"
+        assert b3.values[2u64] == 1.0
+        assert b3.metric_name(4u64) == "scrape_samples_scraped"
+        assert b3.values[4u64] == 2.0
+        assert find_batch_row(b3, "first_g") is .None
+        assert find_batch_row(b3, "leak_g") is .None
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Up
+        assert snap[0u64].last_samples_scraped == 2u64
+        assert snap[0u64].last_samples_emitted == 2u64
+        assert snap[0u64].last_error == ""
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"ok\"} 2")
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"error\"} 1")
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"parse\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+priv fn find_typed_gauge_row(batch: bs_core.TypedMetricBatch, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < batch.gauges.common.rows {
+        if batch.strings.get_str(batch.gauges.common.metric_name_ids[i]) == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn typed_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bucket_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.histograms.bucket_offsets[row].to_u64()
+    let out: Vec<u64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.bucket_counts[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn typed_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
+    let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bounds_offsets[row - 1u64].to_u64() }
+    let end: u64 = batch.histograms.bounds_offsets[row].to_u64()
+    let out: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        out.push(batch.histograms.explicit_bounds[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn typed_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+    let (start, end): (u64, u64) = batch.summaries.quantile_range(row)
+    let qs: Vec<f64> = []
+    let vs: Vec<f64> = []
+    let i: u64 = start
+    while i < end {
+        qs.push(batch.summaries.quantiles[i])
+        vs.push(batch.summaries.quantile_values[i])
+        i += 1u64
+    }
+    (qs, vs)
+}
+
+priv fn assert_typed_synthetic_gauges(batch: bs_core.TypedMetricBatch, start_row: u64, expected_up: f64) {
+    assert batch.gauges.common.rows == start_row + 4u64
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row]) == "up"
+    assert batch.gauges.values[start_row] == expected_up
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row + 1u64]) == "scrape_duration_seconds"
+    assert batch.gauges.values[start_row + 1u64] >= 0.0f64
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row + 2u64]) == "scrape_samples_scraped"
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row + 3u64]) == "scrape_samples_post_metric_relabeling"
+}
+
+priv fn assert_openmetrics_typed_batch(batch: bs_core.TypedMetricBatch) {
+    assert batch.exemplars_count == 2u64
+    assert batch.gauges.common.rows == 5u64
+    assert batch.sums.common.rows == 1u64
+    assert batch.histograms.common.rows == 1u64
+    assert batch.summaries.common.rows == 1u64
+
+    // Gauge + unit + description + exact ns timestamp
+    assert batch.strings.get_str(batch.gauges.common.metric_name_ids[0u64]) == "node_temp_celsius"
+    assert batch.strings.get_str(batch.gauges.common.description_ids[0u64]) == "Sensor temperature"
+    assert batch.strings.get_str(batch.gauges.common.unit_ids[0u64]) == "celsius"
+    assert batch.gauges.values[0u64] == 48.25f64
+    assert batch.gauges.common.time_ns[0u64] == 1_700_000_000_500_000_000i64
+    assert batch.gauges.common.start_time_ns[0u64] == 0i64
+    assert batch.gauges.common.flags[0u64] == bs_core.FLAG_NONE
+    assert_typed_synthetic_gauges(batch, 1u64, 1.0f64)
+
+    // Counter (_total + _created + unit + exemplar)
+    assert batch.strings.get_str(batch.sums.common.metric_name_ids[0u64]) == "http_requests_total"
+    assert batch.strings.get_str(batch.sums.common.description_ids[0u64]) == "Total HTTP requests"
+    assert batch.strings.get_str(batch.sums.common.unit_ids[0u64]) == "requests"
+    assert batch.sums.values[0u64] == 42.0f64
+    assert batch.sums.common.start_time_ns[0u64] == 1_699_999_000_000_000_000i64
+    assert batch.sums.common.time_ns[0u64] == 1_700_000_000_500_000_000i64
+    assert batch.sums.is_monotonic[0u64]
+    assert batch.sums.aggregation_temporality[0u64] == bs_core.TEMPORALITY_CUMULATIVE
+
+    // Classic histogram (per-bucket deltas + _created + unit + exemplar)
+    assert batch.strings.get_str(batch.histograms.common.metric_name_ids[0u64]) == "http_req_duration"
+    assert batch.strings.get_str(batch.histograms.common.description_ids[0u64]) == "Request duration"
+    assert batch.strings.get_str(batch.histograms.common.unit_ids[0u64]) == "seconds"
+    assert batch.histograms.common.start_time_ns[0u64] == 1_699_999_100_000_000_000i64
+    assert batch.histograms.common.time_ns[0u64] == 1_700_000_000_500_000_000i64
+    assert batch.histograms.counts[0u64] == 10u64
+    assert batch.histograms.sums[0u64] == 2.75f64
+    assert typed_hist_bounds(batch, 0u64) == [0.1f64, 0.5f64]
+    assert typed_hist_buckets(batch, 0u64) == [2u64, 5u64, 3u64]
+    assert batch.histograms.aggregation_temporality[0u64] == bs_core.TEMPORALITY_CUMULATIVE
+
+    // Summary (sorted quantiles + unit)
+    assert batch.strings.get_str(batch.summaries.common.metric_name_ids[0u64]) == "rpc_latency"
+    assert batch.strings.get_str(batch.summaries.common.description_ids[0u64]) == "RPC latency"
+    assert batch.strings.get_str(batch.summaries.common.unit_ids[0u64]) == "seconds"
+    assert batch.summaries.common.time_ns[0u64] == 1_700_000_000_500_000_000i64
+    assert batch.summaries.counts[0u64] == 50u64
+    assert batch.summaries.sums[0u64] == 1.5f64
+    let (qs, qvs): (Vec<f64>, Vec<f64>) = typed_summary_quantiles(batch, 0u64)
+    assert qs == [0.5f64, 0.99f64]
+    assert qvs == [0.01f64, 0.09f64]
+}
+
+test "e2e typed OpenMetrics 1.0 scrape emits all families, units, exemplars, and negotiates Accept header" {
+    let payload: str = ""
+    payload.push("# HELP node_temp_celsius Sensor temperature\n")
+    payload.push("# TYPE node_temp_celsius gauge\n")
+    payload.push("# UNIT node_temp_celsius celsius\n")
+    payload.push("node_temp_celsius{zone=\"cpu\"} 48.25 1700000000.5\n")
+    payload.push("# HELP http_requests Total HTTP requests\n")
+    payload.push("# TYPE http_requests counter\n")
+    payload.push("# UNIT http_requests requests\n")
+    payload.push("http_requests_total{method=\"GET\"} 42 1700000000.5 # {trace_id=\"t1\"} 1 1700000000.5\n")
+    payload.push("http_requests_created{method=\"GET\"} 1699999000 1700000000.5\n")
+    payload.push("# HELP http_req_duration Request duration\n")
+    payload.push("# TYPE http_req_duration histogram\n")
+    payload.push("# UNIT http_req_duration seconds\n")
+    payload.push("http_req_duration_bucket{route=\"/api\",le=\"0.1\"} 2 1700000000.5 # {trace_id=\"h1\"} 0.08 1700000000.5\n")
+    payload.push("http_req_duration_bucket{route=\"/api\",le=\"0.5\"} 7 1700000000.5\n")
+    payload.push("http_req_duration_bucket{route=\"/api\",le=\"+Inf\"} 10 1700000000.5\n")
+    payload.push("http_req_duration_sum{route=\"/api\"} 2.75 1700000000.5\n")
+    payload.push("http_req_duration_count{route=\"/api\"} 10 1700000000.5\n")
+    payload.push("http_req_duration_created{route=\"/api\"} 1699999100 1700000000.5\n")
+    payload.push("# HELP rpc_latency RPC latency\n")
+    payload.push("# TYPE rpc_latency summary\n")
+    payload.push("# UNIT rpc_latency seconds\n")
+    payload.push("rpc_latency{service=\"auth\",quantile=\"0.99\"} 0.09 1700000000.5\n")
+    payload.push("rpc_latency{service=\"auth\",quantile=\"0.5\"} 0.01 1700000000.5\n")
+    payload.push("rpc_latency_sum{service=\"auth\"} 1.5 1700000000.5\n")
+    payload.push("rpc_latency_count{service=\"auth\"} 50 1700000000.5\n")
+    payload.push("# EOF\n")
+
+    let gz_body: Vec<u8> = std.compress.gzip.compress(payload)
+    let gz_len: u64 = gz_body.len()
+    let plain_len: u64 = payload.len()
+
+    let plain_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    plain_hdrs.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let gz_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    gz_hdrs.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    gz_hdrs.set("Content-Encoding", "gzip")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(23u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/om" },
+            200u16,
+            move plain_hdrs,
+            std.bytes.of_str(payload),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/om-gz" },
+            200u16,
+            move gz_hdrs,
+            move gz_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_700_000_000_500_000_000i64 })
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let plain_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/om")
+        let plain_state: TargetScrapeState = TargetScrapeState.default()
+        let out: TypedScrapeOutcome = scrape_target_typed(
+            plain_target,
+            mut ws.fetch,
+            mut ws.parse,
+            mut plain_state,
+        )
+        assert out.up
+        assert out.error is .None
+        assert out.stats.wire_bytes == plain_len
+        assert out.stats.decoded_bytes == plain_len
+        assert out.stats.exemplars_seen == 2u64
+        assert out.stats.counter_resets == 0u64
+        assert out.stats.stale_markers == 0u64
+        assert_openmetrics_typed_batch(out.batch)
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        match reqs[0u64].headers.get("Accept") {
+            .Some(accept) => {
+                assert accept.contains("application/openmetrics-text")
+                assert accept.contains("escaping=underscores")
+                assert !accept.contains("escaping=allow-utf-8")
+            },
+            .None => assert false,
+        }
+
+        // Gzip-compressed OpenMetrics 1.0 variant via scrape_and_record_typed.
+        let gz_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/om-gz")
+        let gz_state: TargetScrapeState = TargetScrapeState.default()
+        let registry: TargetRegistry = TargetRegistry.new([gz_target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let gz_batch: bs_core.TypedMetricBatch = scrape_and_record_typed(
+            gz_target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            mut gz_state,
+            registry,
+            sm,
+        )
+        assert_openmetrics_typed_batch(gz_batch)
+
+        let reqs2: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs2.len() == 2u64
+        match reqs2[1u64].headers.get("Accept") {
+            .Some(accept) => assert accept.contains("application/openmetrics-text"),
+            .None => assert false,
+        }
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Up
+        assert snap[0u64].last_samples_emitted == 4u64
+        assert snap[0u64].last_error == ""
+        assert gz_len > 0u64
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"ok\"} 1")
+        assert prom.contains("bloodstream_scrape_exemplars_seen_total{job=\"node\"} 2")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e typed counter reset, series disappearance, and Up -> Down -> Down staleness lifecycle" {
+    let s1_body: str = ""
+    s1_body.push("# TYPE g1 gauge\n")
+    s1_body.push("g1{k=\"v\"} 10\n")
+    s1_body.push("# TYPE c1 counter\n")
+    s1_body.push("c1{k=\"v\"} 10\n")
+    s1_body.push("# TYPE h1 histogram\n")
+    s1_body.push("h1_bucket{le=\"1\"} 3\n")
+    s1_body.push("h1_bucket{le=\"+Inf\"} 5\n")
+    s1_body.push("h1_sum 4.5\n")
+    s1_body.push("h1_count 5\n")
+
+    let s2_body: str = ""
+    s2_body.push("# TYPE c1 counter\n")
+    s2_body.push("c1{k=\"v\"} 2\n")
+    s2_body.push("# TYPE h1 histogram\n")
+    s2_body.push("h1_bucket{le=\"1\"} 4\n")
+    s2_body.push("h1_bucket{le=\"+Inf\"} 8\n")
+    s2_body.push("h1_sum 9.0\n")
+    s2_body.push("h1_count 8\n")
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s1" },
+            200u16,
+            s1_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s2" },
+            200u16,
+            s2_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s3" },
+            500u16,
+            "internal error",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/s4" },
+            500u16,
+            "still down",
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+
+        let t1_ns: i64 = 1_700_000_000_000_000_000i64
+        let step_ns: i64 = 15_000_000_000i64
+        let t2_ns: i64 = t1_ns + step_ns
+        let t3_ns: i64 = t2_ns + step_ns
+
+        // Scrape 1 (Up): g1, c1=10, h1(count=5)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: t1_ns })
+        let o1: TypedScrapeOutcome = scrape_target_typed(
+            make_e2e_target("http://10.0.0.1:9100/s1"),
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o1.up
+        assert o1.stats.counter_resets == 0u64
+        assert o1.stats.stale_markers == 0u64
+        assert o1.batch.gauges.common.rows == 5u64
+        assert o1.batch.sums.common.rows == 1u64
+        assert o1.batch.sums.values[0u64] == 10.0f64
+        assert o1.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert o1.batch.histograms.common.rows == 1u64
+        assert o1.batch.histograms.counts[0u64] == 5u64
+        assert o1.batch.histograms.common.start_time_ns[0u64] == t1_ns
+        assert state.active_count() == 3u64
+
+        // Scrape 2 (Up): g1 disappears, c1=2 (counter reset), h1(count=8)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o2: TypedScrapeOutcome = scrape_target_typed(
+            make_e2e_target("http://10.0.0.1:9100/s2"),
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o2.up
+        assert o2.stats.counter_resets == 1u64
+        assert o2.stats.stale_markers == 1u64
+        assert o2.batch.gauges.common.rows == 5u64
+        let g1_stale_idx: u64 = find_typed_gauge_row(o2.batch, "g1") ?? 999u64
+        assert g1_stale_idx == 0u64
+        assert o2.batch.gauges.common.flags[g1_stale_idx] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(o2.batch.gauges.values[g1_stale_idx])
+        assert o2.batch.gauges.common.time_ns[g1_stale_idx] == t2_ns
+        assert_typed_synthetic_gauges(o2.batch, 1u64, 1.0f64)
+
+        assert o2.batch.sums.common.rows == 1u64
+        assert o2.batch.sums.values[0u64] == 2.0f64
+        assert o2.batch.sums.common.start_time_ns[0u64] == t2_ns
+        assert o2.batch.histograms.common.rows == 1u64
+        assert o2.batch.histograms.counts[0u64] == 8u64
+        assert o2.batch.histograms.common.start_time_ns[0u64] == t1_ns
+        assert state.active_count() == 2u64
+
+        // Scrape 3 (HTTP 500 -> Down): staleness markers emitted ONCE for c1 and h1 (NOT g1)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o3: TypedScrapeOutcome = scrape_target_typed(
+            make_e2e_target("http://10.0.0.1:9100/s3"),
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert !o3.up
+        match o3.error {
+            .Some(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 500u16
+            },
+            .None => assert false,
+        }
+        assert o3.stats.stale_markers == 2u64
+        assert find_typed_gauge_row(o3.batch, "g1") is .None
+        assert_typed_synthetic_gauges(o3.batch, 0u64, 0.0f64)
+
+        assert o3.batch.sums.common.rows == 1u64
+        assert o3.batch.strings.get_str(o3.batch.sums.common.metric_name_ids[0u64]) == "c1"
+        assert o3.batch.sums.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(o3.batch.sums.values[0u64])
+        assert o3.batch.sums.common.time_ns[0u64] == t3_ns
+
+        assert o3.batch.histograms.common.rows == 1u64
+        assert o3.batch.strings.get_str(o3.batch.histograms.common.metric_name_ids[0u64]) == "h1"
+        assert o3.batch.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(o3.batch.histograms.sums[0u64])
+        assert o3.batch.histograms.common.time_ns[0u64] == t3_ns
+        assert state.active_count() == 0u64
+
+        // Scrape 4 (HTTP 500 -> still Down): no duplicate staleness markers emitted
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o4: TypedScrapeOutcome = scrape_target_typed(
+            make_e2e_target("http://10.0.0.1:9100/s4"),
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert !o4.up
+        assert o4.stats.stale_markers == 0u64
+        assert o4.batch.sums.common.rows == 0u64
+        assert o4.batch.histograms.common.rows == 0u64
+        assert o4.batch.summaries.common.rows == 0u64
+        assert_typed_synthetic_gauges(o4.batch, 0u64, 0.0f64)
+        assert state.active_count() == 0u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e typed unsupported Content-Type fails with Parse and closes body handle" {
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Type", "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited")?
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/proto",
+        200u16,
+        move hdrs,
+        [1u8, 2u8, 3u8, 4u8],
+        2u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/proto")
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+
+        let outcome: TypedScrapeOutcome = scrape_target_typed(
+            target,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => {
+                assert err.kind == ScrapeErrorKind.Parse
+                assert err.msg.contains("application/vnd.google.protobuf")
+            },
+            .None => assert false,
+        }
+        assert_typed_synthetic_gauges(outcome.batch, 0u64, 0.0f64)
+        assert outcome.batch.sums.common.rows == 0u64
+        assert outcome.batch.histograms.common.rows == 0u64
+        assert outcome.batch.summaries.common.rows == 0u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.TypedMetricBatch = scrape_and_record_typed(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+            registry,
+            sm,
+        )
+        assert_typed_synthetic_gauges(batch, 0u64, 0.0f64)
+        assert registry.snapshot()[0u64].health == TargetHealth.Down
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"parse\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+priv fn find_typed_attr(
+    batch: bs_core.TypedMetricBatch,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+) -> Option<str> {
+    let (start, end): (u64, u64) = common.attr_range(row)
+    let i: u64 = start
+    while i < end {
+        if batch.strings.get_str(common.attr_key_ids[i]) == key {
+            return .Some(batch.strings.get_str(common.attr_val_ids[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_target_label(labels: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let (k, v): (str, str) = labels[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "e2e M3 metric_relabel_configs drops noisy series, renames metric, tracks post-relabel resets and staleness" {
+    let s1_body: str = ""
+    s1_body.push("# HELP go_gc_debug_noisy Noisy debug gauge\n")
+    s1_body.push("# TYPE go_gc_debug_noisy gauge\n")
+    s1_body.push("go_gc_debug_noisy 99\n")
+    s1_body.push("# HELP raw_http_requests Raw HTTP requests\n")
+    s1_body.push("# TYPE raw_http_requests counter\n")
+    s1_body.push("raw_http_requests_total{method=\"GET\",debug_id=\"tmp1\"} 20\n")
+    s1_body.push("# HELP http_latency Request latency\n")
+    s1_body.push("# TYPE http_latency histogram\n")
+    s1_body.push("http_latency_bucket{le=\"0.1\"} 2\n")
+    s1_body.push("http_latency_bucket{le=\"0.5\"} 5\n")
+    s1_body.push("http_latency_bucket{le=\"+Inf\"} 5\n")
+    s1_body.push("http_latency_sum 1.5\n")
+    s1_body.push("http_latency_count 5\n")
+    s1_body.push("# EOF\n")
+
+    let s2_body: str = ""
+    s2_body.push("# HELP raw_http_requests Raw HTTP requests\n")
+    s2_body.push("# TYPE raw_http_requests counter\n")
+    s2_body.push("raw_http_requests_total{method=\"GET\",debug_id=\"tmp2\"} 3\n")
+    s2_body.push("# EOF\n")
+
+    let om_hdrs1: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs1.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let om_hdrs2: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs2.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/m3-s1" },
+            200u16,
+            move om_hdrs1,
+            std.bytes.of_str(s1_body),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/m3-s2" },
+            200u16,
+            move om_hdrs2,
+            std.bytes.of_str(s2_body),
+        ))
+
+    let metric_rules: Vec<RelabelConfig> = [
+        RelabelConfig {
+            source_labels: ["__name__"]
+            regex: "go_gc_debug_noisy|up|scrape_.*"
+            action: RelabelAction.Drop
+        },
+        RelabelConfig {
+            source_labels: ["__name__"]
+            target_label: "__name__"
+            regex: "raw_(http_requests_total)"
+            replacement: "prod_$1"
+            action: RelabelAction.Replace
+        },
+        RelabelConfig {
+            regex: "debug_id"
+            action: RelabelAction.LabelDrop
+        },
+    ]
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+
+        let t1_ns: i64 = 1_700_000_000_000_000_000i64
+        let step_ns: i64 = 15_000_000_000i64
+        let t2_ns: i64 = t1_ns + step_ns
+
+        // Scrape 1: noisy gauge dropped, counter renamed + debug_id stripped, histogram kept
+        std.sys.Clock.Test.advance(std.time.Duration { ns: t1_ns })
+        let t1: ScrapeTarget = ScrapeTarget {
+            metric_relabel_configs: metric_rules.clone()
+            ..make_e2e_target("http://10.0.0.1:9100/m3-s1")
+        }
+        let o1: TypedScrapeOutcome = scrape_target_typed(
+            t1,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o1.up
+        assert o1.error is .None
+        assert o1.stats.samples_scraped == 7u64
+        assert o1.stats.samples_emitted == 2u64
+        assert o1.stats.counter_resets == 0u64
+        assert o1.stats.stale_markers == 0u64
+
+        // Dropped gauge is absent from batch.gauges; all 4 synthetic gauges survive relabeling.
+        assert find_typed_gauge_row(o1.batch, "go_gc_debug_noisy") is .None
+        assert_typed_synthetic_gauges(o1.batch, 0u64, 1.0f64)
+        assert o1.batch.gauges.values[2u64] == 7.0f64
+        assert o1.batch.gauges.values[3u64] == 2.0f64
+
+        // Renamed counter is emitted with debug_id stripped and method preserved.
+        assert o1.batch.sums.common.rows == 1u64
+        assert o1.batch.strings.get_str(o1.batch.sums.common.metric_name_ids[0u64]) == "prod_http_requests_total"
+        assert o1.batch.sums.values[0u64] == 20.0f64
+        assert o1.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert find_typed_attr(o1.batch, o1.batch.sums.common, 0u64, "method") == .Some("GET")
+        assert find_typed_attr(o1.batch, o1.batch.sums.common, 0u64, "debug_id") is .None
+
+        // Histogram is kept and tracked.
+        assert o1.batch.histograms.common.rows == 1u64
+        assert o1.batch.strings.get_str(o1.batch.histograms.common.metric_name_ids[0u64]) == "http_latency"
+        assert o1.batch.histograms.counts[0u64] == 5u64
+        assert o1.batch.histograms.common.start_time_ns[0u64] == t1_ns
+
+        // Only renamed counter + histogram are tracked (dropped gauge never enters state).
+        assert state.active_count() == 2u64
+
+        // Scrape 2 (using precompiled rules): counter resets 20 -> 3 with changed debug_id;
+        // http_latency disappears; previously dropped go_gc_debug_noisy produces no staleness marker.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let compiled_rules: CompiledRelabelSet = CompiledRelabelSet.compile(metric_rules.view_of())?
+        let t2: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/m3-s2")
+        let o2: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            t2,
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o2.up
+        assert o2.error is .None
+        assert o2.stats.samples_scraped == 1u64
+        assert o2.stats.samples_emitted == 1u64
+        assert o2.stats.counter_resets == 1u64
+        assert o2.stats.stale_markers == 1u64
+
+        // No staleness marker for dropped go_gc_debug_noisy; synthetic gauges untouched.
+        assert find_typed_gauge_row(o2.batch, "go_gc_debug_noisy") is .None
+        assert_typed_synthetic_gauges(o2.batch, 0u64, 1.0f64)
+        assert o2.batch.gauges.values[2u64] == 1.0f64
+        assert o2.batch.gauges.values[3u64] == 1.0f64
+
+        // Reset detected under post-relabel identity prod_http_requests_total.
+        assert o2.batch.sums.common.rows == 1u64
+        assert o2.batch.strings.get_str(o2.batch.sums.common.metric_name_ids[0u64]) == "prod_http_requests_total"
+        assert o2.batch.sums.values[0u64] == 3.0f64
+        assert o2.batch.sums.common.start_time_ns[0u64] == t2_ns
+        assert find_typed_attr(o2.batch, o2.batch.sums.common, 0u64, "method") == .Some("GET")
+        assert find_typed_attr(o2.batch, o2.batch.sums.common, 0u64, "debug_id") is .None
+
+        // Exactly one staleness marker for http_latency.
+        assert o2.batch.histograms.common.rows == 1u64
+        assert o2.batch.strings.get_str(o2.batch.histograms.common.metric_name_ids[0u64]) == "http_latency"
+        assert o2.batch.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(o2.batch.histograms.sums[0u64])
+        assert o2.batch.histograms.common.time_ns[0u64] == t2_ns
+        assert state.active_count() == 1u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e M3 file_sd + target relabel_configs discovers, filters, rewrites path, and scrapes target" {
+    let sd_json: str = ""
+    sd_json.push("[\n")
+    sd_json.push("  {\"targets\":[\"10.0.0.10:9100\"],\"labels\":{\"scrape\":\"true\",\"path\":\"/custom/metrics\",\"team\":\"core\"}},\n")
+    sd_json.push("  {\"targets\":[\"10.0.0.20:9100\"],\"labels\":{\"scrape\":\"false\",\"path\":\"/ignored\"}}\n")
+    sd_json.push("]\n")
+
+    let metrics_body: str = ""
+    metrics_body.push("# TYPE app_ready gauge\n")
+    metrics_body.push("app_ready 1\n")
+    metrics_body.push("# TYPE app_requests_total counter\n")
+    metrics_body.push("app_requests_total{code=\"200\"} 14\n")
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/custom/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(metrics_body),
+        16u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        std.sys.Fs.make_dir_all("/etc/sd")?
+        std.sys.Fs.write("/etc/sd/targets.json", std.bytes.of_str(sd_json))?
+
+        let sd_res: FileSdResult = discover_file_targets(FileSdConfig {
+            files: ["/etc/sd/targets.json"]
+        })
+        assert sd_res.errors.is_empty()
+        assert sd_res.files_read == 1u64
+        assert sd_res.groups.len() == 2u64
+
+        let relabel_set: CompiledRelabelSet = CompiledRelabelSet.compile([
+            RelabelConfig {
+                source_labels: ["scrape"]
+                regex: "true"
+                action: RelabelAction.Keep
+            },
+            RelabelConfig {
+                source_labels: ["path"]
+                target_label: "__metrics_path__"
+                action: RelabelAction.Replace
+            },
+            RelabelConfig {
+                regex: "scrape|path"
+                action: RelabelAction.LabelDrop
+            },
+        ])?
+
+        let job: ScrapeJobConfig = ScrapeJobConfig {
+            job_name: "sd_app"
+            allow_private_ips: true
+            ..ScrapeJobConfig.default("sd_app")
+        }
+        let (targets, dropped): (Vec<ScrapeTarget>, u64) =
+            build_targets_from_groups(job, sd_res.groups.view_of(), relabel_set)?
+        assert dropped == 1u64
+        assert targets.len() == 1u64
+
+        let target: ScrapeTarget = targets[0u64]
+        assert target.url == "http://10.0.0.10:9100/custom/metrics"
+        assert target.job_name == "sd_app"
+        assert target.instance == "10.0.0.10:9100"
+        assert find_target_label(target.labels.view_of(), "team") == .Some("core")
+        assert find_target_label(target.labels.view_of(), "scrape") is .None
+        assert find_target_label(target.labels.view_of(), "path") is .None
+
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+        let outcome: TypedScrapeOutcome = scrape_target_typed(
+            target,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert outcome.up
+        assert outcome.error is .None
+        assert outcome.stats.samples_scraped == 2u64
+        assert outcome.stats.samples_emitted == 2u64
+
+        assert outcome.batch.gauges.common.rows == 5u64
+        assert outcome.batch.strings.get_str(outcome.batch.gauges.common.metric_name_ids[0u64]) == "app_ready"
+        assert outcome.batch.gauges.values[0u64] == 1.0f64
+        assert find_typed_attr(outcome.batch, outcome.batch.gauges.common, 0u64, "team") == .Some("core")
+        assert find_typed_attr(outcome.batch, outcome.batch.gauges.common, 0u64, "scrape") is .None
+        assert find_typed_attr(outcome.batch, outcome.batch.gauges.common, 0u64, "path") is .None
+        assert_typed_synthetic_gauges(outcome.batch, 1u64, 1.0f64)
+
+        assert outcome.batch.sums.common.rows == 1u64
+        assert outcome.batch.strings.get_str(outcome.batch.sums.common.metric_name_ids[0u64]) == "app_requests_total"
+        assert outcome.batch.sums.values[0u64] == 14.0f64
+        assert find_typed_attr(outcome.batch, outcome.batch.sums.common, 0u64, "code") == .Some("200")
+        assert find_typed_attr(outcome.batch, outcome.batch.sums.common, 0u64, "team") == .Some("core")
+        assert find_typed_attr(outcome.batch, outcome.batch.sums.common, 0u64, "scrape") is .None
+        assert find_typed_attr(outcome.batch, outcome.batch.sums.common, 0u64, "path") is .None
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url.contains("/custom/metrics")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e M3 metric_relabel_configs preserves StartTimeUnix on increasing counter without _created (C1)" {
+    let s1_body: str = ""
+    s1_body.push("# TYPE raw_req counter\n")
+    s1_body.push("raw_req_total{debug_id=\"a\"} 20\n")
+    s1_body.push("# TYPE lat histogram\n")
+    s1_body.push("lat_bucket{le=\"0.1\"} 2\n")
+    s1_body.push("lat_bucket{le=\"+Inf\"} 5\n")
+    s1_body.push("lat_sum 1.5\n")
+    s1_body.push("lat_count 5\n")
+    s1_body.push("# EOF\n")
+
+    let s2_body: str = ""
+    s2_body.push("# TYPE raw_req counter\n")
+    s2_body.push("raw_req_total{debug_id=\"b\"} 25\n")
+    s2_body.push("# TYPE lat histogram\n")
+    s2_body.push("lat_bucket{le=\"0.1\"} 3\n")
+    s2_body.push("lat_bucket{le=\"+Inf\"} 8\n")
+    s2_body.push("lat_sum 2.4\n")
+    s2_body.push("lat_count 8\n")
+    s2_body.push("# EOF\n")
+
+    let s3_body: str = ""
+    s3_body.push("# TYPE raw_req counter\n")
+    s3_body.push("raw_req_total{debug_id=\"c\"} 3\n")
+    s3_body.push("# TYPE lat histogram\n")
+    s3_body.push("lat_bucket{le=\"0.1\"} 3\n")
+    s3_body.push("lat_bucket{le=\"+Inf\"} 9\n")
+    s3_body.push("lat_sum 2.9\n")
+    s3_body.push("lat_count 9\n")
+    s3_body.push("# EOF\n")
+
+    let om_hdrs1: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs1.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let om_hdrs2: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs2.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let om_hdrs3: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs3.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/c1-s1" },
+            200u16,
+            move om_hdrs1,
+            std.bytes.of_str(s1_body),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/c1-s2" },
+            200u16,
+            move om_hdrs2,
+            std.bytes.of_str(s2_body),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/c1-s3" },
+            200u16,
+            move om_hdrs3,
+            std.bytes.of_str(s3_body),
+        ))
+
+    let compiled_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            source_labels: ["__name__"]
+            target_label: "__name__"
+            regex: "raw_(req_total)"
+            replacement: "$1"
+            action: RelabelAction.Replace
+        },
+        RelabelConfig {
+            regex: "debug_id"
+            action: RelabelAction.LabelDrop
+        },
+    ])?
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+
+        let t1_ns: i64 = 1_700_000_000_000_000_000i64
+        let step_ns: i64 = 15_000_000_000i64
+        let t3_ns: i64 = t1_ns + step_ns * 2i64
+
+        // Scrape 1: establish initial StartTimeUnix == t1_ns without _created.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: t1_ns })
+        let o1: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            make_e2e_target("http://10.0.0.1:9100/c1-s1"),
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o1.up
+        assert o1.stats.counter_resets == 0u64
+        assert o1.batch.sums.common.rows == 1u64
+        assert o1.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert o1.batch.histograms.common.rows == 1u64
+        assert o1.batch.histograms.common.start_time_ns[0u64] == t1_ns
+
+        // Scrape 2: monotonic increase MUST preserve t1_ns and report zero resets.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o2: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            make_e2e_target("http://10.0.0.1:9100/c1-s2"),
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o2.up
+        assert o2.stats.counter_resets == 0u64
+        assert o2.batch.sums.common.rows == 1u64
+        assert o2.batch.sums.values[0u64] == 25.0f64
+        assert o2.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert o2.batch.histograms.common.rows == 1u64
+        assert o2.batch.histograms.counts[0u64] == 8u64
+        assert o2.batch.histograms.common.start_time_ns[0u64] == t1_ns
+
+        // Scrape 3: genuine counter reset (25 -> 3) MUST update StartTimeUnix to t3_ns.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o3: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            make_e2e_target("http://10.0.0.1:9100/c1-s3"),
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o3.up
+        assert o3.stats.counter_resets == 1u64
+        assert o3.batch.sums.common.rows == 1u64
+        assert o3.batch.sums.values[0u64] == 3.0f64
+        assert o3.batch.sums.common.start_time_ns[0u64] == t3_ns
+        assert o3.batch.histograms.common.rows == 1u64
+        assert o3.batch.histograms.counts[0u64] == 9u64
+        assert o3.batch.histograms.common.start_time_ns[0u64] == t1_ns
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e M3 labeldrop merging duplicate counter series in same scrape avoids false reset (L6)" {
+    let s1_body: str = ""
+    s1_body.push("# TYPE req counter\n")
+    s1_body.push("req_total{pod=\"a\"} 10\n")
+    s1_body.push("req_total{pod=\"b\"} 2\n")
+    s1_body.push("# TYPE rpc summary\n")
+    s1_body.push("rpc_sum 10\n")
+    s1_body.push("rpc_count 5\n")
+    s1_body.push("# EOF\n")
+
+    let s2_body: str = ""
+    s2_body.push("# TYPE req counter\n")
+    s2_body.push("req_total{pod=\"a\"} 15\n")
+    s2_body.push("req_total{pod=\"b\"} 4\n")
+    s2_body.push("# TYPE rpc summary\n")
+    s2_body.push("rpc_sum 0\n")
+    s2_body.push("rpc_count 0\n")
+    s2_body.push("# EOF\n")
+
+    let om_hdrs1: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs1.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let om_hdrs2: http.ClientHeaders = http.ClientHeaders.new()
+    om_hdrs2.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/l6-s1" },
+            200u16,
+            move om_hdrs1,
+            std.bytes.of_str(s1_body),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/l6-s2" },
+            200u16,
+            move om_hdrs2,
+            std.bytes.of_str(s2_body),
+        ))
+
+    let compiled_rules: CompiledRelabelSet = CompiledRelabelSet.compile([
+        RelabelConfig {
+            regex: "pod"
+            action: RelabelAction.LabelDrop
+        },
+    ])?
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+
+        let t1_ns: i64 = 1_700_000_000_000_000_000i64
+        let step_ns: i64 = 15_000_000_000i64
+        let t2_ns: i64 = t1_ns + step_ns
+
+        // Scrape 1: dropping pod collapses 10 and 2 to the same fingerprint; must not emit false reset.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: t1_ns })
+        let o1: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            make_e2e_target("http://10.0.0.1:9100/l6-s1"),
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o1.up
+        assert o1.stats.counter_resets == 0u64
+        assert o1.batch.sums.common.rows == 2u64
+        assert o1.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert o1.batch.sums.common.start_time_ns[1u64] == t1_ns
+        assert o1.batch.summaries.common.rows == 1u64
+        assert o1.batch.summaries.counts[0u64] == 5u64
+        assert o1.batch.summaries.common.start_time_ns[0u64] == t1_ns
+
+        // Scrape 2: collapsed counter rows still report 0 resets and preserve t1_ns;
+        // summary resetting 5 -> 0 is detected as 1 genuine reset with start_time_ns == t2_ns.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: step_ns })
+        let o2: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            make_e2e_target("http://10.0.0.1:9100/l6-s2"),
+            compiled_rules,
+            mut ws.fetch,
+            mut ws.parse,
+            mut state,
+        )
+        assert o2.up
+        assert o2.stats.counter_resets == 1u64
+        assert o2.batch.sums.common.rows == 2u64
+        assert o2.batch.sums.common.start_time_ns[0u64] == t1_ns
+        assert o2.batch.sums.common.start_time_ns[1u64] == t1_ns
+        assert o2.batch.summaries.common.rows == 1u64
+        assert o2.batch.summaries.counts[0u64] == 0u64
+        assert o2.batch.summaries.common.start_time_ns[0u64] == t2_ns
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}

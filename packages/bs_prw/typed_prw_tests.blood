@@ -1,0 +1,933 @@
+namespace bs_prw
+
+priv fn tp_test_sample(value: f64, ts_ms: i64, start_ts_ms: i64) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.double(1u32, value)
+    w.int64(2u32, ts_ms)
+    if start_ts_ms != 0i64 {
+        w.int64(3u32, start_ts_ms)
+    }
+    w.finish()
+}
+
+priv fn tp_test_series(
+    labels: [u32],
+    samples: [Vec<u8>],
+    histograms: [Vec<u8>],
+    exemplars: u64,
+    meta_type: i32,
+    help_ref: u32,
+    unit_ref: u32,
+    created_ts_ms: i64,
+) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.packed_uint32(1u32, labels)
+    for s in samples {
+        w.message(2u32, s)
+    }
+    for h in histograms {
+        w.message(3u32, h)
+    }
+    let e: u64 = 0u64
+    while e < exemplars {
+        w.message(4u32, [1u8, 2u8, 3u8])
+        e += 1u64
+    }
+    if meta_type != 0i32 || help_ref != 0u32 || unit_ref != 0u32 {
+        let mw = proto.Writer.new()
+        mw.enum_i32(1u32, meta_type)
+        mw.uint32(3u32, help_ref)
+        mw.uint32(4u32, unit_ref)
+        w.message(5u32, mw.finish())
+    }
+    if created_ts_ms != 0i64 {
+        // Official io.prometheus.write.v2.TimeSeries.created_timestamp = field 6.
+        w.int64(6u32, created_ts_ms)
+    }
+    w.finish()
+}
+
+priv fn tp_test_req(symbols: [str], series: [Vec<u8>]) -> Vec<u8> {
+    let w = proto.Writer.new()
+    for s in symbols {
+        w.present_string(4u32, s)
+    }
+    for ts in series {
+        w.message(5u32, ts)
+    }
+    w.finish()
+}
+
+priv fn tp_test_span(offset: i32, length: u32) -> Vec<u8> {
+    let w = proto.Writer.new()
+    w.present_sint32(1u32, offset)
+    w.present_uint32(2u32, length)
+    w.finish()
+}
+
+priv fn tp_test_native_hist(
+    count_int: u64,
+    sum: f64,
+    schema: i32,
+    zero_count_int: u64,
+    neg_spans: [Vec<u8>],
+    neg_deltas: [i64],
+    pos_spans: [Vec<u8>],
+    pos_deltas: [i64],
+    reset_hint: i32,
+    ts_ms: i64,
+    start_ts_ms: i64,
+) -> Vec<u8> {
+    let w = proto.Writer.new()
+    if count_int != 0u64 {
+        w.uint64(1u32, count_int)
+    }
+    w.double(3u32, sum)
+    w.present_sint32(4u32, schema)
+    if zero_count_int != 0u64 {
+        w.uint64(6u32, zero_count_int)
+    }
+    for ns in neg_spans {
+        w.message(8u32, ns)
+    }
+    w.packed_sint64(9u32, neg_deltas)
+    for ps in pos_spans {
+        w.message(11u32, ps)
+    }
+    w.packed_sint64(12u32, pos_deltas)
+    if reset_hint != 0i32 {
+        w.enum_i32(14u32, reset_hint)
+    }
+    w.int64(15u32, ts_ms)
+    if start_ts_ms != 0i64 {
+        w.int64(17u32, start_ts_ms)
+    }
+    w.finish()
+}
+
+priv fn tp_test_snappy_err(compressed: [u8], opts: DecodeOptions) -> DecodeError {
+    try {
+        let _ = decode_snappy_v2_typed(compressed, opts)?
+        DecodeError { status_code: 0u16, msg: "" }
+    } catch {
+        e => e,
+    }
+}
+
+priv fn tp_test_proto_err(wire: [u8], opts: DecodeOptions) -> DecodeError {
+    try {
+        let _ = decode_protobuf_v2_typed(wire, opts)?
+        DecodeError { status_code: 0u16, msg: "" }
+    } catch {
+        e => e,
+    }
+}
+
+test "typed PRW decodes gauge, counter, info, stateset, and unspecified with resource attrs" {
+    let syms = [
+        "",
+        "__name__",
+        "job",
+        "api",
+        "instance",
+        "api-1:8080",
+        "env",
+        "prod",
+        "mem_bytes",
+        "Memory used",
+        "By",
+        "http_requests_total",
+        "Total HTTP requests",
+        "build_info",
+        "feature_state",
+        "unknown_metric",
+        "http_created_total",
+    ]
+    let ts_ms: i64 = 1_700_000_010_000i64
+    let sample_start_ms: i64 = 1_700_000_001_000i64
+    let created_ms: i64 = 1_700_000_002_000i64
+
+    let s_gauge = tp_test_series(
+        [1u32, 8u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+        [tp_test_sample(512.5f64, ts_ms, 0i64)],
+        [],
+        1u64,
+        2i32,
+        9u32,
+        10u32,
+        0i64,
+    )
+    let s_counter = tp_test_series(
+        [1u32, 11u32, 2u32, 3u32, 4u32, 5u32],
+        [tp_test_sample(42.0f64, ts_ms, sample_start_ms)],
+        [],
+        2u64,
+        1i32,
+        12u32,
+        0u32,
+        created_ms,
+    )
+    let s_counter_created = tp_test_series(
+        [1u32, 16u32, 2u32, 3u32, 4u32, 5u32],
+        [tp_test_sample(9.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        1i32,
+        0u32,
+        0u32,
+        created_ms,
+    )
+    let s_info = tp_test_series(
+        [1u32, 13u32, 2u32, 3u32],
+        [tp_test_sample(1.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        6i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    // METRIC_TYPE_STATESET = 7
+    let s_stateset = tp_test_series(
+        [1u32, 14u32, 2u32, 3u32],
+        [tp_test_sample(1.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        7i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let s_unspec = tp_test_series(
+        [1u32, 15u32, 2u32, 3u32],
+        [tp_test_sample(7.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        0i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    let wire = tp_test_req(syms, [s_gauge, s_counter, s_counter_created, s_info, s_stateset, s_unspec])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    let b = res.batch
+
+    assert res.samples == 6u64
+    assert res.histograms == 0u64
+    assert res.exemplars == 3u64
+    assert b.exemplars_count == 3u64
+    assert b.gauges.common.rows == 4u64
+    assert b.sums.common.rows == 2u64
+
+    // Gauge metadata & resource attrs
+    assert b.strings.get_str(b.gauges.common.metric_name_ids[0]) == "mem_bytes"
+    assert b.strings.get_str(b.gauges.common.service_name_ids[0]) == "api"
+    assert b.strings.get_str(b.gauges.common.instance_ids[0]) == "api-1:8080"
+    assert b.strings.get_str(b.gauges.common.description_ids[0]) == "Memory used"
+    assert b.strings.get_str(b.gauges.common.unit_ids[0]) == "By"
+    assert b.gauges.values[0] == 512.5f64
+    assert b.gauges.common.flags[0] == bs_core.FLAG_NONE
+    let (r0, r1): (u64, u64) = b.gauges.common.res_attr_range(0u64)
+    assert r1 - r0 == 2u64
+    assert b.strings.get_str(b.gauges.common.res_attr_key_ids[r0]) == "service.name"
+    assert b.strings.get_str(b.gauges.common.res_attr_val_ids[r0]) == "api"
+    assert b.strings.get_str(b.gauges.common.res_attr_key_ids[r0 + 1u64]) == "service.instance.id"
+    assert b.strings.get_str(b.gauges.common.res_attr_val_ids[r0 + 1u64]) == "api-1:8080"
+
+    // Info, Stateset, Unspecified land in gauges
+    assert b.strings.get_str(b.gauges.common.metric_name_ids[1]) == "build_info"
+    assert b.strings.get_str(b.gauges.common.metric_name_ids[2]) == "feature_state"
+    assert b.strings.get_str(b.gauges.common.metric_name_ids[3]) == "unknown_metric"
+
+    // Counters preserve Sample.start_timestamp (field 3) over TimeSeries.created_timestamp (field 6)
+    assert b.strings.get_str(b.sums.common.metric_name_ids[0]) == "http_requests_total"
+    assert b.sums.values[0] == 42.0f64
+    assert b.sums.is_monotonic[0] == true
+    assert b.sums.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert b.sums.common.start_time_ns[0] == sample_start_ms * 1_000_000i64
+    assert b.sums.common.time_ns[0] == ts_ms * 1_000_000i64
+
+    assert b.strings.get_str(b.sums.common.metric_name_ids[1]) == "http_created_total"
+    assert b.sums.values[1] == 9.0f64
+    assert b.sums.common.start_time_ns[1] == created_ms * 1_000_000i64
+}
+
+test "golden wire: metadata.type=5 routes to summaries and metadata.type=7 routes to gauges" {
+    let syms = [
+        "",
+        "__name__",
+        "svc_latency_seconds",
+        "svc_latency_seconds_sum",
+        "svc_latency_seconds_count",
+        "quantile",
+        "0.5",
+        "feature_enabled_stateset",
+    ]
+    let ts_ms: i64 = 1_700_000_015_000i64
+
+    // Raw protobuf bytes: field 5 (Metadata) with enum field 1 = 5 (SUMMARY)
+    let s_sum_q = tp_test_series(
+        [1u32, 2u32, 5u32, 6u32],
+        [tp_test_sample(0.25f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let s_sum_s = tp_test_series(
+        [1u32, 3u32],
+        [tp_test_sample(10.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let s_sum_c = tp_test_series(
+        [1u32, 4u32],
+        [tp_test_sample(4.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    // Raw protobuf bytes: field 5 (Metadata) with enum field 1 = 7 (STATESET)
+    let s_ss = tp_test_series(
+        [1u32, 7u32],
+        [tp_test_sample(1.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        7i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    let wire = tp_test_req(syms, [s_sum_q, s_sum_s, s_sum_c, s_ss])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    assert res.batch.summaries.common.rows == 1u64
+    assert res.batch.strings.get_str(res.batch.summaries.common.metric_name_ids[0]) == "svc_latency_seconds"
+    assert res.batch.gauges.common.rows == 1u64
+    assert res.batch.strings.get_str(res.batch.gauges.common.metric_name_ids[0]) == "feature_enabled_stateset"
+    assert res.samples == 4u64
+}
+
+test "TimeSeries field 6 created_timestamp is fallback and field 15 is ignored" {
+    let syms = ["", "__name__", "c_field6", "c_field15", "c_sample_start"]
+    let ts_ms: i64 = 1_700_000_020_000i64
+    let created_ms: i64 = 1_700_000_005_000i64
+    let sample_start_ms: i64 = 1_700_000_009_000i64
+
+    let s6 = tp_test_series([1u32, 2u32], [tp_test_sample(1.0f64, ts_ms, 0i64)], [], 0u64, 1i32, 0u32, 0u32, created_ms)
+
+    let w15 = proto.Writer.new()
+    w15.packed_uint32(1u32, [1u32, 3u32])
+    w15.message(2u32, tp_test_sample(1.0f64, ts_ms, 0i64))
+    let mw15 = proto.Writer.new()
+    mw15.enum_i32(1u32, 1i32)
+    w15.message(5u32, mw15.finish())
+    w15.int64(15u32, created_ms)
+    let s15 = w15.finish()
+
+    let s_override = tp_test_series(
+        [1u32, 4u32],
+        [tp_test_sample(1.0f64, ts_ms, sample_start_ms)],
+        [],
+        0u64,
+        1i32,
+        0u32,
+        0u32,
+        created_ms,
+    )
+
+    let wire = tp_test_req(syms, [s6, s15, s_override])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    assert res.batch.sums.common.rows == 3u64
+    assert res.batch.sums.common.start_time_ns[0] == created_ms * 1_000_000i64
+    assert res.batch.sums.common.start_time_ns[1] == 0i64
+    assert res.batch.sums.common.start_time_ns[2] == sample_start_ms * 1_000_000i64
+}
+
+test "typed PRW reconstructs classic histogram, gaugehistogram _gsum/_gcount, and tracks incomplete families" {
+    let syms = [
+        "",
+        "__name__",
+        "job",
+        "web",
+        "method",
+        "GET",
+        "env",
+        "prod",
+        "le",
+        "0.5",
+        "0.1",
+        "+Inf",
+        "http_lat_bucket",
+        "http_lat_sum",
+        "http_lat_count",
+        "inc_hist_bucket",
+        "inc_hist_count",
+        "bad_hist_sum",
+        "bad_hist_count",
+        "gauge_hist_bucket",
+        "gauge_hist_gsum",
+        "gauge_hist_gcount",
+    ]
+    let ts_ms: i64 = 1_700_000_020_000i64
+    let created_ms: i64 = 1_700_000_000_000i64
+
+    // Complete histogram (out-of-order buckets + unsorted labels across series)
+    let h_b05 = tp_test_series(
+        [1u32, 12u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32],
+        [tp_test_sample(7.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        created_ms,
+    )
+    let h_b01 = tp_test_series(
+        [1u32, 12u32, 2u32, 3u32, 6u32, 7u32, 4u32, 5u32, 8u32, 10u32],
+        [tp_test_sample(2.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let h_inf = tp_test_series(
+        [1u32, 12u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 11u32],
+        [tp_test_sample(10.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let h_sum = tp_test_series(
+        [1u32, 13u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+        [tp_test_sample(4.5f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let h_cnt = tp_test_series(
+        [1u32, 14u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32],
+        [tp_test_sample(10.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    // Missing +Inf bucket with _count present -> synthesize overflow & increment incomplete_families
+    let inc_b = tp_test_series(
+        [1u32, 15u32, 2u32, 3u32, 8u32, 10u32],
+        [tp_test_sample(3.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let inc_c = tp_test_series(
+        [1u32, 16u32, 2u32, 3u32],
+        [tp_test_sample(5.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    // Bucketless (_sum/_count only) -> skipped & increment incomplete_families
+    let bad_s = tp_test_series(
+        [1u32, 17u32, 2u32, 3u32],
+        [tp_test_sample(1.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let bad_c = tp_test_series(
+        [1u32, 18u32, 2u32, 3u32],
+        [tp_test_sample(2.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        3i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    // GAUGEHISTOGRAM with _gsum and _gcount -> TEMPORALITY_UNSPECIFIED
+    let gh_b = tp_test_series(
+        [1u32, 19u32, 2u32, 3u32, 8u32, 11u32],
+        [tp_test_sample(4.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        4i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let gh_gs = tp_test_series(
+        [1u32, 20u32, 2u32, 3u32],
+        [tp_test_sample(3.25f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        4i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let gh_gc = tp_test_series(
+        [1u32, 21u32, 2u32, 3u32],
+        [tp_test_sample(4.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        4i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+
+    let wire = tp_test_req(syms, [h_b05, h_b01, h_inf, h_sum, h_cnt, inc_b, inc_c, bad_s, bad_c, gh_b, gh_gs, gh_gc])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    let b = res.batch
+
+    assert b.histograms.common.rows == 3u64
+    // H6: 12 input scalar samples (5 + 2 + 2 + 3)
+    assert res.samples == 12u64
+    assert res.incomplete_families == 2u64
+    assert b.incomplete_families == 2u64
+
+    // Row 0: complete http_lat histogram
+    assert b.strings.get_str(b.histograms.common.metric_name_ids[0]) == "http_lat"
+    assert b.histograms.counts[0] == 10u64
+    assert b.histograms.sums[0] == 4.5f64
+    assert b.histograms.mins[0] == 0.0f64
+    assert b.histograms.maxs[0] == 0.0f64
+    assert b.histograms.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert b.histograms.common.start_time_ns[0] == created_ms * 1_000_000i64
+    let (bs0, be0): (u64, u64) = b.histograms.bounds_range(0u64)
+    assert be0 - bs0 == 2u64
+    assert b.histograms.explicit_bounds[bs0] == 0.1f64
+    assert b.histograms.explicit_bounds[bs0 + 1u64] == 0.5f64
+    let (cs0, ce0): (u64, u64) = b.histograms.bucket_range(0u64)
+    assert ce0 - cs0 == 3u64
+    assert b.histograms.bucket_counts[cs0] == 2u64
+    assert b.histograms.bucket_counts[cs0 + 1u64] == 5u64
+    assert b.histograms.bucket_counts[cs0 + 2u64] == 3u64
+
+    // Row 1: synthesized overflow bucket for inc_hist; missing _sum -> 0.0
+    assert b.strings.get_str(b.histograms.common.metric_name_ids[1]) == "inc_hist"
+    assert b.histograms.sums[1] == 0.0f64
+    let (cs1, ce1): (u64, u64) = b.histograms.bucket_range(1u64)
+    assert ce1 - cs1 == 2u64
+    assert b.histograms.bucket_counts[cs1] == 3u64
+    assert b.histograms.bucket_counts[cs1 + 1u64] == 2u64
+
+    // Row 2: GAUGEHISTOGRAM uses TEMPORALITY_UNSPECIFIED and preserves _gsum / _gcount
+    assert b.strings.get_str(b.histograms.common.metric_name_ids[2]) == "gauge_hist"
+    assert b.histograms.aggregation_temporality[2] == bs_core.TEMPORALITY_UNSPECIFIED
+    assert b.histograms.sums[2] == 3.25f64
+    assert b.histograms.counts[2] == 4u64
+}
+
+test "typed PRW M1: non-monotonic buckets [5, 3, 7] and stale classic histogram" {
+    let syms = [
+        "",
+        "__name__",
+        "le",
+        "0.1",
+        "0.5",
+        "+Inf",
+        "nm_bucket",
+        "nm_count",
+        "stale_h_bucket",
+        "stale_h_sum",
+        "stale_h_count",
+    ]
+    let ts_ms: i64 = 1_700_000_025_000i64
+    let stale: f64 = bs_core.stale_nan()
+
+    let nm_01 = tp_test_series([1u32, 6u32, 2u32, 3u32], [tp_test_sample(5.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let nm_05 = tp_test_series([1u32, 6u32, 2u32, 4u32], [tp_test_sample(3.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let nm_inf = tp_test_series([1u32, 6u32, 2u32, 5u32], [tp_test_sample(7.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let nm_cnt = tp_test_series([1u32, 7u32], [tp_test_sample(7.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+
+    let st_b = tp_test_series([1u32, 8u32, 2u32, 5u32], [tp_test_sample(stale, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let st_s = tp_test_series([1u32, 9u32], [tp_test_sample(stale, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let st_c = tp_test_series([1u32, 10u32], [tp_test_sample(stale, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64)
+
+    let wire = tp_test_req(syms, [nm_01, nm_05, nm_inf, nm_cnt, st_b, st_s, st_c])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    let b = res.batch
+
+    assert b.histograms.common.rows == 2u64
+    let (cs0, ce0): (u64, u64) = b.histograms.bucket_range(0u64)
+    assert ce0 - cs0 == 3u64
+    assert b.histograms.bucket_counts[cs0] == 5u64
+    assert b.histograms.bucket_counts[cs0 + 1u64] == 0u64
+    assert b.histograms.bucket_counts[cs0 + 2u64] == 2u64
+    assert b.histograms.counts[0] == 7u64
+    assert b.histograms.sums[0] == 0.0f64
+
+    // Stale histogram emits empty arrays, count=0, sum=StaleNaN, FLAG_NO_RECORDED_VALUE
+    assert b.histograms.common.flags[1] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert b.histograms.counts[1] == 0u64
+    assert bs_core.is_stale_nan(b.histograms.sums[1])
+    let (bs1, be1): (u64, u64) = b.histograms.bounds_range(1u64)
+    let (cs1, ce1): (u64, u64) = b.histograms.bucket_range(1u64)
+    assert be1 == bs1
+    assert ce1 == cs1
+}
+
+test "typed PRW reconstructs classic summary with sorted quantiles" {
+    let syms = [
+        "",
+        "__name__",
+        "job",
+        "rpc",
+        "quantile",
+        "0.99",
+        "0.5",
+        "gc_pause_seconds",
+        "gc_pause_seconds_sum",
+        "gc_pause_seconds_count",
+        "service",
+        "auth",
+    ]
+    let ts_ms: i64 = 1_700_000_030_000i64
+    // METRIC_TYPE_SUMMARY = 5
+    let q99 = tp_test_series(
+        [1u32, 7u32, 2u32, 3u32, 10u32, 11u32, 4u32, 5u32],
+        [tp_test_sample(0.08f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let q50 = tp_test_series(
+        [1u32, 7u32, 2u32, 3u32, 10u32, 11u32, 4u32, 6u32],
+        [tp_test_sample(0.01f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let s_sum = tp_test_series(
+        [1u32, 8u32, 2u32, 3u32, 10u32, 11u32],
+        [tp_test_sample(1.25f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let s_cnt = tp_test_series(
+        [1u32, 9u32, 2u32, 3u32, 10u32, 11u32],
+        [tp_test_sample(50.0f64, ts_ms, 0i64)],
+        [],
+        0u64,
+        5i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let wire = tp_test_req(syms, [q99, q50, s_sum, s_cnt])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    let b = res.batch
+
+    assert b.summaries.common.rows == 1u64
+    // H6: 4 input scalar samples
+    assert res.samples == 4u64
+    assert b.incomplete_families == 0u64
+    assert b.strings.get_str(b.summaries.common.metric_name_ids[0]) == "gc_pause_seconds"
+    assert b.summaries.counts[0] == 50u64
+    assert b.summaries.sums[0] == 1.25f64
+    let (qs, qe): (u64, u64) = b.summaries.quantile_range(0u64)
+    assert qe - qs == 2u64
+    assert b.summaries.quantiles[qs] == 0.5f64
+    assert b.summaries.quantile_values[qs] == 0.01f64
+    assert b.summaries.quantiles[qs + 1u64] == 0.99f64
+    assert b.summaries.quantile_values[qs + 1u64] == 0.08f64
+}
+
+test "ClassicFamilyAssembler merges split requests, drains on expiry, and bounds max_groups" {
+    let syms = [
+        "",
+        "__name__",
+        "le",
+        "0.1",
+        "0.5",
+        "+Inf",
+        "req_dur_bucket",
+        "req_dur_sum",
+        "req_dur_count",
+        "other_bucket",
+        "other_count",
+    ]
+    let ts_ms: i64 = 1_700_000_035_000i64
+    let req1 = tp_test_req(
+        syms,
+        [
+            tp_test_series([1u32, 6u32, 2u32, 3u32], [tp_test_sample(2.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+            tp_test_series([1u32, 6u32, 2u32, 4u32], [tp_test_sample(7.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+        ],
+    )
+    let req2 = tp_test_req(
+        syms,
+        [
+            tp_test_series([1u32, 6u32, 2u32, 5u32], [tp_test_sample(10.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+            tp_test_series([1u32, 7u32], [tp_test_sample(2.75f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+            tp_test_series([1u32, 8u32], [tp_test_sample(10.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+        ],
+    )
+    let req3 = tp_test_req(
+        syms,
+        [
+            tp_test_series([1u32, 9u32, 2u32, 5u32], [tp_test_sample(4.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+            tp_test_series([1u32, 10u32], [tp_test_sample(4.0f64, ts_ms, 0i64)], [], 0u64, 3i32, 0u32, 0u32, 0i64),
+        ],
+    )
+
+    let (r1, f1): (TypedDecodeResult, ClassicFragments) = decode_protobuf_v2_typed_with_fragments(req1, DecodeOptions.default())?
+    let (r2, f2): (TypedDecodeResult, ClassicFragments) = decode_protobuf_v2_typed_with_fragments(req2, DecodeOptions.default())?
+    let (_, f3): (TypedDecodeResult, ClassicFragments) = decode_protobuf_v2_typed_with_fragments(req3, DecodeOptions.default())?
+    assert r1.samples == 2u64
+    assert r1.batch.total_rows() == 0u64
+    assert f1.len() == 2u64
+    assert r2.samples == 3u64
+    assert f2.len() == 3u64
+
+    // max_groups = 1, flush_window_ms = 1000
+    let asm: ClassicFamilyAssembler = ClassicFamilyAssembler.new(1u64, 1_000u64)
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+
+    let t0: u64 = 10_000_000_000u64
+    assert asm.ingest(f1, t0, mut out) == 0u64
+    assert asm.pending_groups() == 1u64
+    assert asm.next_expiry_ms(t0 + 200_000_000u64) == .Some(800u64)
+
+    assert asm.ingest(f2, t0 + 100_000_000u64, mut out) == 0u64
+    assert asm.pending_groups() == 1u64
+    assert out.histograms.common.rows == 0u64
+
+    // Ingesting second distinct group forces eviction of oldest (req_dur)
+    assert asm.ingest(f3, t0 + 200_000_000u64, mut out) == 0u64
+    assert asm.pending_groups() == 1u64
+    assert out.histograms.common.rows == 1u64
+    assert out.strings.get_str(out.histograms.common.metric_name_ids[0]) == "req_dur"
+    assert out.histograms.counts[0] == 10u64
+    assert out.histograms.sums[0] == 2.75f64
+    let (bs0, be0): (u64, u64) = out.histograms.bounds_range(0u64)
+    let (cs0, ce0): (u64, u64) = out.histograms.bucket_range(0u64)
+    assert be0 - bs0 == 2u64
+    assert out.histograms.explicit_bounds[bs0] == 0.1f64
+    assert out.histograms.explicit_bounds[bs0 + 1u64] == 0.5f64
+    assert ce0 - cs0 == 3u64
+    assert out.histograms.bucket_counts[cs0] == 2u64
+    assert out.histograms.bucket_counts[cs0 + 1u64] == 5u64
+    assert out.histograms.bucket_counts[cs0 + 2u64] == 3u64
+
+    // Drain expired before deadline -> nothing drained
+    assert asm.drain_expired(t0 + 1_100_000_000u64, mut out) == 0u64
+    assert asm.pending_groups() == 1u64
+    // Drain expired after deadline -> flushes "other"
+    assert asm.drain_expired(t0 + 1_200_000_000u64, mut out) == 0u64
+    assert asm.pending_groups() == 0u64
+    assert asm.next_expiry_ms(t0 + 2_000_000_000u64).is_none()
+    assert out.histograms.common.rows == 2u64
+    assert out.strings.get_str(out.histograms.common.metric_name_ids[1]) == "other"
+}
+
+test "typed PRW decodes compatible native histogram with gaps, negative spans, and offset shift" {
+    let syms = ["", "__name__", "req_dur", "job", "api", "Native latency", "s"]
+    let ts_ms: i64 = 1_700_000_040_000i64
+    let start_ms: i64 = 1_700_000_000_000i64
+    let nh = tp_test_native_hist(
+        21u64,
+        6.5f64,
+        3i32,
+        2u64,
+        [tp_test_span(0i32, 2u32)],
+        [1i64, 2i64],
+        [tp_test_span(2i32, 2u32), tp_test_span(3i32, 1u32)],
+        [5i64, -2i64, 1i64],
+        0i32,
+        ts_ms,
+        start_ms,
+    )
+    let ts = tp_test_series([1u32, 2u32, 3u32, 4u32], [], [nh], 0u64, 3i32, 5u32, 6u32, 0i64)
+    let wire = tp_test_req(syms, [ts])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    let b = res.batch
+
+    assert b.exp_histograms.common.rows == 1u64
+    assert res.histograms == 1u64
+    // H6: native histograms are NOT also counted in res.samples
+    assert res.samples == 0u64
+    assert res.incompatible_native_histograms == 0u64
+    assert b.exp_histograms.scales[0] == 3i32
+    assert b.exp_histograms.counts[0] == 21u64
+    assert b.exp_histograms.sums[0] == 6.5f64
+    assert b.exp_histograms.zero_counts[0] == 2u64
+    assert b.exp_histograms.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert b.exp_histograms.common.start_time_ns[0] == start_ms * 1_000_000i64
+
+    // OTel offset = prom_first_offset - 1
+    assert b.exp_histograms.positive_offsets[0] == 1i32
+    let (ps, pe): (u64, u64) = b.exp_histograms.pos_range(0u64)
+    assert pe - ps == 6u64
+    assert b.exp_histograms.pos_bucket_counts[ps] == 5u64
+    assert b.exp_histograms.pos_bucket_counts[ps + 1u64] == 3u64
+    assert b.exp_histograms.pos_bucket_counts[ps + 2u64] == 0u64
+    assert b.exp_histograms.pos_bucket_counts[ps + 3u64] == 0u64
+    assert b.exp_histograms.pos_bucket_counts[ps + 4u64] == 0u64
+    assert b.exp_histograms.pos_bucket_counts[ps + 5u64] == 4u64
+
+    assert b.exp_histograms.negative_offsets[0] == -1i32
+    let (ns, ne): (u64, u64) = b.exp_histograms.neg_range(0u64)
+    assert ne - ns == 2u64
+    assert b.exp_histograms.neg_bucket_counts[ns] == 1u64
+    assert b.exp_histograms.neg_bucket_counts[ns + 1u64] == 3u64
+}
+
+test "typed PRW skips incompatible native histograms and oversized packed deltas without failing" {
+    let syms = ["", "__name__", "custom_nh", "wide_schema_nh", "float_nh", "huge_deltas_nh", "ok_gauge"]
+    let ts_ms: i64 = 1_700_000_050_000i64
+
+    // schema = -53 custom buckets
+    let hw_custom = proto.Writer.new()
+    hw_custom.uint64(1u32, 3u64)
+    hw_custom.present_sint32(4u32, -53i32)
+    hw_custom.packed_double(16u32, [0.1f64, 1.0f64])
+    hw_custom.int64(15u32, ts_ms)
+    let nh_custom = hw_custom.finish()
+
+    // schema = 9 out of range
+    let nh_schema9 = tp_test_native_hist(5u64, 1.0f64, 9i32, 0u64, [], [], [], [], 0i32, ts_ms, 0i64)
+
+    // float-count histogram
+    let hw_float = proto.Writer.new()
+    hw_float.double(2u32, 3.5f64)
+    hw_float.present_sint32(4u32, 2i32)
+    hw_float.double(7u32, 1.0f64)
+    hw_float.int64(15u32, ts_ms)
+    let nh_float = hw_float.finish()
+
+    // M5: packed positive_deltas exceeding TP_MAX_EXP_BUCKETS (16_384)
+    let huge_deltas: Vec<i64> = Vec.with_capacity(16_385u64)
+    let di: u64 = 0u64
+    while di < 16_385u64 {
+        huge_deltas.push(0i64)
+        di += 1u64
+    }
+    let nh_huge = tp_test_native_hist(
+        1u64,
+        1.0f64,
+        2i32,
+        0u64,
+        [],
+        [],
+        [tp_test_span(0i32, 16_385u32)],
+        huge_deltas.view_of(),
+        0i32,
+        ts_ms,
+        0i64,
+    )
+
+    let s1 = tp_test_series([1u32, 2u32], [], [nh_custom], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let s2 = tp_test_series([1u32, 3u32], [], [nh_schema9], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let s3 = tp_test_series([1u32, 4u32], [], [nh_float], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let s4 = tp_test_series([1u32, 5u32], [], [nh_huge], 0u64, 3i32, 0u32, 0u32, 0i64)
+    let s_ok = tp_test_series([1u32, 6u32], [tp_test_sample(99.0f64, ts_ms, 0i64)], [], 0u64, 2i32, 0u32, 0u32, 0i64)
+
+    let wire = tp_test_req(syms, [s1, s2, s3, s4, s_ok])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    assert res.incompatible_native_histograms == 4u64
+    assert res.batch.incompatible_native_histograms == 4u64
+    assert res.histograms == 0u64
+    assert res.batch.exp_histograms.common.rows == 0u64
+    assert res.batch.gauges.common.rows == 1u64
+    assert res.batch.gauges.values[0] == 99.0f64
+}
+
+test "typed PRW H4 rejects series with more than 128 labels with HTTP 400" {
+    let syms: Vec<str> = ["", "__name__", "m"]
+    let labels: Vec<u32> = [1u32, 2u32]
+    let i: u64 = 0u64
+    while i < 128u64 {
+        let idx: u32 = syms.len().to_u32()
+        syms.push("k$i")
+        labels.push(idx)
+        labels.push(2u32)
+        i += 1u64
+    }
+    let ts = tp_test_series(labels.view_of(), [tp_test_sample(1.0f64, 1_700_000_060_000i64, 0i64)], [], 0u64, 2i32, 0u32, 0u32, 0i64)
+    let wire = tp_test_req(syms.view_of(), [ts])
+    let err = tp_test_proto_err(wire, DecodeOptions.default())
+    assert err.status_code == 400u16
+}
+
+test "typed PRW StaleNaN preserves stale_nan and sets FLAG_NO_RECORDED_VALUE on gauges and counters" {
+    let syms = ["", "__name__", "stale_g", "stale_c"]
+    let ts_ms: i64 = 1_700_000_060_000i64
+    let stale: f64 = bs_core.stale_nan()
+    let s_g = tp_test_series([1u32, 2u32], [tp_test_sample(stale, ts_ms, 0i64)], [], 0u64, 2i32, 0u32, 0u32, 0i64)
+    let s_c = tp_test_series([1u32, 3u32], [tp_test_sample(stale, ts_ms, 0i64)], [], 0u64, 1i32, 0u32, 0u32, 0i64)
+    let wire = tp_test_req(syms, [s_g, s_c])
+    let res = decode_protobuf_v2_typed(wire, DecodeOptions.default())?
+    assert res.batch.gauges.common.flags[0] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(res.batch.gauges.values[0])
+    assert res.batch.sums.common.flags[0] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(res.batch.sums.values[0])
+}
+
+test "decode_snappy_v2_typed round-trips and enforces max_decoded_bytes" {
+    let syms = ["", "__name__", "snappy_counter", "job", "worker"]
+    let ts = tp_test_series(
+        [1u32, 2u32, 3u32, 4u32],
+        [tp_test_sample(123.0f64, 1_700_000_070_000i64, 1_700_000_000_000i64)],
+        [],
+        0u64,
+        1i32,
+        0u32,
+        0u32,
+        0i64,
+    )
+    let wire = tp_test_req(syms, [ts])
+    let compressed = snappy.compress(wire)?
+    let res = decode_snappy_v2_typed(compressed, DecodeOptions.default())?
+    assert res.batch.sums.common.rows == 1u64
+    assert res.batch.sums.values[0] == 123.0f64
+
+    let tight = DecodeOptions { max_decoded_bytes: 32u64 }
+    let err = tp_test_snappy_err(compressed, tight)
+    assert err.status_code == 413u16
+}

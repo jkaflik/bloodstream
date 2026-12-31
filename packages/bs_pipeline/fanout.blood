@@ -1,0 +1,127 @@
+/// Bounded multi-destination fan-out routing for typed `TypedMetricBatch` values
+/// with zero-clone single-destination fast path and isolated overflow accounting.
+namespace bs_pipeline
+
+/// Named bounded destination sink handle for fan-out routing.
+pub struct DestSink {
+    pub name: str,
+    pub sink: std.sync.Sink<bs_core.TypedMetricBatch>,
+}
+
+/// Returns another handle sharing the same destination name and underlying sink.
+pub fn DestSink.share(d: DestSink) -> DestSink {
+    DestSink {
+        name: d.name.clone(),
+        sink: d.sink.share(),
+    }
+}
+
+/// Closes the underlying channel sink and releases this producer handle.
+pub fn DestSink.close(move d: DestSink) {
+    let DestSink { name: _, sink } = move d
+    sink.close()
+    sink.release()
+}
+
+/// Summary of one `fanout_metric_batch` dispatch across all destinations.
+@derive(Copy, Eq, Show)
+pub struct FanOutResult {
+    pub delivered_dests: u64,
+    pub dropped_dests: u64,
+    pub rows: u64,
+}
+
+/// Routes a typed `TypedMetricBatch` non-blockingly to every destination in `dests`.
+///
+/// Empty batches or empty destination slices are a no-op. A single destination
+/// moves the original batch directly without cloning and increments `queue_size`
+/// on enqueue. Multiple destinations deep-clone for every destination except the
+/// last, which receives the original batch by move. Overflow or shutdown on any
+/// destination never blocks or skips remaining destinations, and records both
+/// per-destination and aggregate dropped samples in `pm`.
+pub fn fanout_metric_batch(
+    dests: [DestSink],
+    move batch: bs_core.TypedMetricBatch,
+    pm: PipelineMetrics,
+) -> FanOutResult {
+    if batch.is_empty() || dests.is_empty() {
+        return FanOutResult {
+            delivered_dests: 0u64,
+            dropped_dests: 0u64,
+            rows: 0u64,
+        }
+    }
+    let rows: u64 = batch.total_rows()
+    batch.freeze()
+
+    if dests.len() == 1u64 {
+        match dests[0u64].sink.try_send(move batch) {
+            .Ok(()) => {
+                pm.inc_queue_size()
+                return FanOutResult {
+                    delivered_dests: 1u64,
+                    dropped_dests: 0u64,
+                    rows,
+                }
+            },
+            .Err(err) => {
+                match move err {
+                    .Full { item: _ } | .Closed { item: _ } => {
+                        pm.record_dest_dropped(dests[0u64].name, rows)
+                        pm.record_dropped(rows)
+                    },
+                }
+                return FanOutResult {
+                    delivered_dests: 0u64,
+                    dropped_dests: 1u64,
+                    rows,
+                }
+            },
+        }
+    }
+
+    let last: u64 = dests.len() - 1u64
+    let delivered: u64 = 0u64
+    let dropped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < last {
+        let copy: bs_core.TypedMetricBatch = batch.clone_batch()
+        copy.freeze()
+        match dests[i].sink.try_send(move copy) {
+            .Ok(()) => {
+                delivered += 1u64
+            },
+            .Err(err) => {
+                match move err {
+                    .Full { item: _ } | .Closed { item: _ } => {
+                        dropped += 1u64
+                        pm.record_dest_dropped(dests[i].name, rows)
+                        pm.record_dropped(rows)
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    match dests[last].sink.try_send(move batch) {
+        .Ok(()) => {
+            delivered += 1u64
+        },
+        .Err(err) => {
+            match move err {
+                .Full { item: _ } | .Closed { item: _ } => {
+                    dropped += 1u64
+                    pm.record_dest_dropped(dests[last].name, rows)
+                    pm.record_dropped(rows)
+                },
+            }
+        },
+    }
+
+    FanOutResult {
+        delivered_dests: delivered,
+        dropped_dests: dropped,
+        rows,
+    }
+}

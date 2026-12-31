@@ -1,0 +1,1622 @@
+/// Shared types, configuration models, scratch buffers, and observability metrics for `bs_scrape`.
+namespace bs_scrape
+
+/// Default maximum compressed and decompressed scrape response body size (32 MiB).
+pub const DEFAULT_BODY_SIZE_LIMIT: u64 = 33_554_432u64
+
+/// Default maximum number of samples accepted per scrape (0 = unlimited).
+pub const DEFAULT_SAMPLE_LIMIT: u64 = 100_000u64
+
+/// Default maximum expanded string bytes per scrape batch (128 MiB, matching `bs_prw`).
+pub const DEFAULT_MAX_EXPANDED_BYTES: u64 = 134_217_728u64
+
+/// Maximum retained `# HELP` docstring length per metric family (4 KiB).
+pub const DEFAULT_MAX_HELP_BYTES: u64 = 4_096u64
+
+/// Maximum single line length accepted by the streaming Prometheus parser (1 MiB).
+pub const DEFAULT_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+/// Maximum labels allowed on a single Prometheus sample line.
+pub const DEFAULT_MAX_LABELS_PER_SAMPLE: u64 = 128u64
+
+/// Maximum scratch buffer capacity retained across scrapes before shrinking (1 MiB).
+pub const MAX_SCRATCH_RETAIN_BYTES: u64 = 1_048_576u64
+
+/// Upper safety bounds on concurrency and queue sizing in config validation.
+pub const MAX_CONCURRENT_SCRAPES_LIMIT: u64 = 1_024u64
+pub const MAX_WORKERS_LIMIT: u64 = 256u64
+pub const MAX_QUEUE_SIZE_LIMIT: u64 = 4_096u64
+
+/// Default scrape interval in milliseconds (15s).
+pub const DEFAULT_SCRAPE_INTERVAL_MS: u64 = 15_000u64
+
+/// Default scrape timeout in milliseconds (10s).
+pub const DEFAULT_SCRAPE_TIMEOUT_MS: u64 = 10_000u64
+
+/// Prometheus / OpenMetrics metric family type declared via `# TYPE`.
+@derive(Copy, Eq, Show)
+pub enum MetricType {
+    Gauge
+    Counter
+    Histogram
+    Summary
+    Untyped
+    Info
+    StateSet
+    GaugeHistogram
+}
+
+/// Returns the canonical lowercase Prometheus/OpenMetrics type label string.
+pub fn MetricType.as_str(t: MetricType) -> str {
+    match t {
+        MetricType.Gauge => "gauge",
+        MetricType.Counter => "counter",
+        MetricType.Histogram => "histogram",
+        MetricType.Summary => "summary",
+        MetricType.Untyped => "untyped",
+        MetricType.Info => "info",
+        MetricType.StateSet => "stateset",
+        MetricType.GaugeHistogram => "gaugehistogram",
+    }
+}
+
+/// Parses a `# TYPE` keyword token (case-insensitive ASCII).
+pub fn parse_metric_type_bytes(raw: [u8]) -> Option<MetricType> {
+    if raw.len == 5u64 && eq_ascii_ci(raw, "gauge") {
+        return .Some(MetricType.Gauge)
+    }
+    if raw.len == 7u64 && eq_ascii_ci(raw, "counter") {
+        return .Some(MetricType.Counter)
+    }
+    if raw.len == 9u64 && eq_ascii_ci(raw, "histogram") {
+        return .Some(MetricType.Histogram)
+    }
+    if raw.len == 7u64 && eq_ascii_ci(raw, "summary") {
+        return .Some(MetricType.Summary)
+    }
+    if raw.len == 7u64 && eq_ascii_ci(raw, "untyped") {
+        return .Some(MetricType.Untyped)
+    }
+    if raw.len == 7u64 && eq_ascii_ci(raw, "unknown") {
+        return .Some(MetricType.Untyped)
+    }
+    if raw.len == 4u64 && eq_ascii_ci(raw, "info") {
+        return .Some(MetricType.Info)
+    }
+    if raw.len == 8u64 && eq_ascii_ci(raw, "stateset") {
+        return .Some(MetricType.StateSet)
+    }
+    if raw.len == 14u64 && eq_ascii_ci(raw, "gaugehistogram") {
+        return .Some(MetricType.GaugeHistogram)
+    }
+    .None
+}
+
+priv fn eq_ascii_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len { return false }
+    let i: u64 = 0u64
+    while i < a.len {
+        let ca: u8 = a[i]
+        let cb: u8 = bb[i]
+        if ca >= 65u8 && ca <= 90u8 { ca += 32u8 }
+        if cb >= 65u8 && cb <= 90u8 { cb += 32u8 }
+        if ca != cb { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Classification of scrape failures for explicit observability and retry logic.
+@derive(Copy, Eq, Show)
+pub enum ScrapeErrorKind {
+    HttpStatus
+    Transport
+    Timeout
+    BodyTooLarge
+    Decompress
+    SampleLimit
+    Parse
+    TlsConfig
+    InvalidTarget
+    AuthConfig
+}
+
+pub fn ScrapeErrorKind.reason_label(k: ScrapeErrorKind) -> str {
+    match k {
+        ScrapeErrorKind.HttpStatus => "http_status",
+        ScrapeErrorKind.Transport => "transport",
+        ScrapeErrorKind.Timeout => "timeout",
+        ScrapeErrorKind.BodyTooLarge => "body_too_large",
+        ScrapeErrorKind.Decompress => "decompress",
+        ScrapeErrorKind.SampleLimit => "sample_limit",
+        ScrapeErrorKind.Parse => "parse",
+        ScrapeErrorKind.TlsConfig => "tls_config",
+        ScrapeErrorKind.InvalidTarget => "invalid_target",
+        ScrapeErrorKind.AuthConfig => "auth_config",
+    }
+}
+
+/// Error returned while fetching, decompressing, or parsing a scrape response.
+@derive(Eq, Show)
+pub struct ScrapeError {
+    pub kind: ScrapeErrorKind
+    pub msg: str
+    pub status_code: u16 = 0u16
+}
+
+/// Configuration loading or validation error.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// HTTP Basic authentication configuration. Omits `Show` to avoid leaking secrets.
+@derive(Eq)
+pub struct BasicAuthConfig {
+    pub username: str = ""
+    pub password: str = ""
+    pub password_file: str = ""
+}
+
+/// Outbound TLS settings for scraping HTTPS targets.
+@derive(Eq, Show)
+pub struct TlsClientConfig {
+    pub ca_file: str = ""
+    pub cert_file: str = ""
+    pub key_file: str = ""
+    pub server_name: str = ""
+    pub insecure_skip_verify: bool = false
+}
+
+pub fn TlsClientConfig.default() -> TlsClientConfig {
+    TlsClientConfig {}
+}
+
+/// Static target group (`static_configs` entry).
+@derive(Eq, Show)
+pub struct StaticTargetGroup {
+    pub targets: Vec<str> = []
+    pub labels: Vec<(str, str)> = []
+}
+
+/// Prometheus relabeling action (`relabel_configs` / `metric_relabel_configs`).
+@derive(Copy, Eq, Show)
+pub enum RelabelAction {
+    Replace
+    Keep
+    Drop
+    HashMod
+    LabelMap
+    LabelDrop
+    LabelKeep
+    Lowercase
+    Uppercase
+    KeepEqual
+    DropEqual
+}
+
+/// Parses a Prometheus relabel action name (case-insensitive ASCII).
+pub fn parse_relabel_action(raw: str) -> RelabelAction fails { ConfigError } {
+    let s: str = raw.trim()
+    if s.is_empty() || std.text.eq_ignore_ascii_case(s, "replace") {
+        RelabelAction.Replace
+    } else if std.text.eq_ignore_ascii_case(s, "keep") {
+        RelabelAction.Keep
+    } else if std.text.eq_ignore_ascii_case(s, "drop") {
+        RelabelAction.Drop
+    } else if std.text.eq_ignore_ascii_case(s, "hashmod") {
+        RelabelAction.HashMod
+    } else if std.text.eq_ignore_ascii_case(s, "labelmap") {
+        RelabelAction.LabelMap
+    } else if std.text.eq_ignore_ascii_case(s, "labeldrop") {
+        RelabelAction.LabelDrop
+    } else if std.text.eq_ignore_ascii_case(s, "labelkeep") {
+        RelabelAction.LabelKeep
+    } else if std.text.eq_ignore_ascii_case(s, "lowercase") {
+        RelabelAction.Lowercase
+    } else if std.text.eq_ignore_ascii_case(s, "uppercase") {
+        RelabelAction.Uppercase
+    } else if std.text.eq_ignore_ascii_case(s, "keepequal") {
+        RelabelAction.KeepEqual
+    } else if std.text.eq_ignore_ascii_case(s, "dropequal") {
+        RelabelAction.DropEqual
+    } else {
+        fail ConfigError { msg: "unknown relabel action `$raw`" }
+    }
+}
+
+/// One Prometheus relabeling rule shared by target and metric relabeling.
+@derive(Eq, Show)
+pub struct RelabelConfig {
+    pub source_labels: Vec<str> = []
+    pub separator: str = ";"
+    pub target_label: str = ""
+    pub regex: str = "(.*)"
+    pub modulus: u64 = 0u64
+    pub replacement: str = "$1"
+    pub action: RelabelAction = RelabelAction.Replace
+}
+
+pub fn RelabelConfig.default() -> RelabelConfig {
+    RelabelConfig {}
+}
+
+/// Default file service discovery refresh interval (5m, matching Prometheus).
+pub const DEFAULT_FILE_SD_REFRESH_MS: u64 = 300_000u64
+
+/// File-based service discovery configuration (`file_sd_configs`).
+@derive(Eq, Show)
+pub struct FileSdConfig {
+    pub files: Vec<str> = []
+    pub refresh_interval_ms: u64 = DEFAULT_FILE_SD_REFRESH_MS
+}
+
+/// Default HTTP service discovery refresh interval (60s, matching Prometheus).
+pub const DEFAULT_HTTP_SD_REFRESH_MS: u64 = 60_000u64
+
+/// HTTP-based service discovery configuration (`http_sd_configs`). Omits `Show` (credentials).
+@derive(Eq)
+pub struct HttpSdConfig {
+    pub url: str = ""
+    pub refresh_interval_ms: u64 = DEFAULT_HTTP_SD_REFRESH_MS
+    pub timeout_ms: u64 = 15_000u64
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = false
+    pub max_response_bytes: u64 = DEFAULT_BODY_SIZE_LIMIT
+}
+
+/// Supported Kubernetes service discovery roles (`kubernetes_sd_configs[].role`).
+@derive(Copy, Eq, Show)
+pub enum K8sRole {
+    Pod
+    Service
+    Endpoints
+    EndpointSlice
+    Node
+}
+
+/// Parses a Prometheus Kubernetes SD role name (case-insensitive ASCII).
+pub fn parse_k8s_role(raw: str) -> K8sRole fails { ConfigError } {
+    let s: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(s, "pod") {
+        K8sRole.Pod
+    } else if std.text.eq_ignore_ascii_case(s, "service") {
+        K8sRole.Service
+    } else if std.text.eq_ignore_ascii_case(s, "endpoints") {
+        K8sRole.Endpoints
+    } else if std.text.eq_ignore_ascii_case(s, "endpointslice") {
+        K8sRole.EndpointSlice
+    } else if std.text.eq_ignore_ascii_case(s, "node") {
+        K8sRole.Node
+    } else {
+        fail ConfigError { msg: "unsupported kubernetes_sd_configs role `$raw` (expected pod, service, endpoints, endpointslice, or node)" }
+    }
+}
+
+/// Kubernetes list/watch service discovery configuration (`kubernetes_sd_configs`). Omits `Show`.
+@derive(Eq)
+pub struct K8sSdConfig {
+    pub role: K8sRole = K8sRole.Pod
+    pub api_server: str = ""
+    pub namespaces: Vec<str> = []
+    pub label_selector: str = ""
+    pub field_selector: str = ""
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub watch_timeout_secs: u64 = 300u64
+    pub resync_interval_ms: u64 = 300_000u64
+    pub allow_private_ips: bool = true
+}
+
+/// Common target group output emitted by every discovery provider (static, file, HTTP, Kubernetes).
+@derive(Eq, Show)
+pub struct DiscoveredGroup {
+    pub source: str = ""
+    pub targets: Vec<str> = []
+    pub labels: Vec<(str, str)> = []
+}
+
+/// One Prometheus scrape job definition. Omits `Show` so credentials cannot leak.
+@derive(Eq)
+pub struct ScrapeJobConfig {
+    pub job_name: str = ""
+    pub scrape_interval_ms: u64 = DEFAULT_SCRAPE_INTERVAL_MS
+    pub scrape_timeout_ms: u64 = DEFAULT_SCRAPE_TIMEOUT_MS
+    pub metrics_path: str = "/metrics"
+    pub scheme: str = "http"
+    pub honor_labels: bool = false
+    pub honor_timestamps: bool = true
+    pub body_size_limit: u64 = DEFAULT_BODY_SIZE_LIMIT
+    pub sample_limit: u64 = DEFAULT_SAMPLE_LIMIT
+    pub include_untyped_as_gauge: bool = true
+    pub compression: bool = true
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = true
+    pub static_configs: Vec<StaticTargetGroup> = []
+    pub file_sd_configs: Vec<FileSdConfig> = []
+    pub http_sd_configs: Vec<HttpSdConfig> = []
+    pub kubernetes_sd_configs: Vec<K8sSdConfig> = []
+    pub relabel_configs: Vec<RelabelConfig> = []
+    pub metric_relabel_configs: Vec<RelabelConfig> = []
+}
+
+pub fn ScrapeJobConfig.default(job_name: str) -> ScrapeJobConfig {
+    ScrapeJobConfig { job_name: job_name.clone() }
+}
+
+/// ClickHouse destination settings inside `ScraperConfig`. Omits `Show` (holds password).
+@derive(Eq)
+pub struct ClickHouseDestConfig {
+    pub url: str = "http://localhost:8123"
+    pub database: str = "default"
+    pub table: str = "otel_metrics_gauge"
+    pub username: str = "default"
+    pub password: str = ""
+    pub scope_name: str = "bloodstream-scraper"
+    pub scope_version: str = "0.1.0"
+    pub format: str = "Native"
+    pub compression: str = "zstd"
+    pub async_insert: bool = true
+    pub wait_for_async_insert: bool = true
+    pub timeout_ms: u64 = 15_000u64
+    pub allow_private_ips: bool = false
+    pub retry_max_attempts: u64 = 5u64
+    pub retry_initial_ms: u64 = 1_000u64
+    pub retry_max_ms: u64 = 15_000u64
+}
+
+pub fn ClickHouseDestConfig.default() -> ClickHouseDestConfig {
+    ClickHouseDestConfig {}
+}
+
+/// Target sharding / allocation mode for horizontal scaling and HA.
+@derive(Copy, Eq, Show)
+pub enum ShardingMode {
+    None
+    Hash
+    TargetAllocator
+}
+
+pub fn ShardingMode.as_str(m: ShardingMode) -> str {
+    match m {
+        ShardingMode.None => "none",
+        ShardingMode.Hash => "hash",
+        ShardingMode.TargetAllocator => "target_allocator",
+    }
+}
+
+/// Parses a sharding mode string (`none`, `hash`, `target_allocator`).
+pub fn parse_sharding_mode(raw: str) -> ShardingMode fails { ConfigError } {
+    let s: str = raw.trim()
+    if s.is_empty() || std.text.eq_ignore_ascii_case(s, "none") {
+        ShardingMode.None
+    } else if std.text.eq_ignore_ascii_case(s, "hash") {
+        ShardingMode.Hash
+    } else if std.text.eq_ignore_ascii_case(s, "target_allocator") || std.text.eq_ignore_ascii_case(s, "target-allocator") {
+        ShardingMode.TargetAllocator
+    } else {
+        fail ConfigError { msg: "unknown sharding mode `$raw` (expected none, hash, or target_allocator)" }
+    }
+}
+
+/// Default external Target Allocator refresh interval (30s).
+pub const DEFAULT_TA_REFRESH_MS: u64 = 30_000u64
+
+/// Horizontal scaling, external Target Allocator, and HA replica identity configuration.
+///
+/// Shard ownership (`mode`, `shard_id`, `total_shards`, `target_allocator_url`) is configured
+/// strictly separately from `replica_id` so active-active HA pairs can own the exact same shard
+/// while exporting distinct replica labels for downstream deduplication.
+/// Intentionally omits `Show` because Target Allocator auth may hold credentials.
+@derive(Eq)
+pub struct ShardingConfig {
+    pub mode: ShardingMode = ShardingMode.None
+    pub shard_id: u64 = 0u64
+    pub total_shards: u64 = 1u64
+    pub target_allocator_url: str = ""
+    pub collector_id: str = ""
+    pub refresh_interval_ms: u64 = DEFAULT_TA_REFRESH_MS
+    pub timeout_ms: u64 = 10_000u64
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = true
+    pub replica_id: str = ""
+    pub replica_label: str = "replica"
+    pub cluster: str = ""
+    pub cluster_label: str = "cluster"
+    pub external_labels: Vec<(str, str)> = []
+}
+
+pub fn ShardingConfig.default() -> ShardingConfig {
+    ShardingConfig {}
+}
+
+/// Prometheus Remote Write 2.0 destination settings with independent bounded queue,
+/// batching, and retry policy. Omits `Show` so credentials cannot be formatted into logs.
+@derive(Eq)
+pub struct RemoteWriteDestConfig {
+    pub name: str = ""
+    pub url: str = ""
+    pub timeout_ms: u64 = 15_000u64
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = false
+    pub headers: Vec<(str, str)> = []
+    pub queue_size: u64 = 64u64
+    pub workers: u64 = 2u64
+    pub batch_max_rows: u64 = 10_000u64
+    pub batch_max_bytes: u64 = 4_194_304u64
+    pub batch_flush_ms: u64 = 2_000u64
+    pub retry_max_attempts: u64 = 5u64
+    pub retry_initial_ms: u64 = 1_000u64
+    pub retry_max_ms: u64 = 15_000u64
+}
+
+pub fn RemoteWriteDestConfig.default() -> RemoteWriteDestConfig {
+    RemoteWriteDestConfig {}
+}
+
+/// Returns the effective metric-label destination name for `rw` at index `idx`.
+pub fn RemoteWriteDestConfig.effective_name(rw: RemoteWriteDestConfig, idx: u64) -> str {
+    let trimmed: str = rw.name.trim()
+    if !trimmed.is_empty() {
+        trimmed
+    } else {
+        "remote_write_$idx"
+    }
+}
+
+/// Canonical top-level scraper configuration shared by YAML and TOML loaders.
+/// Intentionally omits `Show` so credentials cannot be formatted into logs.
+@derive(Eq)
+pub struct ScraperConfig {
+    pub listen_addr: str = "0.0.0.0"
+    pub listen_port: u16 = 9091u16
+    pub max_concurrent_scrapes: u64 = 16u64
+    pub default_scrape_interval_ms: u64 = DEFAULT_SCRAPE_INTERVAL_MS
+    pub default_scrape_timeout_ms: u64 = DEFAULT_SCRAPE_TIMEOUT_MS
+    pub drain_ms: u64 = 5_000u64
+    pub workers: u64 = 4u64
+    pub queue_size: u64 = 64u64
+    pub batch_max_rows: u64 = 10_000u64
+    pub batch_max_bytes: u64 = 4_194_304u64
+    pub batch_flush_ms: u64 = 2_000u64
+    pub sink: str = "clickhouse"
+    pub clickhouse: ClickHouseDestConfig = ClickHouseDestConfig {}
+    pub remote_write: Vec<RemoteWriteDestConfig> = []
+    pub sharding: ShardingConfig = ShardingConfig {}
+    pub scrape_configs: Vec<ScrapeJobConfig> = []
+}
+
+pub fn ScraperConfig.default() -> ScraperConfig {
+    ScraperConfig {}
+}
+
+/// Resolved concrete scrape target ready for scheduling and HTTP fetching.
+/// Omits `Show` because it may carry resolved auth tokens/passwords.
+@derive(Eq)
+pub struct ScrapeTarget {
+    pub job_name: str
+    pub instance: str
+    pub url: str
+    pub labels: Vec<(str, str)>
+    pub scrape_interval_ms: u64
+    pub scrape_timeout_ms: u64
+    pub honor_labels: bool
+    pub honor_timestamps: bool
+    pub body_size_limit: u64
+    pub sample_limit: u64
+    pub include_untyped_as_gauge: bool
+    pub compression: bool
+    pub bearer_token: str
+    pub bearer_token_file: str
+    pub basic_auth: Option<BasicAuthConfig>
+    pub tls_config: TlsClientConfig
+    pub allow_private_ips: bool
+    pub metric_relabel_configs: Vec<RelabelConfig> = []
+}
+
+/// Returns a deterministic canonical identity key for `t` used to diff target pools across churn.
+pub fn target_canonical_key(t: ScrapeTarget) -> str {
+    let pairs: Vec<(str, str)> = t.labels.clone()
+    // Insertion sort on small target label set (typically < 20 labels)
+    let i: u64 = 1u64
+    while i < pairs.len() {
+        let cur: (str, str) = pairs[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (str, str) = pairs[j - 1u64]
+            if prev.0 > cur.0 || (prev.0 == cur.0 && prev.1 > cur.1) {
+                pairs[j] = prev.clone()
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        pairs[j] = move cur
+        i += 1u64
+    }
+    let out: str = ""
+    out.push(t.job_name)
+    out.push("\x00")
+    out.push(t.url)
+    let k: u64 = 0u64
+    while k < pairs.len() {
+        out.push("\x00")
+        out.push(pairs[k].0)
+        out.push("=")
+        out.push(pairs[k].1)
+        k += 1u64
+    }
+    out
+}
+
+/// Health state of a scrape target reported on `/targets`.
+@derive(Copy, Eq, Show)
+pub enum TargetHealth {
+    Unknown
+    Up
+    Down
+}
+
+pub fn TargetHealth.as_str(h: TargetHealth) -> str {
+    match h {
+        TargetHealth.Unknown => "unknown",
+        TargetHealth.Up => "up",
+        TargetHealth.Down => "down",
+    }
+}
+
+/// Runtime snapshot of a single target's last scrape outcome.
+@derive(Eq, Show)
+pub struct TargetStatus {
+    pub job_name: str
+    pub instance: str
+    pub url: str
+    pub health: TargetHealth = TargetHealth.Unknown
+    pub last_scrape_unix_ns: i64 = 0i64
+    pub last_duration_sec: f64 = 0.0f64
+    pub last_samples_scraped: u64 = 0u64
+    pub last_samples_emitted: u64 = 0u64
+    pub last_unsupported_samples: u64 = 0u64
+    pub last_error: str = ""
+}
+
+/// Negotiated text exposition format for a scrape response.
+@derive(Copy, Eq, Show)
+pub enum ExpositionFormat {
+    PrometheusText
+    OpenMetrics
+}
+
+/// Per-scrape parse and transfer counters.
+@derive(Eq, Show)
+pub struct ScrapeStats {
+    pub samples_scraped: u64 = 0u64
+    pub samples_emitted: u64 = 0u64
+    pub unsupported_counter: u64 = 0u64
+    pub unsupported_histogram: u64 = 0u64
+    pub unsupported_summary: u64 = 0u64
+    pub unsupported_untyped: u64 = 0u64
+    pub unsupported_other: u64 = 0u64
+    pub wire_bytes: u64 = 0u64
+    pub decoded_bytes: u64 = 0u64
+    pub counter_resets: u64 = 0u64
+    pub stale_markers: u64 = 0u64
+    pub incomplete_families: u64 = 0u64
+    pub exemplars_seen: u64 = 0u64
+}
+
+pub fn ScrapeStats.empty() -> ScrapeStats {
+    ScrapeStats {}
+}
+
+pub fn ScrapeStats.unsupported_total(s: ScrapeStats) -> u64 {
+    s.unsupported_counter
+        + s.unsupported_histogram
+        + s.unsupported_summary
+        + s.unsupported_untyped
+        + s.unsupported_other
+}
+
+/// Reusable scratch buffers kept per scrape worker to avoid repeated allocations across scrapes.
+pub struct ScrapeScratch {
+    pub line_buf: Vec<u8>
+    pub decomp_buf: Vec<u8>
+    pub unescape_buf: Vec<u8>
+    pub label_keys: Vec<u32>
+    pub label_vals: Vec<u32>
+    pub target_label_keys: Vec<u32>
+    pub target_label_vals: Vec<u32>
+    pub res_key_ids: Vec<u32>
+    pub res_val_ids: Vec<u32>
+}
+
+pub fn ScrapeScratch.new() -> ScrapeScratch {
+    ScrapeScratch {
+        line_buf: Vec.with_capacity(4_096u64)
+        decomp_buf: Vec.with_capacity(65_536u64)
+        unescape_buf: Vec.with_capacity(256u64)
+        label_keys: Vec.with_capacity(16u64)
+        label_vals: Vec.with_capacity(16u64)
+        target_label_keys: Vec.with_capacity(8u64)
+        target_label_vals: Vec.with_capacity(8u64)
+        res_key_ids: Vec.with_capacity(4u64)
+        res_val_ids: Vec.with_capacity(4u64)
+    }
+}
+
+/// Clears all temporary buffers, shrinking any buffer that grew past `MAX_SCRATCH_RETAIN_BYTES`.
+pub fn ScrapeScratch.reset(mut s: ScrapeScratch) {
+    if s.line_buf.cap() > MAX_SCRATCH_RETAIN_BYTES {
+        s.line_buf = Vec.with_capacity(4_096u64)
+    } else {
+        s.line_buf.clear()
+    }
+    if s.decomp_buf.cap() > MAX_SCRATCH_RETAIN_BYTES {
+        s.decomp_buf = Vec.with_capacity(65_536u64)
+    } else {
+        s.decomp_buf.clear()
+    }
+    if s.unescape_buf.cap() > MAX_SCRATCH_RETAIN_BYTES {
+        s.unescape_buf = Vec.with_capacity(256u64)
+    } else {
+        s.unescape_buf.clear()
+    }
+    s.label_keys.clear()
+    s.label_vals.clear()
+    s.target_label_keys.clear()
+    s.target_label_vals.clear()
+    s.res_key_ids.clear()
+    s.res_val_ids.clear()
+}
+
+/// Context passed into the streaming Prometheus text parser for one target scrape.
+pub struct ParseTargetContext {
+    pub job_name: str
+    pub instance: str
+    pub target_labels: Vec<(str, str)>
+    pub scrape_time_ns: i64
+    pub honor_labels: bool = false
+    pub honor_timestamps: bool = true
+    pub sample_limit: u64 = DEFAULT_SAMPLE_LIMIT
+    pub max_expanded_bytes: u64 = DEFAULT_MAX_EXPANDED_BYTES
+    pub include_untyped_as_gauge: bool = true
+}
+
+/// Resolves canonical `(effective_job, effective_instance)` from target metadata and labels,
+/// ensuring scraped samples and synthetic metrics (`up`, `scrape_duration_seconds`, ...) match identically.
+pub fn resolve_target_identity(job_name: str, instance: str, labels: [(str, str)]) -> (str, str) {
+    let eff_job: str = job_name.clone()
+    let eff_instance: str = instance.clone()
+    let i: u64 = 0u64
+    while i < labels.len() {
+        let (k, v): (str, str) = labels[i]
+        if k == "job" && !v.is_empty() {
+            eff_job = v.clone()
+        } else if k == "instance" && !v.is_empty() {
+            eff_instance = v.clone()
+        }
+        i += 1u64
+    }
+    (eff_job, eff_instance)
+}
+
+/// Redacts query parameters, fragments, and any embedded userinfo from a URL before
+/// exposing it in `/targets` responses or error messages.
+pub fn redact_url_for_display(url: str) -> str {
+    let raw: [u8] = url
+    let end: u64 = raw.len
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw[i] == 63u8 || raw[i] == 35u8 {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let trimmed: str = str_sub(url, 0u64, end)
+    let scheme_end: u64 = if trimmed.starts_with("https://") {
+        8u64
+    } else if trimmed.starts_with("http://") {
+        7u64
+    } else {
+        0u64
+    }
+    if scheme_end == 0u64 {
+        return trimmed
+    }
+    let tb: [u8] = trimmed
+    let at_pos: Option<u64> = .None
+    let j: u64 = scheme_end
+    while j < tb.len {
+        if tb[j] == 47u8 {
+            break
+        }
+        if tb[j] == 64u8 {
+            at_pos = .Some(j)
+        }
+        j += 1u64
+    }
+    match at_pos {
+        .Some(at) => {
+            let prefix: str = str_sub(trimmed, 0u64, scheme_end)
+            let suffix: str = str_sub(trimmed, at + 1u64, tb.len)
+            "${prefix}${suffix}"
+        },
+        .None => trimmed,
+    }
+}
+
+/// Validates a `TlsClientConfig` fail-closed against capabilities supported by Blood 0.0.28 `pkg/tls`.
+pub fn validate_tls_config(tls: TlsClientConfig, job_name: str) fails { ConfigError } {
+    if tls.insecure_skip_verify {
+        fail ConfigError {
+            msg: "job `$job_name`: tls_config.insecure_skip_verify is not supported by Blood 0.0.28 pkg/tls (refusing to silently ignore)"
+        }
+    }
+    if !tls.cert_file.is_empty() || !tls.key_file.is_empty() {
+        fail ConfigError {
+            msg: "job `$job_name`: tls_config client certificates (cert_file/key_file mTLS) are not supported by Blood 0.0.28 pkg/tls (refusing to silently ignore)"
+        }
+    }
+}
+
+/// Validates a `ScraperConfig` and enforces fail-closed rules on unsupported TLS options,
+/// timeouts vs intervals, auth conflicts, and scheme/path constraints.
+pub fn validate_scraper_config(cfg: ScraperConfig) fails { ConfigError } {
+    if cfg.max_concurrent_scrapes == 0u64 || cfg.max_concurrent_scrapes > MAX_CONCURRENT_SCRAPES_LIMIT {
+        fail ConfigError { msg: "max_concurrent_scrapes must be between 1 and $MAX_CONCURRENT_SCRAPES_LIMIT" }
+    }
+    if cfg.workers == 0u64 || cfg.workers > MAX_WORKERS_LIMIT {
+        fail ConfigError { msg: "workers must be between 1 and $MAX_WORKERS_LIMIT" }
+    }
+    if cfg.queue_size == 0u64 || cfg.queue_size > MAX_QUEUE_SIZE_LIMIT {
+        fail ConfigError { msg: "queue_size must be between 1 and $MAX_QUEUE_SIZE_LIMIT" }
+    }
+    if cfg.batch_max_rows == 0u64 {
+        fail ConfigError { msg: "batch_max_rows must be >= 1" }
+    }
+    if cfg.batch_max_bytes == 0u64 {
+        fail ConfigError { msg: "batch_max_bytes must be >= 1" }
+    }
+    let is_sink_none: bool = std.text.eq_ignore_ascii_case(cfg.sink, "none")
+    if !std.text.eq_ignore_ascii_case(cfg.sink, "clickhouse")
+        && !std.text.eq_ignore_ascii_case(cfg.sink, "noop")
+        && !is_sink_none
+    {
+        fail ConfigError { msg: "invalid sink `${cfg.sink}` (expected clickhouse, noop, or none)" }
+    }
+    if is_sink_none && cfg.remote_write.is_empty() {
+        fail ConfigError { msg: "sink `none` requires at least one remote_write destination" }
+    }
+    if cfg.default_scrape_interval_ms == 0u64 {
+        fail ConfigError { msg: "global scrape_interval must be > 0" }
+    }
+    if cfg.default_scrape_timeout_ms == 0u64 {
+        fail ConfigError { msg: "global scrape_timeout must be > 0" }
+    }
+    if cfg.default_scrape_timeout_ms > cfg.default_scrape_interval_ms {
+        fail ConfigError { msg: "global scrape_timeout (${cfg.default_scrape_timeout_ms}ms) must not exceed scrape_interval (${cfg.default_scrape_interval_ms}ms)" }
+    }
+
+    let seen_jobs: Vec<str> = []
+    let ji: u64 = 0u64
+    while ji < cfg.scrape_configs.len() {
+        let job: ScrapeJobConfig = cfg.scrape_configs[ji]
+        if job.job_name.is_empty() {
+            fail ConfigError { msg: "scrape_configs[$ji]: job_name must not be empty" }
+        }
+        let sj: u64 = 0u64
+        while sj < seen_jobs.len() {
+            if seen_jobs[sj] == job.job_name {
+                fail ConfigError { msg: "duplicate job_name `${job.job_name}`" }
+            }
+            sj += 1u64
+        }
+        seen_jobs.push(job.job_name.clone())
+
+        if job.scrape_interval_ms == 0u64 {
+            fail ConfigError { msg: "job `${job.job_name}`: scrape_interval must be > 0" }
+        }
+        if job.scrape_timeout_ms == 0u64 {
+            fail ConfigError { msg: "job `${job.job_name}`: scrape_timeout must be > 0" }
+        }
+        if job.scrape_timeout_ms > job.scrape_interval_ms {
+            fail ConfigError {
+                msg: "job `${job.job_name}`: scrape_timeout (${job.scrape_timeout_ms}ms) must not exceed scrape_interval (${job.scrape_interval_ms}ms)"
+            }
+        }
+        if job.scheme != "http" && job.scheme != "https" {
+            fail ConfigError { msg: "job `${job.job_name}`: scheme must be `http` or `https`, got `${job.scheme}`" }
+        }
+        if !job.bearer_token.is_empty() && !job.bearer_token_file.is_empty() {
+            fail ConfigError { msg: "job `${job.job_name}`: bearer_token and bearer_token_file are mutually exclusive" }
+        }
+        if job.basic_auth is .Some(ba) {
+            if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: basic_auth password and password_file are mutually exclusive" }
+            }
+            if !job.bearer_token.is_empty() || !job.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: basic_auth and bearer_token are mutually exclusive" }
+            }
+        }
+        validate_tls_config(job.tls_config, job.job_name)?
+
+        // Validate file_sd_configs
+        let fi: u64 = 0u64
+        while fi < job.file_sd_configs.len() {
+            let fsd: FileSdConfig = job.file_sd_configs[fi]
+            if fsd.files.is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: file_sd_configs[$fi].files must not be empty" }
+            }
+            if fsd.refresh_interval_ms == 0u64 {
+                fail ConfigError { msg: "job `${job.job_name}`: file_sd_configs[$fi].refresh_interval must be > 0" }
+            }
+            let fp_i: u64 = 0u64
+            while fp_i < fsd.files.len() {
+                if fsd.files[fp_i].trim().is_empty() {
+                    fail ConfigError { msg: "job `${job.job_name}`: file_sd_configs[$fi].files[$fp_i] must not be empty" }
+                }
+                fp_i += 1u64
+            }
+            fi += 1u64
+        }
+
+        // Validate http_sd_configs
+        let hi: u64 = 0u64
+        while hi < job.http_sd_configs.len() {
+            let hsd: HttpSdConfig = job.http_sd_configs[hi]
+            if hsd.url.trim().is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi].url must not be empty" }
+            }
+            if !(hsd.url.starts_with("http://") || hsd.url.starts_with("https://")) {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi].url must start with http:// or https://" }
+            }
+            let scheme_end: u64 = if hsd.url.starts_with("https://") { 8u64 } else { 7u64 }
+            if authority_has_userinfo(hsd.url, scheme_end) {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi].url must not contain embedded credentials" }
+            }
+            if hsd.refresh_interval_ms == 0u64 {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi].refresh_interval must be > 0" }
+            }
+            if hsd.timeout_ms == 0u64 {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi].timeout must be > 0" }
+            }
+            if !hsd.bearer_token.is_empty() && !hsd.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi]: bearer_token and bearer_token_file are mutually exclusive" }
+            }
+            if hsd.basic_auth is .Some(ba) {
+                if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                    fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi]: basic_auth password and password_file are mutually exclusive" }
+                }
+                if !hsd.bearer_token.is_empty() || !hsd.bearer_token_file.is_empty() {
+                    fail ConfigError { msg: "job `${job.job_name}`: http_sd_configs[$hi]: basic_auth and bearer_token are mutually exclusive" }
+                }
+            }
+            validate_tls_config(hsd.tls_config, "${job.job_name}.http_sd_configs[$hi]")?
+            hi += 1u64
+        }
+
+        // Validate kubernetes_sd_configs
+        let ki: u64 = 0u64
+        while ki < job.kubernetes_sd_configs.len() {
+            let ksd: K8sSdConfig = job.kubernetes_sd_configs[ki]
+            if !ksd.api_server.is_empty() {
+                if !(ksd.api_server.starts_with("http://") || ksd.api_server.starts_with("https://")) {
+                    fail ConfigError { msg: "job `${job.job_name}`: kubernetes_sd_configs[$ki].api_server must start with http:// or https://" }
+                }
+                let kse: u64 = if ksd.api_server.starts_with("https://") { 8u64 } else { 7u64 }
+                if authority_has_userinfo(ksd.api_server, kse) {
+                    fail ConfigError { msg: "job `${job.job_name}`: kubernetes_sd_configs[$ki].api_server must not contain embedded credentials" }
+                }
+            }
+            if !ksd.bearer_token.is_empty() && !ksd.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "job `${job.job_name}`: kubernetes_sd_configs[$ki]: bearer_token and bearer_token_file are mutually exclusive" }
+            }
+            if ksd.watch_timeout_secs == 0u64 {
+                fail ConfigError { msg: "job `${job.job_name}`: kubernetes_sd_configs[$ki].watch_timeout_secs must be > 0" }
+            }
+            if ksd.resync_interval_ms == 0u64 {
+                fail ConfigError { msg: "job `${job.job_name}`: kubernetes_sd_configs[$ki].resync_interval must be > 0" }
+            }
+            validate_tls_config(ksd.tls_config, "${job.job_name}.kubernetes_sd_configs[$ki]")?
+            ki += 1u64
+        }
+
+        // Validate relabel_configs & metric_relabel_configs
+        validate_relabel_list(job.relabel_configs.view_of(), "${job.job_name}.relabel_configs")?
+        validate_relabel_list(job.metric_relabel_configs.view_of(), "${job.job_name}.metric_relabel_configs")?
+        ji += 1u64
+    }
+    validate_sharding_config(cfg.sharding)?
+    validate_remote_write_configs(cfg.remote_write.view_of(), cfg.sink)?
+}
+
+/// Validates all configured Remote Write 2.0 destinations, enforcing URL safety,
+/// fail-closed TLS, auth mutual exclusion, bounded queue/worker limits, and unique names.
+pub fn validate_remote_write_configs(dests: [RemoteWriteDestConfig], primary_sink: str) fails { ConfigError } {
+    let seen_names: Vec<str> = []
+    if !std.text.eq_ignore_ascii_case(primary_sink, "none") {
+        seen_names.push(primary_sink.clone())
+    }
+    let i: u64 = 0u64
+    while i < dests.len() {
+        let rw: RemoteWriteDestConfig = dests[i]
+        let eff_name: str = rw.effective_name(i)
+        let si: u64 = 0u64
+        while si < seen_names.len() {
+            if std.text.eq_ignore_ascii_case(seen_names[si], eff_name) {
+                fail ConfigError { msg: "remote_write[$i]: duplicate destination name `$eff_name`" }
+            }
+            si += 1u64
+        }
+        seen_names.push(eff_name.clone())
+
+        if rw.url.trim().is_empty() {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must not be empty" }
+        }
+        if !(rw.url.starts_with("http://") || rw.url.starts_with("https://")) {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must start with http:// or https://" }
+        }
+        let se: u64 = if rw.url.starts_with("https://") { 8u64 } else { 7u64 }
+        if authority_has_userinfo(rw.url, se) {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must not contain embedded credentials" }
+        }
+        if rw.timeout_ms == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): timeout must be > 0" }
+        }
+        if rw.queue_size == 0u64 || rw.queue_size > MAX_QUEUE_SIZE_LIMIT {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): queue_size must be between 1 and $MAX_QUEUE_SIZE_LIMIT" }
+        }
+        if rw.workers == 0u64 || rw.workers > MAX_WORKERS_LIMIT {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): workers must be between 1 and $MAX_WORKERS_LIMIT" }
+        }
+        if rw.batch_max_rows == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): batch_max_rows must be >= 1" }
+        }
+        if rw.batch_max_bytes == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): batch_max_bytes must be >= 1" }
+        }
+        if rw.retry_max_attempts == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): retry_max_attempts must be >= 1" }
+        }
+        if !rw.bearer_token.is_empty() && !rw.bearer_token_file.is_empty() {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): bearer_token and bearer_token_file are mutually exclusive" }
+        }
+        if rw.basic_auth is .Some(ba) {
+            if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                fail ConfigError { msg: "remote_write[$i] (`$eff_name`): basic_auth password and password_file are mutually exclusive" }
+            }
+            if !rw.bearer_token.is_empty() || !rw.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "remote_write[$i] (`$eff_name`): basic_auth and bearer_token are mutually exclusive" }
+            }
+        }
+        validate_tls_config(rw.tls_config, "remote_write[$i]")?
+        i += 1u64
+    }
+}
+
+priv fn is_valid_prom_ext_label_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("__") {
+        return false
+    }
+    let raw: [u8] = name
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        let is_alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        let is_digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !is_alpha { return false }
+        } else {
+            if !is_alpha && !is_digit { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates horizontal sharding, Target Allocator, and HA replica identity settings.
+pub fn validate_sharding_config(s: ShardingConfig) fails { ConfigError } {
+    if !s.replica_id.is_empty() && s.replica_label != "__replica__" && !is_valid_prom_ext_label_name(s.replica_label) {
+        fail ConfigError { msg: "sharding.replica_label `${s.replica_label}` is not a valid Prometheus label name" }
+    }
+    if !s.cluster.is_empty() && !is_valid_prom_ext_label_name(s.cluster_label) {
+        fail ConfigError { msg: "sharding.cluster_label `${s.cluster_label}` is not a valid Prometheus label name" }
+    }
+    let ei: u64 = 0u64
+    while ei < s.external_labels.len() {
+        let (ek, _): (str, str) = s.external_labels[ei]
+        if !is_valid_prom_ext_label_name(ek) {
+            fail ConfigError { msg: "sharding.external_labels key `$ek` is not a valid Prometheus label name" }
+        }
+        ei += 1u64
+    }
+    match s.mode {
+        ShardingMode.None => {},
+        ShardingMode.Hash => {
+            if s.total_shards == 0u64 || s.total_shards > 4_096u64 {
+                fail ConfigError { msg: "sharding.total_shards must be between 1 and 4096" }
+            }
+            if s.shard_id >= s.total_shards {
+                fail ConfigError { msg: "sharding.shard_id (${s.shard_id}) must be < total_shards (${s.total_shards})" }
+            }
+        },
+        ShardingMode.TargetAllocator => {
+            if s.target_allocator_url.trim().is_empty() {
+                fail ConfigError { msg: "sharding.target_allocator_url is required when mode is target_allocator" }
+            }
+            if !(s.target_allocator_url.starts_with("http://") || s.target_allocator_url.starts_with("https://")) {
+                fail ConfigError { msg: "sharding.target_allocator_url must start with http:// or https://" }
+            }
+            let se: u64 = if s.target_allocator_url.starts_with("https://") { 8u64 } else { 7u64 }
+            if authority_has_userinfo(s.target_allocator_url, se) {
+                fail ConfigError { msg: "sharding.target_allocator_url must not contain embedded credentials" }
+            }
+            if s.collector_id.trim().is_empty() {
+                fail ConfigError { msg: "sharding.collector_id is required when mode is target_allocator" }
+            }
+            if s.refresh_interval_ms == 0u64 {
+                fail ConfigError { msg: "sharding.refresh_interval must be > 0" }
+            }
+            if s.timeout_ms == 0u64 {
+                fail ConfigError { msg: "sharding.timeout must be > 0" }
+            }
+            if !s.bearer_token.is_empty() && !s.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "sharding: bearer_token and bearer_token_file are mutually exclusive" }
+            }
+            if s.basic_auth is .Some(ba) {
+                if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                    fail ConfigError { msg: "sharding: basic_auth password and password_file are mutually exclusive" }
+                }
+                if !s.bearer_token.is_empty() || !s.bearer_token_file.is_empty() {
+                    fail ConfigError { msg: "sharding: basic_auth and bearer_token are mutually exclusive" }
+                }
+            }
+            validate_tls_config(s.tls_config, "sharding")?
+        },
+    }
+}
+
+priv fn validate_relabel_list(rules: [RelabelConfig], ctx_name: str) fails { ConfigError } {
+    let i: u64 = 0u64
+    while i < rules.len() {
+        let r: RelabelConfig = rules[i]
+        match r.action {
+            RelabelAction.HashMod => {
+                if r.modulus == 0u64 {
+                    fail ConfigError { msg: "$ctx_name[$i]: hashmod requires modulus > 0" }
+                }
+                if r.target_label.is_empty() {
+                    fail ConfigError { msg: "$ctx_name[$i]: hashmod requires target_label" }
+                }
+            },
+            RelabelAction.Replace | RelabelAction.Lowercase | RelabelAction.Uppercase => {
+                if r.target_label.is_empty() {
+                    fail ConfigError { msg: "$ctx_name[$i]: action requires target_label" }
+                }
+            },
+            RelabelAction.KeepEqual | RelabelAction.DropEqual => {
+                if r.target_label.is_empty() {
+                    fail ConfigError { msg: "$ctx_name[$i]: keepequal/dropequal requires target_label" }
+                }
+            },
+            _ => {},
+        }
+        i += 1u64
+    }
+}
+
+/// Expands all `static_configs` in `cfg` into concrete `ScrapeTarget` entries.
+pub fn expand_static_targets(cfg: ScraperConfig) -> Vec<ScrapeTarget> fails { ConfigError } {
+    validate_scraper_config(cfg)?
+    let out: Vec<ScrapeTarget> = []
+    let ji: u64 = 0u64
+    while ji < cfg.scrape_configs.len() {
+        let job: ScrapeJobConfig = cfg.scrape_configs[ji]
+        let path: str = if job.metrics_path.is_empty() {
+            "/metrics"
+        } else if std.text.byte(job.metrics_path, 0u64) == 47u8 {
+            job.metrics_path.clone()
+        } else {
+            "/${job.metrics_path}"
+        }
+
+        let gi: u64 = 0u64
+        while gi < job.static_configs.len() {
+            let group: StaticTargetGroup = job.static_configs[gi]
+            let ti: u64 = 0u64
+            while ti < group.targets.len() {
+                let addr: str = group.targets[ti].trim()
+                if addr.is_empty() {
+                    fail ConfigError { msg: "job `${job.job_name}`: empty static target address" }
+                }
+                let url: str = build_target_url(job.scheme, addr, path)?
+                let parsed_url: http.Url = match (try http.parse_url(url)) {
+                    .Ok(u) => u,
+                    .Err(_) => fail ConfigError {
+                        msg: "job `${job.job_name}`: invalid static target URL `${redact_url_for_display(url)}`"
+                    },
+                }
+                if !job.tls_config.server_name.is_empty() && !std.text.eq_ignore_ascii_case(job.tls_config.server_name, parsed_url.host) {
+                    fail ConfigError {
+                        msg: "job `${job.job_name}`: tls_config.server_name `${job.tls_config.server_name}` does not match target host `${parsed_url.host}` (Blood 0.0.28 http.Client does not support SNI override)"
+                    }
+                }
+                let labels: Vec<(str, str)> = []
+                let has_job: bool = false
+                let has_instance: bool = false
+                let li: u64 = 0u64
+                while li < group.labels.len() {
+                    let (lk, lv): (str, str) = group.labels[li]
+                    if lk == "job" { has_job = true }
+                    if lk == "instance" { has_instance = true }
+                    labels.push((lk.clone(), lv.clone()))
+                    li += 1u64
+                }
+                let instance_val: str = redact_url_for_display(addr)
+                if !has_job {
+                    labels.push(("job", job.job_name.clone()))
+                }
+                if !has_instance {
+                    labels.push(("instance", instance_val.clone()))
+                }
+                let body_limit: u64 = if job.body_size_limit == 0u64 {
+                    DEFAULT_BODY_SIZE_LIMIT
+                } else {
+                    job.body_size_limit
+                }
+                out.push(ScrapeTarget {
+                    job_name: job.job_name.clone()
+                    instance: instance_val
+                    url: url
+                    labels: labels
+                    scrape_interval_ms: job.scrape_interval_ms
+                    scrape_timeout_ms: job.scrape_timeout_ms
+                    honor_labels: job.honor_labels
+                    honor_timestamps: job.honor_timestamps
+                    body_size_limit: body_limit
+                    sample_limit: job.sample_limit
+                    include_untyped_as_gauge: job.include_untyped_as_gauge
+                    compression: job.compression
+                    bearer_token: job.bearer_token.clone()
+                    bearer_token_file: job.bearer_token_file.clone()
+                    basic_auth: job.basic_auth.clone()
+                    tls_config: job.tls_config.clone()
+                    allow_private_ips: job.allow_private_ips
+                    metric_relabel_configs: job.metric_relabel_configs.clone()
+                })
+                ti += 1u64
+            }
+            gi += 1u64
+        }
+        ji += 1u64
+    }
+    out
+}
+
+priv fn str_sub(s: str, start: u64, end: u64) -> str {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(std.u64.saturating_sub(end, start))
+    let i: u64 = start
+    while i < end && i < raw.len {
+        out.push(raw[i])
+        i += 1u64
+    }
+    match (try std.text.from_utf8(out)) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+}
+
+/// Checks whether the authority portion of a target address/URL contains embedded userinfo (`@`).
+priv fn authority_has_userinfo(s: str, start: u64) -> bool {
+    let raw: [u8] = s
+    let i: u64 = start
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        if b == 64u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Builds a scrape URL from `scheme`, `target_addr` (host:port or full http(s):// URL), and `path`.
+/// Rejects embedded credentials (`user:pass@host`) without echoing the secret URL.
+pub fn build_target_url(scheme: str, target_addr: str, path: str) -> str fails { ConfigError } {
+    if target_addr.starts_with("http://") || target_addr.starts_with("https://") {
+        let scheme_end: u64 = if target_addr.starts_with("https://") { 8u64 } else { 7u64 }
+        if authority_has_userinfo(target_addr, scheme_end) {
+            fail ConfigError { msg: "target URL must not contain embedded credentials (use basic_auth or bearer_token instead)" }
+        }
+        let rest: str = str_sub(target_addr, scheme_end, target_addr.len())
+        if rest.is_empty() {
+            fail ConfigError { msg: "invalid target URL: missing host" }
+        }
+        let has_slash: bool = match (try std.text.find(rest, "/")) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if has_slash {
+            return target_addr.clone()
+        }
+        return "${target_addr}${path}"
+    }
+    if authority_has_userinfo(target_addr, 0u64) {
+        fail ConfigError { msg: "target address must not contain embedded credentials (use basic_auth or bearer_token instead)" }
+    }
+    "${scheme}://${target_addr}${path}"
+}
+
+/// Parses a Prometheus-style duration string (e.g. `15s`, `500ms`, `1m30s`, `2h`, `1d`) into milliseconds.
+pub fn parse_duration_ms(raw: str) -> u64 fails { ConfigError } {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        fail ConfigError { msg: "empty duration string" }
+    }
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    let total_ms: u64 = 0u64
+    let parsed_any: bool = false
+    while i < bytes.len {
+        let num_start: u64 = i
+        while i < bytes.len && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+            i += 1u64
+        }
+        if i == num_start {
+            fail ConfigError { msg: "invalid duration `$raw`: expected digits" }
+        }
+        let num_str: str = str_sub(s, num_start, i)
+        let n_opt: Option<u64> = try std.text.parse_u64(num_str)
+        let .Some(n) = n_opt else {
+            fail ConfigError { msg: "invalid duration number in `$raw`" }
+        }
+        let unit_start: u64 = i
+        while i < bytes.len && !(bytes[i] >= 48u8 && bytes[i] <= 57u8) {
+            i += 1u64
+        }
+        let unit: str = str_sub(s, unit_start, i)
+        let mult: u64 = if unit == "ms" {
+            1u64
+        } else if unit == "s" {
+            1_000u64
+        } else if unit == "m" {
+            60_000u64
+        } else if unit == "h" {
+            3_600_000u64
+        } else if unit == "d" {
+            86_400_000u64
+        } else if unit == "w" {
+            604_800_000u64
+        } else {
+            fail ConfigError { msg: "invalid duration unit `$unit` in `$raw` (supported: ms, s, m, h, d, w)" }
+        }
+        let part: u64 = std.u64.saturating_mul(n, mult)
+        total_ms = std.u64.saturating_add(total_ms, part)
+        parsed_any = true
+    }
+    if !parsed_any {
+        fail ConfigError { msg: "invalid duration `$raw`" }
+    }
+    total_ms
+}
+
+/// Parses a byte size string (e.g. `32MiB`, `10MB`, `1048576`, `64KB`, `1GB`) into bytes.
+pub fn parse_size_bytes(raw: str) -> u64 fails { ConfigError } {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        fail ConfigError { msg: "empty size string" }
+    }
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    while i < bytes.len && bytes[i] >= 48u8 && bytes[i] <= 57u8 {
+        i += 1u64
+    }
+    if i == 0u64 {
+        fail ConfigError { msg: "invalid byte size `$raw`" }
+    }
+    let num_str: str = str_sub(s, 0u64, i)
+    let n_opt: Option<u64> = try std.text.parse_u64(num_str)
+    let .Some(n) = n_opt else {
+        fail ConfigError { msg: "invalid byte size number `$raw`" }
+    }
+    let unit: str = str_sub(s, i, bytes.len).trim()
+    let mult: u64 = if unit.is_empty() || std.text.eq_ignore_ascii_case(unit, "b") {
+        1u64
+    } else if std.text.eq_ignore_ascii_case(unit, "kb") || std.text.eq_ignore_ascii_case(unit, "k") {
+        1_000u64
+    } else if std.text.eq_ignore_ascii_case(unit, "kib") {
+        1_024u64
+    } else if std.text.eq_ignore_ascii_case(unit, "mb") || std.text.eq_ignore_ascii_case(unit, "m") {
+        1_000_000u64
+    } else if std.text.eq_ignore_ascii_case(unit, "mib") {
+        1_048_576u64
+    } else if std.text.eq_ignore_ascii_case(unit, "gb") || std.text.eq_ignore_ascii_case(unit, "g") {
+        1_000_000_000u64
+    } else if std.text.eq_ignore_ascii_case(unit, "gib") {
+        1_073_741_824u64
+    } else {
+        fail ConfigError { msg: "invalid byte size unit `$unit` in `$raw`" }
+    }
+    std.u64.saturating_mul(n, mult)
+}
+
+/// Linearly managed Prometheus metric registry for `bloodstream-scraper` self-observability.
+pub struct ScraperMetrics {
+    priv registry: metrics.Registry
+    priv targets_active: metrics.Gauge
+    priv in_flight: metrics.Gauge
+    priv attempts_total: metrics.CounterVec
+    priv failures_total: metrics.CounterVec
+    priv duration_seconds: metrics.HistogramVec
+    priv samples_scraped_total: metrics.CounterVec
+    priv samples_emitted_total: metrics.CounterVec
+    priv unsupported_metrics_total: metrics.CounterVec
+    priv bytes_wire_total: metrics.CounterVec
+    priv bytes_decoded_total: metrics.CounterVec
+    priv counter_resets_total: metrics.CounterVec
+    priv stale_markers_total: metrics.CounterVec
+    priv incomplete_families_total: metrics.CounterVec
+    priv exemplars_seen_total: metrics.CounterVec
+}
+
+priv fn build_scraper_metrics() -> ScraperMetrics fails { metrics.Error } {
+    let reg: metrics.Registry = metrics.Registry.new()
+    errdefer reg.close()
+    let targets_active: metrics.Gauge = reg.gauge(
+        "bloodstream_scrape_targets_active",
+        "Current number of configured active scrape targets",
+    )?
+    errdefer targets_active.close()
+    let in_flight: metrics.Gauge = reg.gauge(
+        "bloodstream_scrape_in_flight",
+        "Number of scrapes currently executing",
+    )?
+    errdefer in_flight.close()
+    let attempts_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_attempts_total",
+        "Total scrape attempts by job and status",
+        ["job", "status"],
+    )?
+    errdefer attempts_total.close()
+    let failures_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_failures_total",
+        "Total failed scrapes by job and failure reason",
+        ["job", "reason"],
+    )?
+    errdefer failures_total.close()
+    let duration_seconds: metrics.HistogramVec = reg.histogram_vec(
+        "bloodstream_scrape_duration_seconds",
+        "End-to-end scrape duration in seconds",
+        ["job"],
+        [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0],
+    )?
+    errdefer duration_seconds.close()
+    let samples_scraped_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_samples_scraped_total",
+        "Total valid samples parsed from scrape targets before filtering",
+        ["job"],
+    )?
+    errdefer samples_scraped_total.close()
+    let samples_emitted_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_samples_emitted_total",
+        "Total samples emitted into downstream batches",
+        ["job"],
+    )?
+    errdefer samples_emitted_total.close()
+    let unsupported_metrics_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_unsupported_metrics_total",
+        "Total scraped samples skipped due to unsupported metric type",
+        ["type"],
+    )?
+    errdefer unsupported_metrics_total.close()
+    let bytes_wire_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_bytes_wire_total",
+        "Total HTTP response body bytes read on the wire",
+        ["job"],
+    )?
+    errdefer bytes_wire_total.close()
+    let bytes_decoded_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_bytes_decoded_total",
+        "Total decompressed scrape body bytes parsed",
+        ["job"],
+    )?
+    errdefer bytes_decoded_total.close()
+    let counter_resets_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_counter_resets_total",
+        "Total cumulative counter/histogram/summary resets detected during scrapes",
+        ["job"],
+    )?
+    errdefer counter_resets_total.close()
+    let stale_markers_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_stale_markers_total",
+        "Total staleness marker rows emitted for disappeared series or down targets",
+        ["job"],
+    )?
+    errdefer stale_markers_total.close()
+    let incomplete_families_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_incomplete_families_total",
+        "Total incomplete classic histogram or summary families encountered during scrapes",
+        ["job"],
+    )?
+    errdefer incomplete_families_total.close()
+    let exemplars_seen_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_exemplars_seen_total",
+        "Total OpenMetrics exemplars seen during scrapes",
+        ["job"],
+    )?
+    errdefer exemplars_seen_total.close()
+    ScraperMetrics {
+        registry: move reg
+        targets_active: move targets_active
+        in_flight: move in_flight
+        attempts_total: move attempts_total
+        failures_total: move failures_total
+        duration_seconds: move duration_seconds
+        samples_scraped_total: move samples_scraped_total
+        samples_emitted_total: move samples_emitted_total
+        unsupported_metrics_total: move unsupported_metrics_total
+        bytes_wire_total: move bytes_wire_total
+        bytes_decoded_total: move bytes_decoded_total
+        counter_resets_total: move counter_resets_total
+        stale_markers_total: move stale_markers_total
+        incomplete_families_total: move incomplete_families_total
+        exemplars_seen_total: move exemplars_seen_total
+    }
+}
+
+pub fn ScraperMetrics.new() -> ScraperMetrics {
+    let built: Result<ScraperMetrics, metrics.Error> = try build_scraper_metrics()
+    match move built {
+        .Ok(m) => move m,
+        .Err(_) => {
+            assert false
+            ScraperMetrics.new()
+        },
+    }
+}
+
+pub fn ScraperMetrics.share(m: ScraperMetrics) -> ScraperMetrics {
+    ScraperMetrics {
+        registry: m.registry.share()
+        targets_active: m.targets_active.share()
+        in_flight: m.in_flight.share()
+        attempts_total: m.attempts_total.share()
+        failures_total: m.failures_total.share()
+        duration_seconds: m.duration_seconds.share()
+        samples_scraped_total: m.samples_scraped_total.share()
+        samples_emitted_total: m.samples_emitted_total.share()
+        unsupported_metrics_total: m.unsupported_metrics_total.share()
+        bytes_wire_total: m.bytes_wire_total.share()
+        bytes_decoded_total: m.bytes_decoded_total.share()
+        counter_resets_total: m.counter_resets_total.share()
+        stale_markers_total: m.stale_markers_total.share()
+        incomplete_families_total: m.incomplete_families_total.share()
+        exemplars_seen_total: m.exemplars_seen_total.share()
+    }
+}
+
+pub fn ScraperMetrics.close(move m: ScraperMetrics) {
+    let ScraperMetrics {
+        registry,
+        targets_active,
+        in_flight,
+        attempts_total,
+        failures_total,
+        duration_seconds,
+        samples_scraped_total,
+        samples_emitted_total,
+        unsupported_metrics_total,
+        bytes_wire_total,
+        bytes_decoded_total,
+        counter_resets_total,
+        stale_markers_total,
+        incomplete_families_total,
+        exemplars_seen_total,
+    } = move m
+    targets_active.close()
+    in_flight.close()
+    attempts_total.close()
+    failures_total.close()
+    duration_seconds.close()
+    samples_scraped_total.close()
+    samples_emitted_total.close()
+    unsupported_metrics_total.close()
+    bytes_wire_total.close()
+    bytes_decoded_total.close()
+    counter_resets_total.close()
+    stale_markers_total.close()
+    incomplete_families_total.close()
+    exemplars_seen_total.close()
+    registry.close()
+}
+
+pub fn ScraperMetrics.set_targets_active(m: ScraperMetrics, count: u64) {
+    m.targets_active.set(count.to_i64())
+}
+
+pub fn ScraperMetrics.inc_in_flight(m: ScraperMetrics) {
+    m.in_flight.inc()
+}
+
+pub fn ScraperMetrics.dec_in_flight(m: ScraperMetrics) {
+    m.in_flight.dec()
+}
+
+pub fn ScraperMetrics.record_success(m: ScraperMetrics, job: str, duration_sec: f64, stats: ScrapeStats) {
+    let _ = m.attempts_total.add([job.clone(), "ok"], 1u64) ?? ()
+    let _ = m.duration_seconds.observe([job.clone()], duration_sec) ?? ()
+    if stats.samples_scraped > 0u64 {
+        let _ = m.samples_scraped_total.add([job.clone()], stats.samples_scraped) ?? ()
+    }
+    if stats.samples_emitted > 0u64 {
+        let _ = m.samples_emitted_total.add([job.clone()], stats.samples_emitted) ?? ()
+    }
+    if stats.wire_bytes > 0u64 {
+        let _ = m.bytes_wire_total.add([job.clone()], stats.wire_bytes) ?? ()
+    }
+    if stats.decoded_bytes > 0u64 {
+        let _ = m.bytes_decoded_total.add([job.clone()], stats.decoded_bytes) ?? ()
+    }
+    if stats.unsupported_counter > 0u64 {
+        let _ = m.unsupported_metrics_total.add(["counter"], stats.unsupported_counter) ?? ()
+    }
+    if stats.unsupported_histogram > 0u64 {
+        let _ = m.unsupported_metrics_total.add(["histogram"], stats.unsupported_histogram) ?? ()
+    }
+    if stats.unsupported_summary > 0u64 {
+        let _ = m.unsupported_metrics_total.add(["summary"], stats.unsupported_summary) ?? ()
+    }
+    if stats.unsupported_untyped > 0u64 {
+        let _ = m.unsupported_metrics_total.add(["untyped"], stats.unsupported_untyped) ?? ()
+    }
+    if stats.unsupported_other > 0u64 {
+        let _ = m.unsupported_metrics_total.add(["other"], stats.unsupported_other) ?? ()
+    }
+    if stats.counter_resets > 0u64 {
+        let _ = m.counter_resets_total.add([job.clone()], stats.counter_resets) ?? ()
+    }
+    if stats.stale_markers > 0u64 {
+        let _ = m.stale_markers_total.add([job.clone()], stats.stale_markers) ?? ()
+    }
+    if stats.incomplete_families > 0u64 {
+        let _ = m.incomplete_families_total.add([job.clone()], stats.incomplete_families) ?? ()
+    }
+    if stats.exemplars_seen > 0u64 {
+        let _ = m.exemplars_seen_total.add([job.clone()], stats.exemplars_seen) ?? ()
+    }
+}
+
+pub fn ScraperMetrics.record_failure(m: ScraperMetrics, job: str, kind: ScrapeErrorKind, duration_sec: f64) {
+    let _ = m.attempts_total.add([job.clone(), "error"], 1u64) ?? ()
+    let _ = m.failures_total.add([job.clone(), kind.reason_label()], 1u64) ?? ()
+    let _ = m.duration_seconds.observe([job.clone()], duration_sec) ?? ()
+}
+
+pub fn ScraperMetrics.record_stale_markers(m: ScraperMetrics, job: str, count: u64) {
+    if count > 0u64 {
+        let _ = m.stale_markers_total.add([job.clone()], count) ?? ()
+    }
+}
+
+pub fn ScraperMetrics.export_prometheus(m: ScraperMetrics) -> str {
+    m.registry.export_prometheus()
+}

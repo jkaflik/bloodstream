@@ -1,0 +1,984 @@
+/// Dynamic target pool reconciliation, deterministic phase scheduling, target churn,
+/// and stale series removal across multi-job, multi-source service discovery feeds.
+namespace bs_scrape
+
+priv const MGR_NS_PER_MS: u64 = 1_000_000u64
+priv const MGR_MAX_PENDING_STALE_BATCHES: u64 = 64u64
+
+/// Owned scrape work item handed from `TargetPoolManager.dispatch_due` to a worker.
+///
+/// Carries `job_idx` instead of a cloned `CompiledRelabelSet` so workers can index a
+/// shared read-only `[CompiledRelabelSet]` slice without cloning compiled regexes.
+pub struct DispatchedScrape {
+    pub target_id: u64
+    pub job_idx: u64
+    pub target: ScrapeTarget
+    pub state: TargetScrapeState
+}
+
+/// Summary and emitted staleness batch produced by reconciling a job's targets.
+pub struct ReconcileResult {
+    pub added: u64
+    pub kept: u64
+    pub removed: u64
+    pub pending_removed: u64
+    pub dropped_by_relabel: u64
+    pub invalid_targets: u64
+    pub limit_exceeded: bool
+    pub errors: Vec<str>
+    pub stale_markers: u64
+    pub stale_batch: bs_core.TypedMetricBatch
+}
+
+priv struct MgrEntry {
+    id: u64
+    job_idx: u64
+    job_name: str
+    key: str
+    target: ScrapeTarget
+    next_due_ns: u64
+    interval_ns: u64
+    in_flight: bool
+    pending_removal: bool
+    has_scraped: bool
+    last_scrape_wall_ns: i64
+    state: TargetScrapeState
+    status: TargetStatus
+}
+
+@derive(Copy, Eq, Show)
+priv struct MgrDueCandidate {
+    next_due_ns: u64
+    target_id: u64
+    idx: u64
+}
+
+/// Dynamic target pool manager handling multi-job, multi-source SD merging, target
+/// churn, monotonic target IDs, bounded concurrent dispatch, and staleness emission.
+pub struct TargetPoolManager {
+    priv max_concurrent: u64
+    priv active_in_flight: u64
+    priv next_target_id: u64
+    priv entries: Vec<MgrEntry>
+    priv key_to_idx: Map<str, u64>
+    priv id_to_idx: Map<u64, u64>
+    priv job_sources: Vec<Map<str, Vec<DiscoveredGroup>>>
+    priv job_dropped: Vec<u64>
+    priv pending_stale_batches: Vec<bs_core.TypedMetricBatch>
+}
+
+priv fn mgr_effective_sample_limit(t: ScrapeTarget) -> u64 {
+    if t.sample_limit == 0u64 {
+        DEFAULT_SAMPLE_LIMIT
+    } else {
+        t.sample_limit
+    }
+}
+
+priv fn mgr_clone_pairs(pairs: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (k, v): (str, str) = pairs[i]
+        out.push((k.clone(), v.clone()))
+        i += 1u64
+    }
+    out
+}
+
+priv fn mgr_clone_target(t: ScrapeTarget) -> ScrapeTarget {
+    let basic_auth: Option<BasicAuthConfig> = match t.basic_auth {
+        .Some(ba) => .Some(BasicAuthConfig {
+            username: ba.username.clone()
+            password: ba.password.clone()
+            password_file: ba.password_file.clone()
+        }),
+        .None => .None,
+    }
+    let tls: TlsClientConfig = TlsClientConfig {
+        ca_file: t.tls_config.ca_file.clone()
+        cert_file: t.tls_config.cert_file.clone()
+        key_file: t.tls_config.key_file.clone()
+        server_name: t.tls_config.server_name.clone()
+        insecure_skip_verify: t.tls_config.insecure_skip_verify
+    }
+    let mrc: Vec<RelabelConfig> = Vec.with_capacity(t.metric_relabel_configs.len())
+    let i: u64 = 0u64
+    while i < t.metric_relabel_configs.len() {
+        let r: RelabelConfig = t.metric_relabel_configs[i]
+        let src: Vec<str> = Vec.with_capacity(r.source_labels.len())
+        let si: u64 = 0u64
+        while si < r.source_labels.len() {
+            src.push(r.source_labels[si].clone())
+            si += 1u64
+        }
+        mrc.push(RelabelConfig {
+            source_labels: src
+            separator: r.separator.clone()
+            target_label: r.target_label.clone()
+            regex: r.regex.clone()
+            modulus: r.modulus
+            replacement: r.replacement.clone()
+            action: r.action
+        })
+        i += 1u64
+    }
+    ScrapeTarget {
+        job_name: t.job_name.clone()
+        instance: t.instance.clone()
+        url: t.url.clone()
+        labels: mgr_clone_pairs(t.labels.view_of())
+        scrape_interval_ms: t.scrape_interval_ms
+        scrape_timeout_ms: t.scrape_timeout_ms
+        honor_labels: t.honor_labels
+        honor_timestamps: t.honor_timestamps
+        body_size_limit: t.body_size_limit
+        sample_limit: t.sample_limit
+        include_untyped_as_gauge: t.include_untyped_as_gauge
+        compression: t.compression
+        bearer_token: t.bearer_token.clone()
+        bearer_token_file: t.bearer_token_file.clone()
+        basic_auth: basic_auth
+        tls_config: tls
+        allow_private_ips: t.allow_private_ips
+        metric_relabel_configs: mrc
+    }
+}
+
+priv fn mgr_clone_status(st: TargetStatus) -> TargetStatus {
+    TargetStatus {
+        job_name: st.job_name.clone()
+        instance: st.instance.clone()
+        url: st.url.clone()
+        health: st.health
+        last_scrape_unix_ns: st.last_scrape_unix_ns
+        last_duration_sec: st.last_duration_sec
+        last_samples_scraped: st.last_samples_scraped
+        last_samples_emitted: st.last_samples_emitted
+        last_unsupported_samples: st.last_unsupported_samples
+        last_error: st.last_error.clone()
+    }
+}
+
+priv fn mgr_clone_groups(groups: [DiscoveredGroup]) -> Vec<DiscoveredGroup> {
+    let out: Vec<DiscoveredGroup> = Vec.with_capacity(groups.len())
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let g: DiscoveredGroup = groups[i]
+        let targets: Vec<str> = Vec.with_capacity(g.targets.len())
+        let ti: u64 = 0u64
+        while ti < g.targets.len() {
+            targets.push(g.targets[ti].clone())
+            ti += 1u64
+        }
+        out.push(DiscoveredGroup {
+            source: g.source.clone()
+            targets: targets
+            labels: mgr_clone_pairs(g.labels.view_of())
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn mgr_sort_str_keys(mut keys: Vec<str>) {
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let cur: str = keys[i].clone()
+        let j: u64 = i
+        while j > 0u64 && keys[j - 1u64] > cur {
+            let prev: str = keys[j - 1u64].clone()
+            keys[j] = prev
+            j -= 1u64
+        }
+        keys[j] = cur
+        i += 1u64
+    }
+}
+
+priv fn mgr_ensure_job_slot(mut m: TargetPoolManager, job_idx: u64) {
+    let need: u64 = std.u64.saturating_add(job_idx, 1u64)
+    if m.job_sources.len() < need {
+        m.job_sources.reserve(need - m.job_sources.len())
+        while m.job_sources.len() < need {
+            m.job_sources.push(Map.new())
+        }
+    }
+    if m.job_dropped.len() < need {
+        m.job_dropped.reserve(need - m.job_dropped.len())
+        while m.job_dropped.len() < need {
+            m.job_dropped.push(0u64)
+        }
+    }
+}
+
+priv fn mgr_advance_past_now(next_due_ns: u64, interval_ns: u64, now_ns: u64) -> u64 {
+    if interval_ns == 0u64 {
+        return std.u64.saturating_add(now_ns, 1u64)
+    }
+    if next_due_ns > now_ns {
+        return next_due_ns
+    }
+    let behind: u64 = now_ns - next_due_ns
+    let steps_minus_one: u64 = behind / interval_ns
+    let after_prev: u64 = std.u64.saturating_add(
+        next_due_ns,
+        std.u64.saturating_mul(steps_minus_one, interval_ns),
+    )
+    std.u64.saturating_add(after_prev, interval_ns)
+}
+
+/// Swap-removes `m.entries[idx]` and updates `id_to_idx` (and `key_to_idx` when the
+/// displaced tail entry is active, never overwriting a re-added key with a pending entry).
+///
+/// Callers must remove the evicted entry's own key from `key_to_idx` before calling if
+/// that entry was active (`!pending_removal`).
+priv fn mgr_swap_remove_entry(mut m: TargetPoolManager, idx: u64) {
+    if idx >= m.entries.len() {
+        return
+    }
+    let evicted_id: u64 = m.entries[idx].id
+    let _ = m.id_to_idx.remove(evicted_id)
+    let _removed: MgrEntry = try {
+        m.entries.swap_remove(idx)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if idx < m.entries.len() {
+        let moved_id: u64 = m.entries[idx].id
+        std.Map.insert(mut m.id_to_idx, moved_id, idx)
+        if !m.entries[idx].pending_removal {
+            std.Map.insert(mut m.key_to_idx, m.entries[idx].key.clone(), idx)
+        }
+    }
+}
+
+priv fn mgr_push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    let val: f64 = if std.f64.is_finite(x) { x } else { 0.0f64 }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, val)
+    out.push_str(tmp)
+}
+
+priv fn mgr_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+priv fn mgr_scoped_key(job_idx: u64, t: ScrapeTarget) -> str {
+    "${job_idx}\x00${target_canonical_key(t)}"
+}
+
+priv fn mgr_monotonic_stale_ts(wall_ns: i64, last_scrape_wall_ns: i64) -> i64 {
+    if wall_ns > last_scrape_wall_ns {
+        wall_ns
+    } else if last_scrape_wall_ns < 9_223_372_036_854_775_807i64 {
+        last_scrape_wall_ns + 1i64
+    } else {
+        last_scrape_wall_ns
+    }
+}
+
+priv fn mgr_combine_job_groups(
+    sources: Map<str, Vec<DiscoveredGroup>>,
+    source_key: str,
+    override_groups: [DiscoveredGroup],
+) -> Vec<DiscoveredGroup> {
+    let keys: Vec<str> = sources.keys()
+    let has_key: bool = false
+    let ci: u64 = 0u64
+    while ci < keys.len() {
+        if keys[ci] == source_key {
+            has_key = true
+            break
+        }
+        ci += 1u64
+    }
+    if !has_key {
+        keys.push(source_key.clone())
+    }
+    mgr_sort_str_keys(mut keys)
+
+    let combined: Vec<DiscoveredGroup> = []
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let sk: str = keys[ki]
+        if sk == source_key {
+            let gi: u64 = 0u64
+            while gi < override_groups.len {
+                combined.push(override_groups[gi].clone())
+                gi += 1u64
+            }
+        } else {
+            match sources.get_cloned_str(sk) {
+                .Some(src_groups) => {
+                    let gi: u64 = 0u64
+                    while gi < src_groups.len() {
+                        combined.push(src_groups[gi].clone())
+                        gi += 1u64
+                    }
+                },
+                .None => (),
+            }
+        }
+        ki += 1u64
+    }
+    combined
+}
+
+priv fn mgr_build_pending_by_key(entries: [MgrEntry], job_idx: u64) -> Map<str, u64> {
+    let pending: Map<str, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < entries.len {
+        if entries[i].job_idx == job_idx && entries[i].pending_removal {
+            if !pending.contains_str(entries[i].key) {
+                std.Map.insert(mut pending, entries[i].key.clone(), i)
+            }
+        }
+        i += 1u64
+    }
+    pending
+}
+
+/// Creates a new `TargetPoolManager` pre-sized for `job_count` jobs and bounded to
+/// `max_concurrent` simultaneous in-flight scrapes.
+pub fn TargetPoolManager.new(job_count: u64, max_concurrent: u64) -> TargetPoolManager {
+    let job_sources: Vec<Map<str, Vec<DiscoveredGroup>>> = Vec.with_capacity(job_count)
+    let job_dropped: Vec<u64> = Vec.with_capacity(job_count)
+    let i: u64 = 0u64
+    while i < job_count {
+        job_sources.push(Map.new())
+        job_dropped.push(0u64)
+        i += 1u64
+    }
+    TargetPoolManager {
+        max_concurrent: max_concurrent
+        active_in_flight: 0u64
+        next_target_id: 1u64
+        entries: []
+        key_to_idx: Map.new()
+        id_to_idx: Map.new()
+        job_sources: job_sources
+        job_dropped: job_dropped
+        pending_stale_batches: []
+    }
+}
+
+/// Enqueues a removal staleness batch for later retry when the ingest queue is full.
+/// Returns `false` if the bounded retry queue (64 batches) is already full.
+pub fn TargetPoolManager.enqueue_stale_retry(
+    mut m: TargetPoolManager,
+    move batch: bs_core.TypedMetricBatch,
+) -> bool {
+    if m.pending_stale_batches.len() >= MGR_MAX_PENDING_STALE_BATCHES {
+        return false
+    }
+    m.pending_stale_batches.push(move batch)
+    true
+}
+
+/// Pops the oldest queued removal staleness batch (FIFO) for retry, if any.
+pub fn TargetPoolManager.pop_stale_retry(
+    mut m: TargetPoolManager,
+) -> Option<bs_core.TypedMetricBatch> {
+    if m.pending_stale_batches.is_empty() {
+        return .None
+    }
+    let first: bs_core.TypedMetricBatch = std.mem.replace(
+        mut m.pending_stale_batches[0u64],
+        bs_core.TypedMetricBatch.new(),
+    )
+    let len: u64 = m.pending_stale_batches.len()
+    let i: u64 = 1u64
+    while i < len {
+        let cur: bs_core.TypedMetricBatch = std.mem.replace(
+            mut m.pending_stale_batches[i],
+            bs_core.TypedMetricBatch.new(),
+        )
+        let _discard: bs_core.TypedMetricBatch = std.mem.replace(
+            mut m.pending_stale_batches[i - 1u64],
+            move cur,
+        )
+        i += 1u64
+    }
+    let _tail: Option<bs_core.TypedMetricBatch> = try {
+        .Some(m.pending_stale_batches.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    .Some(move first)
+}
+
+/// Returns the number of removal staleness batches currently waiting for retry.
+pub fn TargetPoolManager.pending_stale_count(m: TargetPoolManager) -> u64 {
+    m.pending_stale_batches.len()
+}
+
+/// Returns the number of active (non-pending-removal) targets across all jobs.
+pub fn TargetPoolManager.active_target_count(m: TargetPoolManager) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.entries.len() {
+        if !m.entries[i].pending_removal {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns the number of scrapes currently marked in flight.
+pub fn TargetPoolManager.in_flight_count(m: TargetPoolManager) -> u64 {
+    m.active_in_flight
+}
+
+/// Returns the total number of targets dropped by relabeling across all jobs.
+pub fn TargetPoolManager.dropped_targets_total(m: TargetPoolManager) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < m.job_dropped.len() {
+        total = std.u64.saturating_add(total, m.job_dropped[i])
+        i += 1u64
+    }
+    total
+}
+
+/// Reconciles the active target pool for `job_idx` against `new_targets`.
+///
+/// Deduplicates `new_targets` by job-scoped canonical key (first wins), preserves state and
+/// schedule for retained targets (clamping `next_due_ns` if interval shrinks), revives
+/// matching `pending_removal` entries in place, immediately emits staleness markers (plus
+/// synthetic scrape metrics if previously scraped) with strictly monotonic timestamps for
+/// removed idle targets, and marks removed in-flight targets `pending_removal` so staleness
+/// is emitted upon completion.
+pub fn TargetPoolManager.reconcile_job_targets(
+    mut m: TargetPoolManager,
+    job_idx: u64,
+    job_name: str,
+    new_targets: [ScrapeTarget],
+    dropped_by_relabel: u64,
+    now_ns: u64,
+    wall_ns: i64,
+) -> ReconcileResult {
+    mgr_ensure_job_slot(mut m, job_idx)
+    m.job_dropped[job_idx] = dropped_by_relabel
+
+    // Deduplicate incoming targets by job-scoped canonical key (first wins).
+    let dedup_targets: Vec<ScrapeTarget> = Vec.with_capacity(new_targets.len())
+    let dedup_keys: Vec<str> = Vec.with_capacity(new_targets.len())
+    let wanted: Map<str, u64> = Map.new()
+    let ni: u64 = 0u64
+    while ni < new_targets.len() {
+        let key: str = mgr_scoped_key(job_idx, new_targets[ni])
+        if !wanted.contains_str(key) {
+            let pos: u64 = dedup_targets.len()
+            dedup_targets.push(mgr_clone_target(new_targets[ni]))
+            dedup_keys.push(key.clone())
+            std.Map.insert(mut wanted, key, pos)
+        }
+        ni += 1u64
+    }
+
+    let kept: u64 = 0u64
+    let removed: u64 = 0u64
+    let pending_removed: u64 = 0u64
+    let stale_markers: u64 = 0u64
+    let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+
+    // Reconcile existing active entries belonging to `job_idx`.
+    let i: u64 = 0u64
+    while i < m.entries.len() {
+        if m.entries[i].job_idx != job_idx || m.entries[i].pending_removal {
+            i += 1u64
+            continue
+        }
+        match wanted.get_cloned_str(m.entries[i].key) {
+            .Some(pos) => {
+                let updated: ScrapeTarget = mgr_clone_target(dedup_targets[pos])
+                let old_interval_ns: u64 = m.entries[i].interval_ns
+                let new_interval_ns: u64 = std.u64.saturating_mul(
+                    updated.scrape_interval_ms,
+                    MGR_NS_PER_MS,
+                )
+                if new_interval_ns < old_interval_ns {
+                    let max_due_ns: u64 = std.u64.saturating_add(now_ns, new_interval_ns)
+                    m.entries[i].next_due_ns = std.num.min<u64>(m.entries[i].next_due_ns, max_due_ns)
+                }
+                m.entries[i].target = move updated
+                m.entries[i].interval_ns = new_interval_ns
+                m.entries[i].job_name = job_name.clone()
+                kept += 1u64
+                i += 1u64
+            },
+            .None => {
+                let old_key: str = m.entries[i].key.clone()
+                let _ = m.key_to_idx.remove(old_key)
+                if !m.entries[i].in_flight {
+                    let stale_ts: i64 = mgr_monotonic_stale_ts(wall_ns, m.entries[i].last_scrape_wall_ns)
+                    let emitted: u64 = m.entries[i].state.emit_stale_all(stale_ts, mut stale_batch)
+                    let synth_emitted: u64 = if m.entries[i].has_scraped {
+                        emit_synthetic_scrape_stale_typed(m.entries[i].target, stale_ts, mut stale_batch)
+                    } else {
+                        0u64
+                    }
+                    stale_markers = std.u64.saturating_add(
+                        stale_markers,
+                        std.u64.saturating_add(emitted, synth_emitted),
+                    )
+                    removed += 1u64
+                    mgr_swap_remove_entry(mut m, i)
+                } else {
+                    m.entries[i].pending_removal = true
+                    pending_removed += 1u64
+                    i += 1u64
+                }
+            },
+        }
+    }
+
+    // Build lookup for pending_removal entries after swap-removes finalize indices.
+    let pending_by_key: Map<str, u64> = mgr_build_pending_by_key(m.entries.view_of(), job_idx)
+
+    // Add newly discovered targets, or revive matching pending_removal entries in place.
+    let added: u64 = 0u64
+    let ki: u64 = 0u64
+    while ki < dedup_targets.len() {
+        let key: str = dedup_keys[ki]
+        if !m.key_to_idx.contains_str(key) {
+            match pending_by_key.get_cloned_str(key) {
+                .Some(p_idx) => {
+                    let updated: ScrapeTarget = mgr_clone_target(dedup_targets[ki])
+                    let old_interval_ns: u64 = m.entries[p_idx].interval_ns
+                    let new_interval_ns: u64 = std.u64.saturating_mul(
+                        updated.scrape_interval_ms,
+                        MGR_NS_PER_MS,
+                    )
+                    if new_interval_ns < old_interval_ns {
+                        let max_due_ns: u64 = std.u64.saturating_add(now_ns, new_interval_ns)
+                        m.entries[p_idx].next_due_ns = std.num.min<u64>(
+                            m.entries[p_idx].next_due_ns,
+                            max_due_ns,
+                        )
+                    }
+                    m.entries[p_idx].pending_removal = false
+                    m.entries[p_idx].target = move updated
+                    m.entries[p_idx].interval_ns = new_interval_ns
+                    m.entries[p_idx].job_name = job_name.clone()
+                    std.Map.insert(mut m.key_to_idx, key.clone(), p_idx)
+                    kept += 1u64
+                },
+                .None => {
+                    let t: ScrapeTarget = mgr_clone_target(dedup_targets[ki])
+                    let id: u64 = m.next_target_id
+                    m.next_target_id = std.u64.saturating_add(m.next_target_id, 1u64)
+                    let interval_ns: u64 = std.u64.saturating_mul(t.scrape_interval_ms, MGR_NS_PER_MS)
+                    let offset_ms: u64 = target_phase_offset_ms(
+                        t.job_name,
+                        t.instance,
+                        t.url,
+                        t.scrape_interval_ms,
+                    )
+                    let next_due_ns: u64 = std.u64.saturating_add(
+                        now_ns,
+                        std.u64.saturating_mul(offset_ms, MGR_NS_PER_MS),
+                    )
+                    let limit: u64 = mgr_effective_sample_limit(t)
+                    let status: TargetStatus = TargetStatus {
+                        job_name: t.job_name.clone()
+                        instance: t.instance.clone()
+                        url: redact_url_for_display(t.url)
+                    }
+                    let idx: u64 = m.entries.len()
+                    m.entries.push(MgrEntry {
+                        id: id
+                        job_idx: job_idx
+                        job_name: job_name.clone()
+                        key: key.clone()
+                        target: move t
+                        next_due_ns: next_due_ns
+                        interval_ns: interval_ns
+                        in_flight: false
+                        pending_removal: false
+                        has_scraped: false
+                        last_scrape_wall_ns: 0i64
+                        state: TargetScrapeState.new(limit)
+                        status: move status
+                    })
+                    std.Map.insert(mut m.key_to_idx, key.clone(), idx)
+                    std.Map.insert(mut m.id_to_idx, id, idx)
+                    added += 1u64
+                },
+            }
+        }
+        ki += 1u64
+    }
+
+    if stale_batch.total_rows() > 0u64 {
+        stale_batch.freeze()
+    }
+
+    ReconcileResult {
+        added: added
+        kept: kept
+        removed: removed
+        pending_removed: pending_removed
+        dropped_by_relabel: dropped_by_relabel
+        invalid_targets: 0u64
+        limit_exceeded: false
+        errors: []
+        stale_markers: stale_markers
+        stale_batch: move stale_batch
+    }
+}
+
+/// Fast lock-held merge that stores `groups` under `(job_idx, source_key)` and returns the
+/// combined flat group list across all sources for `job_idx` in sorted `source_key` order.
+///
+/// Callers can run `build_targets_from_groups_resilient` outside the pool mutex and then
+/// invoke `reconcile_job_targets`.
+pub fn TargetPoolManager.merge_job_source_groups(
+    mut m: TargetPoolManager,
+    job_idx: u64,
+    source_key: str,
+    groups: [DiscoveredGroup],
+) -> Vec<DiscoveredGroup> {
+    mgr_ensure_job_slot(mut m, job_idx)
+    let cloned_groups: Vec<DiscoveredGroup> = mgr_clone_groups(groups)
+    let combined: Vec<DiscoveredGroup> = mgr_combine_job_groups(
+        m.job_sources[job_idx],
+        source_key,
+        cloned_groups.view_of(),
+    )
+    std.Map.insert(mut m.job_sources[job_idx], source_key.clone(), move cloned_groups)
+    combined
+}
+
+/// Replaces the discovered groups for `(job_idx, source_key)`, merges all sources for
+/// `job_idx` in sorted `source_key` order, resiliently builds targets with
+/// `MAX_DISCOVERED_TARGETS_PER_JOB`, and reconciles the job.
+///
+/// Individual invalid targets are skipped and reported in `ReconcileResult.errors`.
+/// If the target cap is exceeded, the last-known-good source state and active targets are
+/// retained and `ReconcileResult.limit_exceeded` is set to `true`.
+pub fn TargetPoolManager.update_job_source(
+    mut m: TargetPoolManager,
+    job_idx: u64,
+    job: ScrapeJobConfig,
+    source_key: str,
+    groups: [DiscoveredGroup],
+    relabel_set: CompiledRelabelSet,
+    now_ns: u64,
+    wall_ns: i64,
+) -> ReconcileResult {
+    mgr_ensure_job_slot(mut m, job_idx)
+    let cloned_groups: Vec<DiscoveredGroup> = mgr_clone_groups(groups)
+    let combined: Vec<DiscoveredGroup> = mgr_combine_job_groups(
+        m.job_sources[job_idx],
+        source_key,
+        cloned_groups.view_of(),
+    )
+
+    let built: BuildTargetsResult = build_targets_from_groups_resilient(
+        job,
+        combined.view_of(),
+        relabel_set,
+        MAX_DISCOVERED_TARGETS_PER_JOB,
+    )
+    if built.limit_exceeded {
+        return ReconcileResult {
+            added: 0u64
+            kept: 0u64
+            removed: 0u64
+            pending_removed: 0u64
+            dropped_by_relabel: built.dropped
+            invalid_targets: built.invalid
+            limit_exceeded: true
+            errors: move built.errors
+            stale_markers: 0u64
+            stale_batch: bs_core.TypedMetricBatch.new()
+        }
+    }
+
+    std.Map.insert(mut m.job_sources[job_idx], source_key.clone(), move cloned_groups)
+
+    let res: ReconcileResult = m.reconcile_job_targets(
+        job_idx,
+        job.job_name,
+        built.targets.view_of(),
+        built.dropped,
+        now_ns,
+        wall_ns,
+    )
+    res.invalid_targets = built.invalid
+    res.limit_exceeded = false
+    res.errors = move built.errors
+    res
+}
+
+/// Dispatches due, active, non-in-flight targets ordered by earliest `next_due_ns`
+/// (tie-break by monotonic `target_id`), bounded by `max_concurrent - active_in_flight`.
+///
+/// Moves each dispatched target's `TargetScrapeState` out via `std.mem.replace` so workers
+/// execute HTTP scrapes with zero lock contention.
+pub fn TargetPoolManager.dispatch_due(
+    mut m: TargetPoolManager,
+    now_ns: u64,
+) -> Vec<DispatchedScrape> {
+    let dispatched: Vec<DispatchedScrape> = []
+    if m.active_in_flight >= m.max_concurrent {
+        return dispatched
+    }
+    let capacity: u64 = m.max_concurrent - m.active_in_flight
+    let due: Vec<MgrDueCandidate> = []
+    let i: u64 = 0u64
+    while i < m.entries.len() {
+        if !m.entries[i].in_flight && !m.entries[i].pending_removal && m.entries[i].next_due_ns <= now_ns {
+            due.push(MgrDueCandidate {
+                next_due_ns: m.entries[i].next_due_ns
+                target_id: m.entries[i].id
+                idx: i
+            })
+        }
+        i += 1u64
+    }
+    if due.is_empty() {
+        return dispatched
+    }
+    due.sort_by { a, b =>
+        if a.next_due_ns < b.next_due_ns {
+            Ordering.Less
+        } else if a.next_due_ns > b.next_due_ns {
+            Ordering.Greater
+        } else if a.target_id < b.target_id {
+            Ordering.Less
+        } else if a.target_id > b.target_id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let limit: u64 = if due.len() < capacity { due.len() } else { capacity }
+    let j: u64 = 0u64
+    while j < limit {
+        let idx: u64 = due[j].idx
+        m.entries[idx].in_flight = true
+        m.entries[idx].next_due_ns = mgr_advance_past_now(
+            m.entries[idx].next_due_ns,
+            m.entries[idx].interval_ns,
+            now_ns,
+        )
+        m.active_in_flight = std.u64.saturating_add(m.active_in_flight, 1u64)
+
+        let sample_limit: u64 = mgr_effective_sample_limit(m.entries[idx].target)
+        let owned_state: TargetScrapeState = std.mem.replace(
+            mut m.entries[idx].state,
+            TargetScrapeState.new(sample_limit),
+        )
+        dispatched.push(DispatchedScrape {
+            target_id: m.entries[idx].id
+            job_idx: m.entries[idx].job_idx
+            target: mgr_clone_target(m.entries[idx].target)
+            state: move owned_state
+        })
+        j += 1u64
+    }
+    dispatched
+}
+
+/// Completes a previously dispatched scrape, returning ownership of `state` to the pool.
+///
+/// If the target was removed while in flight (`pending_removal`), emits staleness markers
+/// for all remaining active series in `state`, removes the entry from `entries` and
+/// `id_to_idx`, and returns `.Some(stale_batch)` when any markers were emitted.
+pub fn TargetPoolManager.complete_scrape(
+    mut m: TargetPoolManager,
+    target_id: u64,
+    move state: TargetScrapeState,
+    up: bool,
+    wall_ns: i64,
+    duration_sec: f64,
+    stats: ScrapeStats,
+    error_msg: str,
+) -> Option<bs_core.TypedMetricBatch> {
+    let idx: u64 = match (try m.id_to_idx.get(target_id)) {
+        .Ok(v) => v,
+        .Err(std.NotFound { .. }) => return .None,
+    }
+    if m.entries[idx].in_flight {
+        m.active_in_flight = std.u64.saturating_sub(m.active_in_flight, 1u64)
+    }
+    if m.entries[idx].pending_removal {
+        let stale_ts: i64 = mgr_monotonic_stale_ts(wall_ns, m.entries[idx].last_scrape_wall_ns)
+        let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let emitted: u64 = state.emit_stale_all(stale_ts, mut stale_batch)
+        let synth_emitted: u64 = emit_synthetic_scrape_stale_typed(
+            m.entries[idx].target,
+            stale_ts,
+            mut stale_batch,
+        )
+        m.entries[idx].has_scraped = true
+        m.entries[idx].last_scrape_wall_ns = stale_ts
+        mgr_swap_remove_entry(mut m, idx)
+        if std.u64.saturating_add(emitted, synth_emitted) > 0u64 {
+            stale_batch.freeze()
+            return .Some(move stale_batch)
+        }
+        return .None
+    }
+
+    m.entries[idx].in_flight = false
+    if !m.entries[idx].has_scraped || wall_ns > m.entries[idx].last_scrape_wall_ns {
+        m.entries[idx].last_scrape_wall_ns = wall_ns
+    }
+    m.entries[idx].has_scraped = true
+    let _old_state: TargetScrapeState = std.mem.replace(mut m.entries[idx].state, move state)
+    let cur: TargetStatus = mgr_clone_status(m.entries[idx].status)
+    m.entries[idx].status = if up {
+        TargetStatus {
+            job_name: cur.job_name
+            instance: cur.instance
+            url: cur.url
+            health: TargetHealth.Up
+            last_scrape_unix_ns: wall_ns
+            last_duration_sec: duration_sec
+            last_samples_scraped: stats.samples_scraped
+            last_samples_emitted: stats.samples_emitted
+            last_unsupported_samples: stats.unsupported_total()
+            last_error: ""
+        }
+    } else {
+        TargetStatus {
+            job_name: cur.job_name
+            instance: cur.instance
+            url: cur.url
+            health: TargetHealth.Down
+            last_scrape_unix_ns: wall_ns
+            last_duration_sec: duration_sec
+            last_samples_scraped: 0u64
+            last_samples_emitted: 0u64
+            last_unsupported_samples: 0u64
+            last_error: error_msg.clone()
+        }
+    }
+    .None
+}
+
+/// Computes milliseconds to sleep until the next active, non-in-flight target becomes due.
+///
+/// Returns `0` if work is already due with free capacity, or `max_poll_ms` when at maximum
+/// concurrency or when no eligible targets exist.
+pub fn TargetPoolManager.next_sleep_ms(
+    m: TargetPoolManager,
+    now_ns: u64,
+    max_poll_ms: u64,
+) -> u64 {
+    if m.active_in_flight >= m.max_concurrent {
+        return max_poll_ms
+    }
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < m.entries.len() {
+        if !m.entries[i].in_flight && !m.entries[i].pending_removal {
+            let due_ns: u64 = m.entries[i].next_due_ns
+            match best {
+                .None => {
+                    best = .Some(due_ns)
+                },
+                .Some(cur) => {
+                    if due_ns < cur {
+                        best = .Some(due_ns)
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+    match best {
+        .None => max_poll_ms,
+        .Some(due_ns) => {
+            if due_ns <= now_ns {
+                return 0u64
+            }
+            let diff_ns: u64 = due_ns - now_ns
+            let wait_ms: u64 = ((diff_ns - 1u64) / MGR_NS_PER_MS) + 1u64
+            if wait_ms < max_poll_ms { wait_ms } else { max_poll_ms }
+        },
+    }
+}
+
+/// Returns a cloned snapshot of all active (non-pending-removal) target statuses.
+pub fn TargetPoolManager.snapshot_statuses(m: TargetPoolManager) -> Vec<TargetStatus> {
+    let out: Vec<TargetStatus> = []
+    let i: u64 = 0u64
+    while i < m.entries.len() {
+        if !m.entries[i].pending_removal {
+            out.push(mgr_clone_status(m.entries[i].status))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Renders the `/targets` JSON payload matching `TargetRegistry.render_targets_json` plus
+/// `"droppedTargetsCount"`.
+pub fn TargetPoolManager.render_targets_json(m: TargetPoolManager) -> str {
+    let snap: Vec<TargetStatus> = m.snapshot_statuses()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + snap.len() * 192u64)
+    out.push_str("{\"status\":\"success\",\"data\":{\"activeTargets\":[")
+    let i: u64 = 0u64
+    while i < snap.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let st: TargetStatus = snap[i]
+        out.push_str("{\"job\":")
+        mgr_push_json_str(mut out, st.job_name)
+        out.push_str(",\"instance\":")
+        mgr_push_json_str(mut out, st.instance)
+        out.push_str(",\"scrapeUrl\":")
+        mgr_push_json_str(mut out, st.url)
+        out.push_str(",\"health\":")
+        mgr_push_json_str(mut out, st.health.as_str())
+        out.push_str(",\"lastScrapeUnixNs\":")
+        out.push_i64(st.last_scrape_unix_ns)
+        out.push_str(",\"lastScrapeDuration\":")
+        mgr_push_json_f64(mut out, st.last_duration_sec)
+        out.push_str(",\"lastSamplesScraped\":")
+        out.push_u64(st.last_samples_scraped)
+        out.push_str(",\"lastSamplesEmitted\":")
+        out.push_u64(st.last_samples_emitted)
+        out.push_str(",\"lastUnsupportedSamples\":")
+        out.push_u64(st.last_unsupported_samples)
+        out.push_str(",\"lastError\":")
+        mgr_push_json_str(mut out, st.last_error)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("],\"droppedTargetsCount\":")
+    out.push_u64(m.dropped_targets_total())
+    out.push_str("}}")
+    out.into_str_lossy()
+}

@@ -1,0 +1,672 @@
+/// Deterministic offline tests for Milestone 4 target sharding, Target Allocator HTTP SD,
+/// and replica identity / external labels attachment.
+namespace bs_scrape
+
+priv fn sht_make_target(
+    job_name: str,
+    instance: str,
+    url: str,
+    labels: Vec<(str, str)>,
+) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        url: url.clone()
+        labels: labels.clone()
+        scrape_interval_ms: 5_000u64
+        scrape_timeout_ms: 1_000u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: DEFAULT_BODY_SIZE_LIMIT
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn sht_find_pair(pairs: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let (k, v): (str, str) = pairs[i]
+        if k == key {
+            return .Some(v.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sht_is_sorted_unique(pairs: [(str, str)]) -> bool {
+    let i: u64 = 1u64
+    while i < pairs.len() {
+        let prev_k: str = pairs[i - 1u64].0
+        let cur_k: str = pairs[i].0
+        if sh_cmp_str(prev_k, cur_k) != Ordering.Less {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sht_row_attr(
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+) -> Option<str> {
+    let (s, e): (u64, u64) = c.attr_range(row)
+    let i: u64 = s
+    while i < e {
+        if pool.get_str(c.attr_key_ids[i]) == key {
+            return .Some(pool.get_str(c.attr_val_ids[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sht_row_res_attr(
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+) -> Option<str> {
+    let (s, e): (u64, u64) = c.res_attr_range(row)
+    let i: u64 = s
+    while i < e {
+        if pool.get_str(c.res_attr_key_ids[i]) == key {
+            return .Some(pool.get_str(c.res_attr_val_ids[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sht_row_attrs_sorted(
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+) -> bool {
+    let (s, e): (u64, u64) = c.attr_range(row)
+    if e <= s + 1u64 {
+        return true
+    }
+    let i: u64 = s + 1u64
+    while i < e {
+        let prev_k: [u8] = pool.get_bytes(c.attr_key_ids[i - 1u64])
+        let cur_k: [u8] = pool.get_bytes(c.attr_key_ids[i])
+        if sh_cmp_bytes(prev_k, cur_k) != Ordering.Less {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sht_row_res_attrs_sorted(
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+) -> bool {
+    let (s, e): (u64, u64) = c.res_attr_range(row)
+    if e <= s + 1u64 {
+        return true
+    }
+    let i: u64 = s + 1u64
+    while i < e {
+        let prev_k: [u8] = pool.get_bytes(c.res_attr_key_ids[i - 1u64])
+        let cur_k: [u8] = pool.get_bytes(c.res_attr_key_ids[i])
+        if sh_cmp_bytes(prev_k, cur_k) != Ordering.Less {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sht_assert_common_stamped(
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    expected_replica: str,
+    expected_cluster: str,
+    expected_env: str,
+    expected_region: str,
+) {
+    assert sht_row_attrs_sorted(pool, c, row)
+    assert sht_row_res_attrs_sorted(pool, c, row)
+    assert sht_row_attr(pool, c, row, "replica") == .Some(expected_replica.clone())
+    assert sht_row_attr(pool, c, row, "cluster") == .Some(expected_cluster.clone())
+    assert sht_row_attr(pool, c, row, "env") == .Some(expected_env.clone())
+    assert sht_row_attr(pool, c, row, "region") == .Some(expected_region.clone())
+    assert sht_row_res_attr(pool, c, row, "bloodstream.replica") == .Some(expected_replica.clone())
+    assert sht_row_res_attr(pool, c, row, "bloodstream.cluster") == .Some(expected_cluster.clone())
+    assert sht_row_res_attr(pool, c, row, "service.name") == .Some("api")
+}
+
+priv fn sht_has_stale_gauge_with_replica(
+    batch: bs_core.TypedMetricBatch,
+    name: str,
+    replica: str,
+) -> bool {
+    let i: u64 = 0u64
+    while i < batch.gauges.common.rows {
+        let mname: str = batch.strings.get_str(batch.gauges.common.metric_name_ids[i])
+        if mname == name {
+            return batch.gauges.common.flags[i] == bs_core.FLAG_NO_RECORDED_VALUE
+                && bs_core.is_stale_nan(batch.gauges.values[i])
+                && sht_row_attr(batch.strings, batch.gauges.common, i, "replica") == .Some(replica.clone())
+                && sht_row_res_attr(batch.strings, batch.gauges.common, i, "bloodstream.replica") == .Some(replica.clone())
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "sharding rendezvous partition is deterministic, balanced, minimal-churn on scale 4->5, and independent of replica_id" {
+    let total: u64 = 200u64
+    let targets: Vec<ScrapeTarget> = Vec.with_capacity(total)
+    let i: u64 = 0u64
+    while i < total {
+        let inst: str = "pod-$i:9100"
+        let url: str = "http://10.0.0.$i:9100/metrics"
+        targets.push(sht_make_target(
+            "app",
+            inst.clone(),
+            url,
+            [("job", "app"), ("instance", inst)],
+        ))
+        i += 1u64
+    }
+
+    // 1. Exact partition across 4 shards, balanced, deterministic.
+    let counts4: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let assign4: Vec<u64> = Vec.with_capacity(total)
+    let ti: u64 = 0u64
+    while ti < total {
+        let s: u64 = compute_target_shard(targets[ti], 4u64)
+        assert s < 4u64
+        // Calling twice produces identical result.
+        assert compute_target_shard(targets[ti], 4u64) == s
+        // Degenerate shard counts return 0.
+        assert compute_target_shard(targets[ti], 0u64) == 0u64
+        assert compute_target_shard(targets[ti], 1u64) == 0u64
+        counts4[s] += 1u64
+        assign4.push(s)
+        ti += 1u64
+    }
+
+    let sum4: u64 = counts4[0u64] + counts4[1u64] + counts4[2u64] + counts4[3u64]
+    assert sum4 == total
+    let si: u64 = 0u64
+    while si < 4u64 {
+        assert counts4[si] >= 25u64
+        assert counts4[si] <= 75u64
+        si += 1u64
+    }
+
+    // Verify each target belongs to strictly one shard under filter_targets_for_shard.
+    let seen: Vec<u64> = Vec.with_capacity(total)
+    let zi: u64 = 0u64
+    while zi < total {
+        seen.push(0u64)
+        zi += 1u64
+    }
+    let sid: u64 = 0u64
+    while sid < 4u64 {
+        let cfg: ShardingConfig = ShardingConfig {
+            mode: ShardingMode.Hash
+            shard_id: sid
+            total_shards: 4u64
+        }
+        let (owned, skipped): (Vec<ScrapeTarget>, u64) = filter_targets_for_shard(targets.view_of(), cfg)
+        assert owned.len() == counts4[sid]
+        assert owned.len() + skipped == total
+        let oi: u64 = 0u64
+        while oi < owned.len() {
+            let k: u64 = 0u64
+            while k < total {
+                if targets[k].url == owned[oi].url {
+                    seen[k] += 1u64
+                }
+                k += 1u64
+            }
+            oi += 1u64
+        }
+        sid += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < total {
+        assert seen[vi] == 1u64
+        vi += 1u64
+    }
+
+    // Mode None returns all targets with zero skipped.
+    let (all_none, skip_none): (Vec<ScrapeTarget>, u64) = filter_targets_for_shard(
+        targets.view_of(),
+        ShardingConfig.default(),
+    )
+    assert all_none.len() == total
+    assert skip_none == 0u64
+
+    // 2. Scale 4 -> 5: minimal target churn (<= 65/200; theoretical ~40).
+    let moved: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < total {
+        let s5: u64 = compute_target_shard(targets[mi], 5u64)
+        assert s5 < 5u64
+        if s5 != assign4[mi] {
+            moved += 1u64
+        }
+        mi += 1u64
+    }
+    assert moved <= 65u64
+
+    // 3. Active-active HA replicas on same shard receive identical target lists regardless of
+    // replica_id, cluster, or external_labels.
+    let cfg_a: ShardingConfig = ShardingConfig {
+        mode: ShardingMode.Hash
+        shard_id: 1u64
+        total_shards: 4u64
+        replica_id: "rep-a"
+        cluster: "prod-eu"
+        external_labels: [("az", "eu-west-1a")]
+    }
+    let cfg_b: ShardingConfig = ShardingConfig {
+        mode: ShardingMode.Hash
+        shard_id: 1u64
+        total_shards: 4u64
+        replica_id: "rep-b"
+        cluster: "prod-us"
+        external_labels: [("az", "us-east-1b")]
+    }
+    let (owned_a, skipped_a): (Vec<ScrapeTarget>, u64) = filter_targets_for_shard(targets.view_of(), cfg_a)
+    let (owned_b, skipped_b): (Vec<ScrapeTarget>, u64) = filter_targets_for_shard(targets.view_of(), cfg_b)
+    assert skipped_a == skipped_b
+    assert owned_a.len() == owned_b.len()
+    let ai: u64 = 0u64
+    while ai < owned_a.len() {
+        assert target_canonical_key(owned_a[ai]) == target_canonical_key(owned_b[ai])
+        ai += 1u64
+    }
+}
+
+test "sharding apply_external_labels_to_batch stamps replica, cluster, and external_labels across all 5 tables" {
+    // 1. Effective external label precedence (cluster & replica beat colliding external_labels).
+    let cfg: ShardingConfig = ShardingConfig {
+        replica_id: "rep-1"
+        replica_label: "replica"
+        cluster: "prod-eu"
+        cluster_label: "cluster"
+        external_labels: [
+            ("region", "eu-west-1"),
+            ("env", "prod"),
+            ("replica", "ignored-from-ext"),
+            ("cluster", "ignored-cluster"),
+        ]
+    }
+    let eff: Vec<(str, str)> = build_effective_external_labels(cfg)
+    assert sht_is_sorted_unique(eff.view_of())
+    assert eff.len() == 4u64
+    assert sht_find_pair(eff.view_of(), "cluster") == .Some("prod-eu")
+    assert sht_find_pair(eff.view_of(), "env") == .Some("prod")
+    assert sht_find_pair(eff.view_of(), "region") == .Some("eu-west-1")
+    assert sht_find_pair(eff.view_of(), "replica") == .Some("rep-1")
+
+    // 2. Empty config fast path returns batch untouched.
+    let fast_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let fk_svc: u32 = fast_batch.strings.intern("svc")
+    let fk_inst: u32 = fast_batch.strings.intern("inst")
+    let fk_name: u32 = fast_batch.strings.intern("up")
+    fast_batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: fk_name
+            service_name_id: fk_svc
+            instance_id: fk_inst
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 100i64
+            time_ns: 200i64
+            flags: 0u32
+        },
+        1.0f64,
+        [],
+        [],
+        [],
+        [],
+        0u64,
+    )
+    let after_fast: bs_core.TypedMetricBatch = apply_external_labels_to_batch(
+        move fast_batch,
+        ShardingConfig.default(),
+    )
+    assert after_fast.gauges.common.rows == 1u64
+    assert sht_row_attr(after_fast.strings, after_fast.gauges.common, 0u64, "replica") == .None
+
+    // 3. Populate all 5 metric tables with colliding `replica` (must override) and colliding `env`
+    // (must preserve existing metric label).
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let svc_id: u32 = b.strings.intern("api")
+    let inst_id: u32 = b.strings.intern("api-1:8080")
+    let k_replica: u32 = b.strings.intern("replica")
+    let v_spoofed: u32 = b.strings.intern("spoofed")
+    let k_env: u32 = b.strings.intern("env")
+    let v_metric_env: u32 = b.strings.intern("canary")
+    let k_res_svc: u32 = b.strings.intern("service.name")
+    let v_res_svc: u32 = b.strings.intern("api")
+
+    let g_name: u32 = b.strings.intern("test_gauge")
+    let s_name: u32 = b.strings.intern("test_sum")
+    let h_name: u32 = b.strings.intern("test_hist")
+    let xh_name: u32 = b.strings.intern("test_exp_hist")
+    let su_name: u32 = b.strings.intern("test_summary")
+
+    b.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: g_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1i64
+            time_ns: 10i64
+            flags: 0u32
+        },
+        42.0f64,
+        [k_replica, k_env],
+        [v_spoofed, v_metric_env],
+        [k_res_svc],
+        [v_res_svc],
+        12u64,
+    )
+    b.push_sum_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: s_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1i64
+            time_ns: 10i64
+            flags: 0u32
+        },
+        99.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [k_replica, k_env],
+        [v_spoofed, v_metric_env],
+        [k_res_svc],
+        [v_res_svc],
+        12u64,
+    )
+    b.push_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: h_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1i64
+            time_ns: 10i64
+            flags: 0u32
+        },
+        3u64,
+        4.5f64,
+        [1u64, 2u64],
+        [1.0f64],
+        0.5f64,
+        2.5f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [k_replica, k_env],
+        [v_spoofed, v_metric_env],
+        [k_res_svc],
+        [v_res_svc],
+        12u64,
+    )
+    b.push_exp_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: xh_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1i64
+            time_ns: 10i64
+            flags: 0u32
+        },
+        5u64,
+        7.5f64,
+        2i32,
+        1u64,
+        0i32,
+        [2u64, 2u64],
+        0i32,
+        [],
+        0.1f64,
+        3.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [k_replica, k_env],
+        [v_spoofed, v_metric_env],
+        [k_res_svc],
+        [v_res_svc],
+        12u64,
+    )
+    b.push_summary_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: su_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 1i64
+            time_ns: 10i64
+            flags: 0u32
+        },
+        10u64,
+        25.0f64,
+        [0.5f64, 0.99f64],
+        [2.0f64, 5.0f64],
+        [k_replica, k_env],
+        [v_spoofed, v_metric_env],
+        [k_res_svc],
+        [v_res_svc],
+        12u64,
+    )
+    b.incompatible_native_histograms = 3u64
+    b.incomplete_families = 2u64
+    b.exemplars_count = 7u64
+
+    let stamped: bs_core.TypedMetricBatch = apply_external_labels_to_batch(move b, cfg)
+    assert stamped.incompatible_native_histograms == 3u64
+    assert stamped.incomplete_families == 2u64
+    assert stamped.exemplars_count == 7u64
+    assert stamped.gauges.common.rows == 1u64
+    assert stamped.sums.common.rows == 1u64
+    assert stamped.histograms.common.rows == 1u64
+    assert stamped.exp_histograms.common.rows == 1u64
+    assert stamped.summaries.common.rows == 1u64
+
+    // Verify all 5 tables stamped with sorted attributes, replica override, and non-replica preserve.
+    sht_assert_common_stamped(stamped.strings, stamped.gauges.common, 0u64, "rep-1", "prod-eu", "canary", "eu-west-1")
+    sht_assert_common_stamped(stamped.strings, stamped.sums.common, 0u64, "rep-1", "prod-eu", "canary", "eu-west-1")
+    sht_assert_common_stamped(stamped.strings, stamped.histograms.common, 0u64, "rep-1", "prod-eu", "canary", "eu-west-1")
+    sht_assert_common_stamped(stamped.strings, stamped.exp_histograms.common, 0u64, "rep-1", "prod-eu", "canary", "eu-west-1")
+    sht_assert_common_stamped(stamped.strings, stamped.summaries.common, 0u64, "rep-1", "prod-eu", "canary", "eu-west-1")
+
+    // Verify table-specific values preserved.
+    assert stamped.gauges.values[0u64] == 42.0f64
+    assert stamped.sums.values[0u64] == 99.0f64
+    assert stamped.sums.is_monotonic[0u64]
+    assert stamped.histograms.counts[0u64] == 3u64
+    assert stamped.histograms.bucket_counts == [1u64, 2u64]
+    assert stamped.histograms.explicit_bounds == [1.0f64]
+    assert stamped.exp_histograms.counts[0u64] == 5u64
+    assert stamped.exp_histograms.pos_bucket_counts == [2u64, 2u64]
+    assert stamped.summaries.counts[0u64] == 10u64
+    assert stamped.summaries.quantiles == [0.5f64, 0.99f64]
+    assert stamped.summaries.quantile_values == [2.0f64, 5.0f64]
+}
+
+test "sharding Target Allocator HTTP client and reassignment churn between Collector A and Collector B" {
+    // 1. URL construction encodes special characters and trims trailing slashes.
+    let encoded_url: str = build_target_allocator_url("http://ta.local:8080///", "api/v1", "col-a")
+    assert encoded_url == "http://ta.local:8080/jobs/api%2Fv1/targets?collector_id=col-a"
+
+    // 2. Discover targets from stubbed Target Allocator with Bearer auth.
+    let ta_payload: str = "[{\"targets\":[\"10.9.0.1:9100\"],\"labels\":{\"tier\":\"backend\",\"__meta_target_allocator_job\":\"stale\"}}]"
+    let ta_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    ta_hdrs.set("Content-Type", "application/json; charset=utf-8")?
+    let t1_body: str = "# TYPE g_val gauge\ng_val 7.5\n# TYPE c_val counter\nc_val 12\n"
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/jobs/api%2Fv1/targets" },
+            200u16,
+            move ta_hdrs,
+            std.bytes.of_str(ta_payload),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/metrics" },
+            200u16,
+            t1_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move stub_cfg) } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000i64 })
+        let ta_cfg_a: ShardingConfig = ShardingConfig {
+            mode: ShardingMode.TargetAllocator
+            target_allocator_url: "http://ta.local:8080/"
+            replica_id: "col-a"
+            bearer_token: "ta-secret"
+        }
+        let ta_cfg_b: ShardingConfig = ShardingConfig {
+            mode: ShardingMode.TargetAllocator
+            target_allocator_url: "http://ta.local:8080/"
+            replica_id: "col-b"
+            bearer_token: "ta-secret"
+        }
+        assert effective_collector_id(ta_cfg_a) == "col-a"
+
+        let discovered: HttpSdResult = discover_target_allocator_job_targets(ta_cfg_a, "api/v1")?
+        assert discovered.groups.len() == 1u64
+        assert discovered.groups[0u64].targets == ["10.9.0.1:9100"]
+        assert sht_is_sorted_unique(discovered.groups[0u64].labels.view_of())
+        assert sht_find_pair(discovered.groups[0u64].labels.view_of(), "__meta_target_allocator_job") == .Some("api/v1")
+        assert sht_find_pair(discovered.groups[0u64].labels.view_of(), "__meta_target_allocator_collector_id") == .Some("col-a")
+        assert sht_find_pair(discovered.groups[0u64].labels.view_of(), "tier") == .Some("backend")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].url == "http://ta.local:8080/jobs/api%2Fv1/targets?collector_id=col-a"
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer ta-secret")
+
+        // 3. Reassignment churn between Collector A and Collector B.
+        let t1: ScrapeTarget = sht_make_target(
+            "api/v1",
+            "10.9.0.1:9100",
+            "http://10.9.0.1:9100/metrics",
+            [("job", "api/v1"), ("instance", "10.9.0.1:9100")],
+        )
+        let pool_a: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+        let pool_b: TargetPoolManager = TargetPoolManager.new(1u64, 4u64)
+        let ws: WorkerScratch = WorkerScratch.new()
+        let empty_relabel: CompiledRelabelSet = CompiledRelabelSet.empty()
+
+        let t0_wall: i64 = std.sys.Clock.wall().ns
+        let init_a: ReconcileResult = pool_a.reconcile_job_targets(0u64, "api/v1", [t1], 0u64, 0u64, t0_wall)
+        assert init_a.added == 1u64
+        assert pool_b.active_target_count() == 0u64
+
+        // Round 1: Collector A scrapes T1 (`up=1`, gauge + counter).
+        let t1_mono: u64 = 5_000u64 * 1_000_000u64
+        let d_a: Vec<DispatchedScrape> = pool_a.dispatch_due(t1_mono)
+        assert d_a.len() == 1u64
+        let disp_a: DispatchedScrape = d_a.pop()?
+        let out_a: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp_a.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp_a.state,
+        )
+        assert out_a.up
+        let batch_a: bs_core.TypedMetricBatch = apply_external_labels_to_batch(move out_a.batch, ta_cfg_a)
+        assert batch_a.gauges.common.rows >= 2u64
+        assert batch_a.sums.common.rows == 1u64
+        assert sht_row_attr(batch_a.strings, batch_a.sums.common, 0u64, "replica") == .Some("col-a")
+        assert sht_row_res_attr(batch_a.strings, batch_a.sums.common, 0u64, "bloodstream.replica") == .Some("col-a")
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
+        let t1_wall: i64 = std.sys.Clock.wall().ns
+        assert pool_a.complete_scrape(
+            disp_a.target_id,
+            move disp_a.state,
+            out_a.up,
+            t1_wall,
+            out_a.duration_sec,
+            out_a.stats,
+            "",
+        ) is .None
+
+        // Round 2: TA reassigns T1 from Collector A to Collector B.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+        let t2_wall: i64 = std.sys.Clock.wall().ns
+        let rec_a: ReconcileResult = pool_a.reconcile_job_targets(0u64, "api/v1", [], 0u64, t1_mono, t2_wall)
+        assert rec_a.removed == 1u64
+        assert rec_a.stale_markers > 0u64
+        let stale_a: bs_core.TypedMetricBatch = apply_external_labels_to_batch(move rec_a.stale_batch, ta_cfg_a)
+        assert sht_has_stale_gauge_with_replica(stale_a, "up", "col-a")
+        assert sht_has_stale_gauge_with_replica(stale_a, "g_val", "col-a")
+        assert stale_a.sums.common.rows == 1u64
+        assert stale_a.sums.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
+        assert bs_core.is_stale_nan(stale_a.sums.values[0u64])
+        assert sht_row_attr(stale_a.strings, stale_a.sums.common, 0u64, "replica") == .Some("col-a")
+        assert sht_row_res_attr(stale_a.strings, stale_a.sums.common, 0u64, "bloodstream.replica") == .Some("col-a")
+
+        let t1_b: ScrapeTarget = sht_make_target(
+            "api/v1",
+            "10.9.0.1:9100",
+            "http://10.9.0.1:9100/metrics",
+            [("job", "api/v1"), ("instance", "10.9.0.1:9100")],
+        )
+        let rec_b: ReconcileResult = pool_b.reconcile_job_targets(0u64, "api/v1", [t1_b], 0u64, t1_mono, t2_wall)
+        assert rec_b.added == 1u64
+        assert pool_a.active_target_count() == 0u64
+        assert pool_b.active_target_count() == 1u64
+
+        let t2_mono: u64 = 12_000u64 * 1_000_000u64
+        let d_b: Vec<DispatchedScrape> = pool_b.dispatch_due(t2_mono)
+        assert d_b.len() == 1u64
+        let disp_b: DispatchedScrape = d_b.pop()?
+        let out_b: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+            disp_b.target,
+            empty_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut disp_b.state,
+        )
+        assert out_b.up
+        let batch_b: bs_core.TypedMetricBatch = apply_external_labels_to_batch(move out_b.batch, ta_cfg_b)
+        assert batch_b.sums.common.rows == 1u64
+        assert sht_row_attr(batch_b.strings, batch_b.sums.common, 0u64, "replica") == .Some("col-b")
+        assert sht_row_res_attr(batch_b.strings, batch_b.sums.common, 0u64, "bloodstream.replica") == .Some("col-b")
+        assert pool_b.complete_scrape(
+            disp_b.target_id,
+            move disp_b.state,
+            out_b.up,
+            t2_wall,
+            out_b.duration_sec,
+            out_b.stats,
+            "",
+        ) is .None
+    }
+}

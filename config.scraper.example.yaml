@@ -1,0 +1,219 @@
+# Example configuration for bloodstream-scraper (Prometheus-style YAML).
+# Pass with: bloodstream-scraper --config config.scraper.example.yaml
+# Set ClickHouse password via environment variable: BLOODSTREAM_CH_PASSWORD
+
+global:
+  listen_addr: "0.0.0.0"
+  listen_port: 9091
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  max_concurrent_scrapes: 16
+  drain_ms: 5s
+  workers: 4
+  queue_size: 64
+  batch_max_rows: 10000
+  batch_max_bytes: 4MiB
+  batch_flush_ms: 2s
+  # Destination sink: "clickhouse", "noop", or "none" (use "none" for remote_write-only mode)
+  sink: "clickhouse"
+
+clickhouse:
+  url: "https://clickhouse.example.com:8443"
+  database: "default"
+  table: "otel_metrics_gauge"
+  username: "default"
+  # Prefer setting BLOODSTREAM_CH_PASSWORD in the environment instead of storing secrets here.
+  password: ""
+  scope_name: "bloodstream-scraper"
+  scope_version: "0.1.0"
+  # Wire format: "Native" or "RowBinary"
+  format: "Native"
+  # Payload compression: "zstd", "lz4", or "none"
+  compression: "zstd"
+  async_insert: true
+  wait_for_async_insert: true
+  timeout: 15s
+  # Set to true only when intentionally writing to a localhost/private ClickHouse instance.
+  allow_private_ips: false
+  retry_max_attempts: 5
+  retry_initial_ms: 1000
+  retry_max_ms: 15000
+
+# --- Multi-destination Prometheus Remote Write 2.0 fan-out (uncomment to enable) ---
+# Each destination owns an independent bounded queue, batcher, worker pool, retry policy,
+# and TLS/auth configuration. Overflow on one destination never blocks or drops on others.
+# Combine with `global.sink: "clickhouse"` for dual-write fan-out, or set `global.sink: "none"`
+# to run in Remote Write-only mode.
+#
+# remote_write:
+#   - name: "mimir"
+#     url: "https://mimir.example.com/api/v1/push"
+#     timeout: 15s
+#     # bearer_token_file: "/etc/bloodstream/secrets/mimir.token"
+#     # tls_config:
+#     #   ca_file: "/etc/bloodstream/certs/mimir-ca.pem"
+#     allow_private_ips: false
+#     headers:
+#       X-Scope-OrgID: "tenant-a"
+#     queue_size: 64
+#     workers: 2
+#     batch_max_rows: 10000
+#     batch_max_bytes: 4MiB
+#     batch_flush_interval: 2s
+#     retry_max_attempts: 5
+#     retry_initial: 1s
+#     retry_max: 15s
+
+# --- Horizontal scaling, Target Allocator & HA replica identity (uncomment to enable) ---
+# Shard ownership (mode / shard_id / total_shards / target_allocator_url) is strictly
+# separated from replica_id so active-active HA pairs can scrape the exact same shard
+# while emitting distinct replica labels for downstream deduplication.
+# Env overrides: BLOODSTREAM_SHARDING_MODE, BLOODSTREAM_SHARD_ID,
+#   BLOODSTREAM_TOTAL_SHARDS, BLOODSTREAM_REPLICA_ID, BLOODSTREAM_COLLECTOR_ID
+#
+# Option A: Deterministic Rendezvous (HRW) hash sharding across N shards
+# sharding:
+#   mode: "hash"
+#   shard_id: 0
+#   total_shards: 4
+#   replica_id: "replica-a"
+#   replica_label: "replica"
+#   cluster: "prod-us-east-1"
+#   cluster_label: "cluster"
+#   external_labels:
+#     environment: "prod"
+#     region: "us-east-1"
+#
+# Option B: External OTel Operator Target Allocator (single source of truth for assignments)
+# sharding:
+#   mode: "target_allocator"
+#   target_allocator_url: "https://target-allocator.monitoring.svc:8443"
+#   collector_id: "scraper-0"
+#   refresh_interval: 30s
+#   timeout: 10s
+#   # bearer_token_file: "/etc/bloodstream/secrets/ta.token"
+#   # tls_config:
+#   #   ca_file: "/etc/bloodstream/certs/ca.pem"
+#   allow_private_ips: false
+#   replica_id: "replica-a"
+#   replica_label: "replica"
+#   cluster: "prod-us-east-1"
+#   cluster_label: "cluster"
+#   external_labels:
+#     environment: "prod"
+#     region: "us-east-1"
+
+scrape_configs:
+  - job_name: "bloodstream-scraper"
+    scrape_interval: 15s
+    scrape_timeout: 10s
+    metrics_path: "/metrics"
+    scheme: "http"
+    honor_labels: false
+    honor_timestamps: true
+    body_size_limit: 32MiB
+    sample_limit: 100000
+    include_untyped_as_gauge: true
+    compression: true
+    allow_private_ips: true
+    static_configs:
+      - targets:
+          - "127.0.0.1:9091"
+        labels:
+          env: "local"
+          service: "bloodstream-scraper"
+
+  - job_name: "node-exporter"
+    scrape_interval: 30s
+    scrape_timeout: 10s
+    metrics_path: "/metrics"
+    scheme: "https"
+    honor_labels: false
+    honor_timestamps: true
+    compression: true
+    allow_private_ips: false
+    # Optional bearer token authentication (mutually exclusive with bearer_token_file and basic_auth):
+    # bearer_token_file: "/etc/bloodstream/secrets/node-exporter.token"
+    # Optional custom CA bundle for private PKI:
+    # tls_config:
+    #   ca_file: "/etc/bloodstream/certs/ca.pem"
+    static_configs:
+      - targets:
+          - "node-1.example.com:9100"
+          - "node-2.example.com:9100"
+        labels:
+          env: "prod"
+          cluster: "primary"
+
+  # --- Dynamic service discovery & relabeling examples (uncomment to enable) ---
+  #
+  # - job_name: "file-sd-example"
+  #   scrape_interval: 15s
+  #   file_sd_configs:
+  #     - files:
+  #         - "/etc/bloodstream/targets/*.json"
+  #         - "/etc/bloodstream/targets/*.yaml"
+  #       refresh_interval: 30s
+  #   relabel_configs:
+  #     - source_labels: ["__meta_filepath"]
+  #       regex: ".*/([^/]+)\\.(json|ya?ml)"
+  #       target_label: "sd_file"
+  #       replacement: "$1"
+  #       action: replace
+  #   metric_relabel_configs:
+  #     - source_labels: ["__name__"]
+  #       regex: "go_memstats_.*"
+  #       action: drop
+  #
+  # - job_name: "http-sd-example"
+  #   scrape_interval: 30s
+  #   http_sd_configs:
+  #     - url: "https://sd.example.com/v1/targets"
+  #       refresh_interval: 60s
+  #       timeout: 15s
+  #       # bearer_token_file: "/etc/bloodstream/secrets/http-sd.token"
+  #       # tls_config:
+  #       #   ca_file: "/etc/bloodstream/certs/ca.pem"
+  #       allow_private_ips: false
+  #       max_response_bytes: 16MiB
+  #
+  # - job_name: "kubernetes-pods"
+  #   scrape_interval: 15s
+  #   kubernetes_sd_configs:
+  #     - role: pod
+  #       # Leave api_server empty for in-cluster discovery using serviceaccount token & CA.
+  #       # api_server: "https://kubernetes.default.svc:443"
+  #       namespaces:
+  #         names:
+  #           - "default"
+  #           - "monitoring"
+  #       # label_selector: "app.kubernetes.io/part-of=backend"
+  #       # field_selector: "status.phase=Running"
+  #       watch_timeout_secs: 300
+  #       resync_interval: 5m
+  #       allow_private_ips: true
+  #   relabel_configs:
+  #     - source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_scrape"]
+  #       regex: "true"
+  #       action: keep
+  #     - source_labels: ["__meta_kubernetes_pod_annotation_prometheus_io_path"]
+  #       regex: "(.+)"
+  #       target_label: "__metrics_path__"
+  #       replacement: "$1"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_pod_ip", "__meta_kubernetes_pod_annotation_prometheus_io_port"]
+  #       separator: ":"
+  #       regex: "([^:]+):(\\d+)"
+  #       target_label: "__address__"
+  #       replacement: "$1:$2"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_namespace"]
+  #       target_label: "namespace"
+  #       action: replace
+  #     - source_labels: ["__meta_kubernetes_pod_name"]
+  #       target_label: "pod"
+  #       action: replace
+  #   metric_relabel_configs:
+  #     - source_labels: ["__name__"]
+  #       regex: "debug_.*"
+  #       action: drop

@@ -1,0 +1,422 @@
+/// Deterministic phase-offset scrape scheduler and thread-safe target status registry.
+namespace bs_scrape
+
+/// Fixed non-zero seed used for deterministic target phase-offset hashing.
+priv const PHASE_HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15u64
+
+/// Nanoseconds per millisecond.
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Returns a deterministic phase offset in `[0, interval_ms)` for a scrape target.
+///
+/// Returns `0` when `interval_ms <= 1`.
+pub fn target_phase_offset_ms(job_name: str, instance: str, url: str, interval_ms: u64) -> u64 {
+    if interval_ms <= 1u64 {
+        return 0u64
+    }
+    let cap: u64 = job_name.len() + instance.len() + url.len() + 2u64
+    let key: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    key.push_str(job_name)
+    key.push_byte(0u8)
+    key.push_str(instance)
+    key.push_byte(0u8)
+    key.push_str(url)
+    let h: u64 = std.hash.xxh64(key.view_of(), PHASE_HASH_SEED)
+    h % interval_ms
+}
+
+/// Thread-safe runtime status store exposed on `/targets`.
+pub struct TargetRegistry {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<TargetStatus>>>
+}
+
+/// Creates a new registry initialized with `Unknown` health for every target.
+pub fn TargetRegistry.new(targets: [ScrapeTarget]) -> TargetRegistry {
+    let statuses: Vec<TargetStatus> = Vec.with_capacity(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: ScrapeTarget = targets[i]
+        statuses.push(TargetStatus {
+            job_name: t.job_name.clone()
+            instance: t.instance.clone()
+            url: redact_url_for_display(t.url)
+        })
+        i += 1u64
+    }
+    TargetRegistry {
+        inner: std.sync.Shared.new_mutex(move statuses)
+    }
+}
+
+/// Returns another handle sharing the same underlying status registry.
+pub fn TargetRegistry.share(r: TargetRegistry) -> TargetRegistry {
+    TargetRegistry {
+        inner: std.sync.Shared.share(r.inner)
+    }
+}
+
+/// Releases this handle to the underlying shared status registry.
+pub fn TargetRegistry.close(move r: TargetRegistry) {
+    let TargetRegistry { inner } = move r
+    std.sync.Shared.release_mutex<Vec<TargetStatus>>(move inner)
+}
+
+/// Returns the number of tracked targets.
+pub fn TargetRegistry.len(r: TargetRegistry) -> u64 {
+    std.sync.Shared.with_mutex(r.inner, |mut list| {
+        list.len()
+    })
+}
+
+/// Records a successful scrape outcome for target index `idx`.
+pub fn TargetRegistry.record_success(
+    r: TargetRegistry,
+    idx: u64,
+    scrape_time_ns: i64,
+    duration_sec: f64,
+    stats: ScrapeStats,
+) {
+    let unsupported: u64 = stats.unsupported_total()
+    std.sync.Shared.with_mutex(r.inner, |mut list| {
+        if idx < list.len() {
+            let cur: TargetStatus = list[idx]
+            list[idx] = TargetStatus {
+                job_name: cur.job_name.clone()
+                instance: cur.instance.clone()
+                url: cur.url.clone()
+                health: TargetHealth.Up
+                last_scrape_unix_ns: scrape_time_ns
+                last_duration_sec: duration_sec
+                last_samples_scraped: stats.samples_scraped
+                last_samples_emitted: stats.samples_emitted
+                last_unsupported_samples: unsupported
+                last_error: ""
+            }
+        }
+    })
+}
+
+/// Records a failed scrape outcome for target index `idx`.
+pub fn TargetRegistry.record_failure(
+    r: TargetRegistry,
+    idx: u64,
+    scrape_time_ns: i64,
+    duration_sec: f64,
+    err_msg: str,
+) {
+    let msg: str = err_msg.clone()
+    std.sync.Shared.with_mutex(r.inner, |mut list| {
+        if idx < list.len() {
+            let cur: TargetStatus = list[idx]
+            list[idx] = TargetStatus {
+                job_name: cur.job_name.clone()
+                instance: cur.instance.clone()
+                url: cur.url.clone()
+                health: TargetHealth.Down
+                last_scrape_unix_ns: scrape_time_ns
+                last_duration_sec: duration_sec
+                last_samples_scraped: 0u64
+                last_samples_emitted: 0u64
+                last_unsupported_samples: 0u64
+                last_error: msg.clone()
+            }
+        }
+    })
+}
+
+/// Returns a cloned snapshot of all target statuses in index order.
+pub fn TargetRegistry.snapshot(r: TargetRegistry) -> Vec<TargetStatus> {
+    std.sync.Shared.with_mutex(r.inner, |mut list| {
+        let out: Vec<TargetStatus> = Vec.with_capacity(list.len())
+        let i: u64 = 0u64
+        while i < list.len() {
+            let cur: TargetStatus = list[i]
+            out.push(TargetStatus {
+                job_name: cur.job_name.clone()
+                instance: cur.instance.clone()
+                url: cur.url.clone()
+                health: cur.health
+                last_scrape_unix_ns: cur.last_scrape_unix_ns
+                last_duration_sec: cur.last_duration_sec
+                last_samples_scraped: cur.last_samples_scraped
+                last_samples_emitted: cur.last_samples_emitted
+                last_unsupported_samples: cur.last_unsupported_samples
+                last_error: cur.last_error.clone()
+            })
+            i += 1u64
+        }
+        out
+    })
+}
+
+/// Renders the `/targets` JSON payload with properly escaped string fields.
+pub fn TargetRegistry.render_targets_json(r: TargetRegistry) -> str {
+    let snap: Vec<TargetStatus> = r.snapshot()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + snap.len() * 192u64)
+    out.push_str("{\"status\":\"success\",\"data\":{\"activeTargets\":[")
+    let i: u64 = 0u64
+    while i < snap.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let st: TargetStatus = snap[i]
+        out.push_str("{\"job\":")
+        push_json_str(mut out, st.job_name)
+        out.push_str(",\"instance\":")
+        push_json_str(mut out, st.instance)
+        out.push_str(",\"scrapeUrl\":")
+        push_json_str(mut out, st.url)
+        out.push_str(",\"health\":")
+        push_json_str(mut out, st.health.as_str())
+        out.push_str(",\"lastScrapeUnixNs\":")
+        out.push_i64(st.last_scrape_unix_ns)
+        out.push_str(",\"lastScrapeDuration\":")
+        push_json_f64(mut out, st.last_duration_sec)
+        out.push_str(",\"lastSamplesScraped\":")
+        out.push_u64(st.last_samples_scraped)
+        out.push_str(",\"lastSamplesEmitted\":")
+        out.push_u64(st.last_samples_emitted)
+        out.push_str(",\"lastUnsupportedSamples\":")
+        out.push_u64(st.last_unsupported_samples)
+        out.push_str(",\"lastError\":")
+        push_json_str(mut out, st.last_error)
+        out.push_byte(125u8)
+        i += 1u64
+    }
+    out.push_str("]}}")
+    out.into_str_lossy()
+}
+
+priv fn push_json_f64(mut out: std.bytes.Bytes, x: f64) {
+    let val: f64 = if std.f64.is_finite(x) { x } else { 0.0f64 }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, val)
+    out.push_str(tmp)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+}
+
+@derive(Copy, Eq, Show)
+priv struct TargetSlot {
+    interval_ns: u64
+    next_due_ns: u64
+    in_flight: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct DueCandidate {
+    next_due_ns: u64
+    idx: u64
+}
+
+/// Pure, deterministic bounded scrape scheduler state.
+pub struct ScrapeSchedule {
+    priv slots: Vec<TargetSlot>
+    priv max_concurrent: u64
+    priv active_in_flight: u64
+}
+
+/// Creates a new schedule with deterministic per-target phase offsets relative to `start_now_ns`.
+pub fn ScrapeSchedule.new(
+    targets: [ScrapeTarget],
+    start_now_ns: u64,
+    max_concurrent: u64,
+) -> ScrapeSchedule {
+    let slots: Vec<TargetSlot> = Vec.with_capacity(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let t: ScrapeTarget = targets[i]
+        let interval_ns: u64 = std.u64.saturating_mul(t.scrape_interval_ms, NS_PER_MS)
+        let offset_ms: u64 = target_phase_offset_ms(
+            t.job_name,
+            t.instance,
+            t.url,
+            t.scrape_interval_ms,
+        )
+        let offset_ns: u64 = std.u64.saturating_mul(offset_ms, NS_PER_MS)
+        slots.push(TargetSlot {
+            interval_ns
+            next_due_ns: std.u64.saturating_add(start_now_ns, offset_ns)
+            in_flight: false
+        })
+        i += 1u64
+    }
+    ScrapeSchedule {
+        slots
+        max_concurrent
+        active_in_flight: 0u64
+    }
+}
+
+/// Returns the number of targets currently marked in flight.
+pub fn ScrapeSchedule.in_flight_count(s: ScrapeSchedule) -> u64 {
+    s.active_in_flight
+}
+
+/// Returns the total number of scheduled targets.
+pub fn ScrapeSchedule.target_count(s: ScrapeSchedule) -> u64 {
+    s.slots.len()
+}
+
+priv fn advance_past_now(next_due_ns: u64, interval_ns: u64, now_ns: u64) -> u64 {
+    if interval_ns == 0u64 {
+        return std.u64.saturating_add(now_ns, 1u64)
+    }
+    if next_due_ns > now_ns {
+        return next_due_ns
+    }
+    let behind: u64 = now_ns - next_due_ns
+    let steps_minus_one: u64 = behind / interval_ns
+    let after_prev: u64 = std.u64.saturating_add(
+        next_due_ns,
+        std.u64.saturating_mul(steps_minus_one, interval_ns),
+    )
+    std.u64.saturating_add(after_prev, interval_ns)
+}
+
+/// Picks due, non-in-flight targets ordered by earliest `next_due_ns` (tie-break by index),
+/// bounded by `max_concurrent - active_in_flight`.
+///
+/// Each dispatched target is marked `in_flight` and its `next_due_ns` is advanced by whole
+/// multiples of `interval_ns` until strictly greater than `now_ns`.
+pub fn ScrapeSchedule.collect_due(mut s: ScrapeSchedule, now_ns: u64) -> Vec<u64> {
+    let picked: Vec<u64> = []
+    if s.active_in_flight >= s.max_concurrent {
+        return picked
+    }
+    let capacity: u64 = s.max_concurrent - s.active_in_flight
+    let due: Vec<DueCandidate> = []
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let slot: TargetSlot = s.slots[i]
+        if !slot.in_flight && slot.next_due_ns <= now_ns {
+            due.push(DueCandidate {
+                next_due_ns: slot.next_due_ns
+                idx: i
+            })
+        }
+        i += 1u64
+    }
+    if due.is_empty() {
+        return picked
+    }
+    due.sort_by { a, b =>
+        if a.next_due_ns < b.next_due_ns {
+            Ordering.Less
+        } else if a.next_due_ns > b.next_due_ns {
+            Ordering.Greater
+        } else if a.idx < b.idx {
+            Ordering.Less
+        } else if a.idx > b.idx {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let limit: u64 = if due.len() < capacity { due.len() } else { capacity }
+    let j: u64 = 0u64
+    while j < limit {
+        let idx: u64 = due[j].idx
+        let slot: TargetSlot = s.slots[idx]
+        s.slots[idx] = TargetSlot {
+            interval_ns: slot.interval_ns
+            next_due_ns: advance_past_now(slot.next_due_ns, slot.interval_ns, now_ns)
+            in_flight: true
+        }
+        s.active_in_flight += 1u64
+        picked.push(idx)
+        j += 1u64
+    }
+    picked
+}
+
+/// Marks target `idx` as no longer in flight and decrements `active_in_flight` (saturating).
+pub fn ScrapeSchedule.mark_done(mut s: ScrapeSchedule, idx: u64) {
+    if idx < s.slots.len() {
+        let slot: TargetSlot = s.slots[idx]
+        if slot.in_flight {
+            s.slots[idx] = TargetSlot {
+                interval_ns: slot.interval_ns
+                next_due_ns: slot.next_due_ns
+                in_flight: false
+            }
+            s.active_in_flight = std.u64.saturating_sub(s.active_in_flight, 1u64)
+        }
+    }
+}
+
+/// Returns the earliest `next_due_ns` among targets not currently in flight.
+pub fn ScrapeSchedule.next_wakeup_ns(s: ScrapeSchedule) -> Option<u64> {
+    let best: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.slots.len() {
+        let slot: TargetSlot = s.slots[i]
+        if !slot.in_flight {
+            match best {
+                .None => {
+                    best = .Some(slot.next_due_ns)
+                },
+                .Some(cur) => {
+                    if slot.next_due_ns < cur {
+                        best = .Some(slot.next_due_ns)
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Dispatch token sent from the scheduler loop to bounded scrape workers.
+@derive(Copy, Eq, Show)
+pub struct ScrapeJobToken {
+    pub target_idx: u64
+    pub scheduled_at_ns: u64
+}
+
+/// Computes a safe sleep duration in milliseconds until the next target becomes due.
+///
+/// Returns `0` when work is already due and concurrency capacity is available, or
+/// `max_poll_ms` when at maximum concurrency or when no targets are idle.
+pub fn next_sleep_ms(schedule: ScrapeSchedule, now_ns: u64, max_poll_ms: u64) -> u64 {
+    if schedule.active_in_flight >= schedule.max_concurrent {
+        return max_poll_ms
+    }
+    match schedule.next_wakeup_ns() {
+        .None => max_poll_ms,
+        .Some(due_ns) => {
+            if due_ns <= now_ns {
+                return 0u64
+            }
+            let diff_ns: u64 = due_ns - now_ns
+            let wait_ms: u64 = ((diff_ns - 1u64) / NS_PER_MS) + 1u64
+            if wait_ms < max_poll_ms { wait_ms } else { max_poll_ms }
+        },
+    }
+}

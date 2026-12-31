@@ -1,0 +1,235 @@
+/// Micro-benchmarks for `bs_scrape`: Prometheus 0.0.4 text exposition parsing.
+namespace bs_scrape
+
+priv fn build_bench_prom_text_1k() -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+    let fam: u64 = 0u64
+    while fam < 10u64 {
+        buf.push_str("# HELP app_service_gauge_${fam} Synthetic gauge family ${fam} for parser benchmarking.\n")
+        buf.push_str("# TYPE app_service_gauge_${fam} gauge\n")
+        let s: u64 = 0u64
+        while s < 100u64 {
+            let zone_idx: u64 = s % 3u64
+            let val: f64 = ((fam * 100u64) + s).to_f64() * 0.25f64
+            buf.push_str("app_service_gauge_${fam}{env=\"prod\",cluster=\"eu-west-1\",service=\"api-${fam}\",pod=\"pod-${s}\",zone=\"az-${zone_idx}\"} ${val}\n")
+            s += 1u64
+        }
+        fam += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn make_bench_ctx() -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: "bench-api"
+        instance: "10.0.0.10:9090"
+        target_labels: [("job", "bench-api"), ("instance", "10.0.0.10:9090"), ("region", "eu-west-1")]
+        scrape_time_ns: 1_798_420_000_000_000_000i64
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+    }
+}
+
+priv fn parse_chunked_4k(
+    data: [u8],
+    ctx: ParseTargetContext,
+    mut batch: bs_core.SampleBatch,
+    mut scratch: ScrapeScratch,
+) -> ScrapeStats fails { ScrapeError } {
+    let parser: TextParser = TextParser.new(ctx)
+    let chunk_size: u64 = 4_096u64
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let end: u64 = if pos + chunk_size < data.len { pos + chunk_size } else { data.len }
+        parser.feed(data[pos..end], mut batch, mut scratch)?
+        pos = end
+    }
+    parser.finish(mut batch, mut scratch)?
+}
+
+pub fn bench_parse_prometheus_text_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = build_bench_prom_text_1k()
+    let ctx: ParseTargetContext = make_bench_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Sanity-check fixture before timing.
+    let probe_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+    let probe_stats: ScrapeStats = parse_prometheus_text(
+        payload.view_of(),
+        ctx,
+        mut probe_batch,
+        mut scratch,
+    ) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert probe_stats.samples_scraped == 1_000u64
+    assert probe_stats.samples_emitted == 1_000u64
+    assert probe_batch.len() == 1_000u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scratch.reset()
+        let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+        match (try parse_prometheus_text(payload.view_of(), ctx, mut batch, mut scratch)) {
+            .Ok(_) => acc = std.u64.wrapping_add(acc, batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_parse_prometheus_text_chunked_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = build_bench_prom_text_1k()
+    let ctx: ParseTargetContext = make_bench_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Sanity-check fixture before timing.
+    let probe_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+    let probe_stats: ScrapeStats = parse_chunked_4k(
+        payload.view_of(),
+        ctx,
+        mut probe_batch,
+        mut scratch,
+    ) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert probe_stats.samples_scraped == 1_000u64
+    assert probe_stats.samples_emitted == 1_000u64
+    assert probe_batch.len() == 1_000u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scratch.reset()
+        let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+        match (try parse_chunked_4k(payload.view_of(), ctx, mut batch, mut scratch)) {
+            .Ok(_) => acc = std.u64.wrapping_add(acc, batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+priv fn build_bench_om_typed_mixed_1k() -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+
+    // 250 gauge samples (2 families x 125 series) -> 250 gauge rows
+    let gf: u64 = 0u64
+    while gf < 2u64 {
+        buf.push_str("# HELP app_mem_bytes_${gf} Synthetic gauge family ${gf}\n")
+        buf.push_str("# TYPE app_mem_bytes_${gf} gauge\n")
+        buf.push_str("# UNIT app_mem_bytes_${gf} bytes\n")
+        let s: u64 = 0u64
+        while s < 125u64 {
+            let zone: u64 = s % 3u64
+            let val: f64 = ((gf * 125u64) + s).to_f64() * 1.5f64
+            buf.push_str("app_mem_bytes_${gf}{env=\"prod\",pod=\"pod-${s}\",zone=\"az-${zone}\"} ${val}\n")
+            s += 1u64
+        }
+        gf += 1u64
+    }
+
+    // 250 counter samples (2 families x 125 series) -> 250 sum rows
+    let cf: u64 = 0u64
+    while cf < 2u64 {
+        buf.push_str("# HELP app_reqs_${cf} Synthetic counter family ${cf}\n")
+        buf.push_str("# TYPE app_reqs_${cf} counter\n")
+        buf.push_str("# UNIT app_reqs_${cf} requests\n")
+        let s: u64 = 0u64
+        while s < 125u64 {
+            let code: str = if (s % 5u64) == 0u64 { "500" } else { "200" }
+            let val: u64 = (cf * 1_000u64) + s + 1u64
+            buf.push_str("app_reqs_${cf}_total{env=\"prod\",route=\"/api/${s}\",status=\"${code}\"} ${val}\n")
+            s += 1u64
+        }
+        cf += 1u64
+    }
+
+    // 250 classic histogram samples (50 series x 5 lines: 3 buckets + sum + count) -> 50 histogram rows
+    buf.push_str("# HELP app_req_duration Synthetic histogram latency\n")
+    buf.push_str("# TYPE app_req_duration histogram\n")
+    buf.push_str("# UNIT app_req_duration seconds\n")
+    let hs: u64 = 0u64
+    while hs < 50u64 {
+        let b1: u64 = hs + 2u64
+        let b2: u64 = b1 + 5u64
+        let inf: u64 = b2 + 3u64
+        let sum_v: f64 = inf.to_f64() * 0.25f64
+        buf.push_str("app_req_duration_bucket{env=\"prod\",route=\"/h/${hs}\",le=\"0.1\"} ${b1}\n")
+        buf.push_str("app_req_duration_bucket{env=\"prod\",route=\"/h/${hs}\",le=\"0.5\"} ${b2}\n")
+        buf.push_str("app_req_duration_bucket{env=\"prod\",route=\"/h/${hs}\",le=\"+Inf\"} ${inf}\n")
+        buf.push_str("app_req_duration_sum{env=\"prod\",route=\"/h/${hs}\"} ${sum_v}\n")
+        buf.push_str("app_req_duration_count{env=\"prod\",route=\"/h/${hs}\"} ${inf}\n")
+        hs += 1u64
+    }
+
+    // 250 summary samples (50 series x 5 lines: 3 quantiles + sum + count) -> 50 summary rows
+    buf.push_str("# HELP app_rpc_latency Synthetic summary latency\n")
+    buf.push_str("# TYPE app_rpc_latency summary\n")
+    buf.push_str("# UNIT app_rpc_latency seconds\n")
+    let ss: u64 = 0u64
+    while ss < 50u64 {
+        let cnt: u64 = (ss + 1u64) * 10u64
+        let sum_v: f64 = cnt.to_f64() * 0.03f64
+        buf.push_str("app_rpc_latency{env=\"prod\",service=\"svc-${ss}\",quantile=\"0.5\"} 0.01\n")
+        buf.push_str("app_rpc_latency{env=\"prod\",service=\"svc-${ss}\",quantile=\"0.9\"} 0.05\n")
+        buf.push_str("app_rpc_latency{env=\"prod\",service=\"svc-${ss}\",quantile=\"0.99\"} 0.12\n")
+        buf.push_str("app_rpc_latency_sum{env=\"prod\",service=\"svc-${ss}\"} ${sum_v}\n")
+        buf.push_str("app_rpc_latency_count{env=\"prod\",service=\"svc-${ss}\"} ${cnt}\n")
+        ss += 1u64
+    }
+
+    buf.push_str("# EOF\n")
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub fn bench_parse_typed_mixed_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = build_bench_om_typed_mixed_1k()
+    let ctx: ParseTargetContext = make_bench_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Sanity-check fixture and exact per-table row counts before timing.
+    let probe_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let probe_state: TargetScrapeState = TargetScrapeState.default()
+    let probe_parser: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
+    let probe_stats: ScrapeStats = try {
+        probe_parser.feed(payload.view_of(), mut probe_batch, mut scratch)?
+        probe_parser.finish(mut probe_batch, mut scratch, mut probe_state)?
+    } catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert probe_stats.samples_scraped == 1_000u64
+    assert probe_stats.samples_emitted == 600u64
+    assert probe_batch.gauges.common.rows == 250u64
+    assert probe_batch.sums.common.rows == 250u64
+    assert probe_batch.histograms.common.rows == 50u64
+    assert probe_batch.summaries.common.rows == 50u64
+    assert probe_batch.total_rows() == 600u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scratch.reset()
+        let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let state: TargetScrapeState = TargetScrapeState.default()
+        let parser: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
+        let res: Result<ScrapeStats, ScrapeError> = try {
+            parser.feed(payload.view_of(), mut batch, mut scratch)?
+            parser.finish(mut batch, mut scratch, mut state)?
+        }
+        match res {
+            .Ok(_) => acc = std.u64.wrapping_add(acc, batch.total_rows()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}

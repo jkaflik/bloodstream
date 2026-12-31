@@ -1,0 +1,1104 @@
+/// Streaming HTTP scrape fetcher, bounded gzip/zstd decompression, authentication,
+/// pinned TLS CA roots helper, and synthetic Prometheus scrape metrics for `bs_scrape`.
+namespace bs_scrape
+
+const SCRAPE_READ_CHUNK_BYTES: u64 = 32_768u64
+const SCRAPE_DECOMP_STEP_BYTES: u64 = 65_536u64
+const SCRAPE_ZSTD_MAX_WINDOW_BYTES: u64 = 8_388_608u64
+const SCRAPE_MAX_EMPTY_READS: u32 = 64u32
+const SCRAPE_ACCEPT_HEADER: str = "text/plain;version=0.0.4;q=1.0,*/*;q=0.1"
+const SCRAPE_TYPED_ACCEPT_HEADER: str = "application/openmetrics-text;version=1.0.0;escaping=underscores;q=0.6,application/openmetrics-text;version=0.0.1;q=0.5,text/plain;version=0.0.4;q=0.4,*/*;q=0.1"
+const SCRAPE_USER_AGENT: str = "bloodstream-scraper/0.1.0"
+
+/// Custom TLS trust layer pinning outbound HTTPS scrapes strictly to a PEM CA bundle
+/// (fails closed if the bundle is empty).
+pub layer CaFileTlsRoots(ca_pem: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if ca_pem.is_empty() {
+            fail std.sys.io(std.sys.IoKind.Invalid, "empty CA bundle")
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ca_pem.len())
+        out.push_bytes(ca_pem.view_of())
+        std.sys.RootSource.Pem { bytes: out }
+    }
+}
+
+/// Reads a PEM CA bundle file from disk, failing closed with `ScrapeErrorKind.TlsConfig`
+/// if the file is unreadable or empty.
+pub fn load_ca_bundle(ca_file: str) -> Vec<u8> needs { std.sys.Fs } fails { ScrapeError } {
+    if ca_file.is_empty() {
+        fail ScrapeError { kind: ScrapeErrorKind.TlsConfig, msg: "empty ca_file path" }
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(ca_file)?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.TlsConfig,
+            msg: "failed to read CA bundle `$ca_file`: $err",
+        },
+    }
+    if bytes.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.TlsConfig,
+            msg: "CA bundle `$ca_file` is empty",
+        }
+    }
+    bytes
+}
+
+/// Formats a millisecond timeout as Prometheus `X-Prometheus-Scrape-Timeout-Seconds` text
+/// (for example `10000` -> `"10"`, `10500` -> `"10.5"`, `150` -> `"0.15"`).
+priv fn format_timeout_seconds(timeout_ms: u64) -> str {
+    let secs: u64 = timeout_ms / 1_000u64
+    let rem_ms: u64 = timeout_ms % 1_000u64
+    if rem_ms == 0u64 {
+        return "$secs"
+    }
+    let d1: u64 = rem_ms / 100u64
+    let d2: u64 = (rem_ms / 10u64) % 10u64
+    let d3: u64 = rem_ms % 10u64
+    if d3 != 0u64 {
+        "$secs.$d1$d2$d3"
+    } else if d2 != 0u64 {
+        "$secs.$d1$d2"
+    } else {
+        "$secs.$d1"
+    }
+}
+
+priv fn read_secret_file(path: str, kind_label: str) -> str needs { std.sys.Fs } fails { ScrapeError } {
+    let raw: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "failed to read $kind_label file `$path`",
+        },
+        std.Malformed { .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is not valid UTF-8",
+        },
+    }
+    let trimmed: str = raw.trim()
+    std.text.zeroize(mut raw)
+    if trimmed.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "$kind_label file `$path` is empty",
+        }
+    }
+    trimmed
+}
+
+priv fn effective_body_limit(target: ScrapeTarget) -> u64 {
+    if target.body_size_limit == 0u64 { DEFAULT_BODY_SIZE_LIMIT } else { target.body_size_limit }
+}
+
+priv fn effective_timeout_ms(target: ScrapeTarget) -> u64 {
+    if target.scrape_timeout_ms == 0u64 { DEFAULT_SCRAPE_TIMEOUT_MS } else { target.scrape_timeout_ms }
+}
+
+/// Validates TLS settings fail-closed, sets Prometheus scrape headers and timeouts, and
+/// applies bearer or basic authentication to construct an outbound `http.ClientRequest`.
+///
+/// Note: Blood 0.0.28 `http.ClientRequest` does not expose a per-request TLS SNI override;
+/// if `target.tls_config.server_name` is non-empty and differs from the URL host, this
+/// function fails closed with `ScrapeErrorKind.TlsConfig`.
+/// Builds a fully configured HTTP scrape request for `target` negotiating OpenMetrics 1.0
+/// and Prometheus text exposition 0.0.4.
+pub fn build_typed_scrape_request(target: ScrapeTarget) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    build_scrape_request_with_accept(target, SCRAPE_TYPED_ACCEPT_HEADER)?
+}
+
+/// Builds a fully configured HTTP scrape request for `target` (legacy M1 0.0.4 Accept header).
+pub fn build_scrape_request(target: ScrapeTarget) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    build_scrape_request_with_accept(target, SCRAPE_ACCEPT_HEADER)?
+}
+
+priv fn build_scrape_request_with_accept(target: ScrapeTarget, accept_header: str) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    validate_tls_config(target.tls_config, target.job_name) catch {
+        ConfigError { msg } => fail ScrapeError {
+            kind: ScrapeErrorKind.TlsConfig,
+            msg: msg,
+        },
+    }
+    if !target.tls_config.server_name.is_empty() {
+        let parsed: http.Url = http.parse_url(target.url) catch {
+            http.BadUrl { url } => fail ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: "invalid scrape target URL `${redact_url_for_display(url)}`",
+            },
+        }
+        if !std.text.eq_ignore_ascii_case(parsed.host, target.tls_config.server_name) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.TlsConfig,
+                msg: "job `${target.job_name}`: tls_config.server_name override (`${target.tls_config.server_name}`) is not supported by Blood 0.0.28 http.ClientRequest",
+            }
+        }
+    }
+
+    let timeout_ms: u64 = effective_timeout_ms(target)
+    let limit: u64 = effective_body_limit(target)
+    let accept_encoding: str = if target.compression { "gzip, zstd" } else { "identity" }
+    let timeout_hdr: str = format_timeout_seconds(timeout_ms)
+
+    let req: http.ClientRequest = http.ClientRequest.get(target.url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(limit)
+
+    req = try {
+        req.with_header("Accept", accept_header)?
+            .with_header("Accept-Encoding", accept_encoding)?
+            .with_header("User-Agent", SCRAPE_USER_AGENT)?
+            .with_header("X-Prometheus-Scrape-Timeout-Seconds", timeout_hdr)?
+    } catch {
+        err => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "failed to set scrape request header: $err",
+        },
+    }
+
+    let has_bearer: bool = !target.bearer_token.is_empty() || !target.bearer_token_file.is_empty()
+    if !target.bearer_token.is_empty() && !target.bearer_token_file.is_empty() {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.AuthConfig,
+            msg: "job `${target.job_name}`: bearer_token and bearer_token_file are mutually exclusive",
+        }
+    }
+    if target.basic_auth is .Some(ba) {
+        if has_bearer {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "job `${target.job_name}`: basic_auth and bearer_token are mutually exclusive",
+            }
+        }
+        if !ba.password.is_empty() && !ba.password_file.is_empty() {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "job `${target.job_name}`: basic_auth password and password_file are mutually exclusive",
+            }
+        }
+        let pass: str = if !ba.password_file.is_empty() {
+            read_secret_file(ba.password_file, "basic_auth password")?
+        } else {
+            ba.password.clone()
+        }
+        defer std.text.zeroize(mut pass)
+        let creds: str = "${ba.username}:$pass"
+        defer std.text.zeroize(mut creds)
+        let encoded: str = std.enc.base64_str(creds, std.enc.Base64.Standard)
+        defer std.text.zeroize(mut encoded)
+        let auth_value: str = "Basic $encoded"
+        defer std.text.zeroize(mut auth_value)
+        req = try {
+            req.with_header("Authorization", auth_value)?
+        } catch {
+            err => fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "invalid basic auth Authorization header: $err",
+            },
+        }
+    } else if has_bearer {
+        let token: str = if !target.bearer_token_file.is_empty() {
+            read_secret_file(target.bearer_token_file, "bearer_token")?
+        } else {
+            target.bearer_token.clone()
+        }
+        defer std.text.zeroize(mut token)
+        req = try {
+            req.with_bearer(token)?
+        } catch {
+            err => fail ScrapeError {
+                kind: ScrapeErrorKind.AuthConfig,
+                msg: "invalid bearer token: $err",
+            },
+        }
+    }
+
+    req
+}
+
+@derive(Copy, Eq)
+priv enum ScrapeContentEncoding {
+    Identity
+    Gzip
+    Zstd
+}
+
+/// Negotiates the text exposition format (`PrometheusText` or `OpenMetrics`) from HTTP response headers.
+pub fn negotiate_exposition_format(headers: http.ClientHeaders) -> ExpositionFormat fails { ScrapeError } {
+    let ct_opt: Option<str> = headers.get("Content-Type")
+    let .Some(ct) = ct_opt else { return ExpositionFormat.PrometheusText }
+    let media_raw: str = match (try std.text.find(ct, ";")) {
+        .Ok(semi_pos) => ct[0u64..semi_pos].clone(),
+        .Err(_) => ct.clone(),
+    }
+    let media: str = media_raw.trim()
+    if media.is_empty() || std.text.eq_ignore_ascii_case(media, "text/plain") {
+        return ExpositionFormat.PrometheusText
+    }
+    if std.text.eq_ignore_ascii_case(media, "application/openmetrics-text") {
+        return ExpositionFormat.OpenMetrics
+    }
+    fail ScrapeError {
+        kind: ScrapeErrorKind.Parse,
+        msg: "unsupported scrape Content-Type `$media`",
+    }
+}
+
+priv fn validate_content_type(headers: http.ClientHeaders) fails { ScrapeError } {
+    let ct_opt: Option<str> = headers.get("Content-Type")
+    let .Some(ct) = ct_opt else { return }
+    let media_raw: str = match (try std.text.find(ct, ";")) {
+        .Ok(semi_pos) => ct[0u64..semi_pos].clone(),
+        .Err(_) => ct.clone(),
+    }
+    let media: str = media_raw.trim()
+    if std.text.eq_ignore_ascii_case(media, "application/openmetrics-text") {
+        fail ScrapeError {
+            kind: ScrapeErrorKind.Parse,
+            msg: "OpenMetrics exposition format is not supported yet (expected Prometheus text 0.0.4)",
+        }
+    }
+}
+
+priv fn parse_content_encoding(headers: http.ClientHeaders) -> ScrapeContentEncoding fails { ScrapeError } {
+    let lines: Vec<str> = headers.get_all("Content-Encoding")
+    let selected: ScrapeContentEncoding = ScrapeContentEncoding.Identity
+    let seen_non_identity: bool = false
+    let seen_token: bool = false
+    for i in 0u64..lines.len() {
+        let parts: Vec<str> = lines[i].split(",")
+        for j in 0u64..parts.len() {
+            let tok: str = parts[j].trim()
+            if tok.is_empty() {
+                continue
+            }
+            if seen_non_identity {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Decompress,
+                    msg: "stacked Content-Encoding is not supported",
+                }
+            }
+            if std.text.eq_ignore_ascii_case(tok, "identity") {
+                if seen_token && seen_non_identity {
+                    fail ScrapeError {
+                        kind: ScrapeErrorKind.Decompress,
+                        msg: "stacked Content-Encoding is not supported",
+                    }
+                }
+                seen_token = true
+                continue
+            }
+            if seen_token {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Decompress,
+                    msg: "stacked Content-Encoding is not supported",
+                }
+            }
+            if std.text.eq_ignore_ascii_case(tok, "gzip") {
+                selected = ScrapeContentEncoding.Gzip
+                seen_non_identity = true
+                seen_token = true
+            } else if std.text.eq_ignore_ascii_case(tok, "zstd") {
+                selected = ScrapeContentEncoding.Zstd
+                seen_non_identity = true
+                seen_token = true
+            } else {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Decompress,
+                    msg: "unsupported Content-Encoding `$tok`",
+                }
+            }
+        }
+    }
+    selected
+}
+
+priv fn map_client_error(err: http.ClientError) -> ScrapeError {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Timeout,
+                msg: err.describe(),
+            },
+            http.RequestError.InvalidUrl { .. } => ScrapeError {
+                kind: ScrapeErrorKind.InvalidTarget,
+                msg: err.describe(),
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.Transport,
+                msg: err.describe(),
+            },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.BodyTooLarge { .. } => ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: err.describe(),
+                status_code: status,
+            },
+            http.ResponseError.Decode { .. } => ScrapeError {
+                kind: ScrapeErrorKind.Decompress,
+                msg: err.describe(),
+                status_code: status,
+            },
+            _ => ScrapeError {
+                kind: ScrapeErrorKind.HttpStatus,
+                msg: err.describe(),
+                status_code: status,
+            },
+        },
+    }
+}
+
+priv fn map_gzip_error(err: std.compress.gzip.Error, limit: u64) -> ScrapeError {
+    match err {
+        std.compress.gzip.Error.OutputTooLarge => ScrapeError {
+            kind: ScrapeErrorKind.BodyTooLarge,
+            msg: "gzip decompressed body exceeded limit ($limit bytes)",
+        },
+        std.compress.gzip.Error.BadMagic => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "invalid gzip header",
+        },
+        std.compress.gzip.Error.Corrupt => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "corrupt gzip payload",
+        },
+        std.compress.gzip.Error.Truncated => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "truncated gzip payload",
+        },
+        std.compress.gzip.Error.ChecksumMismatch => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "gzip checksum or length mismatch",
+        },
+    }
+}
+
+priv fn map_zstd_error(err: std.compress.zstd.Error, limit: u64) -> ScrapeError {
+    match err {
+        std.compress.zstd.Error.OutputTooLarge => ScrapeError {
+            kind: ScrapeErrorKind.BodyTooLarge,
+            msg: "zstd decompressed body exceeded limit ($limit bytes)",
+        },
+        std.compress.zstd.Error.WindowTooLarge => ScrapeError {
+            kind: ScrapeErrorKind.BodyTooLarge,
+            msg: "zstd frame window exceeded limit ($limit bytes)",
+        },
+        std.compress.zstd.Error.BadMagic => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "invalid zstd frame magic",
+        },
+        std.compress.zstd.Error.Corrupt => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "corrupt zstd payload",
+        },
+        std.compress.zstd.Error.Truncated => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "truncated zstd payload",
+        },
+        std.compress.zstd.Error.ChecksumMismatch => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "zstd checksum mismatch",
+        },
+        std.compress.zstd.Error.UnsupportedDict => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "zstd payload requires unsupported dictionary",
+        },
+        std.compress.zstd.Error.DictMismatch => ScrapeError {
+            kind: ScrapeErrorKind.Decompress,
+            msg: "zstd dictionary mismatch",
+        },
+    }
+}
+
+priv fn close_body_quiet(move handle: http.BodyHandle) needs { http.Client } {
+    http.Client.close_body(move handle) ?? ()
+}
+
+priv fn next_step_cap(limit: u64, decoded_bytes: u64) -> u64 {
+    let rem: u64 = std.u64.saturating_sub(limit, decoded_bytes)
+    std.num.min<u64>(SCRAPE_DECOMP_STEP_BYTES, std.num.max<u64>(1u64, rem))
+}
+
+priv fn emit_decomp_buf(
+    mut decomp_buf: Vec<u8>,
+    limit: u64,
+    mut decoded_bytes: u64,
+    on_chunk: |[u8]| -> Result<(), ScrapeError> from { on_chunk },
+) fails { ScrapeError } {
+    let produced: u64 = decomp_buf.len()
+    if produced == 0u64 {
+        return
+    }
+    if produced > std.u64.saturating_sub(limit, decoded_bytes) {
+        decomp_buf.clear()
+        fail ScrapeError {
+            kind: ScrapeErrorKind.BodyTooLarge,
+            msg: "decompressed scrape body exceeded limit ($limit bytes)",
+        }
+    }
+    decoded_bytes += produced
+    let res: Result<(), ScrapeError> = on_chunk(decomp_buf.view_of())
+    decomp_buf.clear()
+    match res {
+        .Ok(()) => (),
+        .Err(err) => fail err,
+    }
+}
+
+priv fn stream_identity(
+    mut handle: http.BodyHandle,
+    limit: u64,
+    on_chunk: |[u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (u64, u64) needs { http.Client } fails { ScrapeError } {
+    let wire_bytes: u64 = 0u64
+    let empty_reads: u32 = 0u32
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, SCRAPE_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_client_error(err),
+        }
+        let n: u64 = chunk.data.len()
+        if n > std.u64.saturating_sub(limit, wire_bytes) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "scrape response body exceeded limit ($limit bytes)",
+            }
+        }
+        wire_bytes += n
+        if n > 0u64 {
+            empty_reads = 0u32
+            match on_chunk(chunk.data.view_of()) {
+                .Ok(()) => (),
+                .Err(err) => fail err,
+            }
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= SCRAPE_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "scrape response stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    (wire_bytes, wire_bytes)
+}
+
+priv fn stream_gzip(
+    mut handle: http.BodyHandle,
+    limit: u64,
+    mut scratch: ScrapeScratch,
+    on_chunk: |[u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (u64, u64) needs { http.Client } fails { ScrapeError } {
+    let dec: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: limit },
+    )
+    let wire_bytes: u64 = 0u64
+    let decoded_bytes: u64 = 0u64
+    let empty_reads: u32 = 0u32
+    let empty_slice: [u8] = []
+    scratch.decomp_buf.clear()
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, SCRAPE_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_client_error(err),
+        }
+        let n: u64 = chunk.data.len()
+        if n > std.u64.saturating_sub(limit, wire_bytes) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "compressed scrape response body exceeded limit ($limit bytes)",
+            }
+        }
+        wire_bytes += n
+        if n > 0u64 {
+            empty_reads = 0u32
+            let step_cap: u64 = next_step_cap(limit, decoded_bytes)
+            let (_, produced): (u64, u64) = try {
+                dec.push_bounded(chunk.data.view_of(), step_cap, mut scratch.decomp_buf)?
+            } catch {
+                err => fail map_gzip_error(err, limit),
+            }
+            emit_decomp_buf(mut scratch.decomp_buf, limit, mut decoded_bytes, on_chunk)?
+            while produced > 0u64 {
+                let drain_cap: u64 = next_step_cap(limit, decoded_bytes)
+                let (_, more): (u64, u64) = try {
+                    dec.push_bounded(empty_slice, drain_cap, mut scratch.decomp_buf)?
+                } catch {
+                    err => fail map_gzip_error(err, limit),
+                }
+                emit_decomp_buf(mut scratch.decomp_buf, limit, mut decoded_bytes, on_chunk)?
+                produced = more
+            }
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= SCRAPE_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "scrape response stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if wire_bytes == 0u64 {
+        return (0u64, 0u64)
+    }
+    while !dec.is_finished() {
+        let fin_cap: u64 = next_step_cap(limit, decoded_bytes)
+        let made: u64 = try {
+            dec.finish_bounded(fin_cap, mut scratch.decomp_buf)?
+        } catch {
+            err => fail map_gzip_error(err, limit),
+        }
+        emit_decomp_buf(mut scratch.decomp_buf, limit, mut decoded_bytes, on_chunk)?
+        if made == 0u64 && !dec.is_finished() {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.Decompress,
+                msg: "gzip decoder stalled before finishing stream",
+            }
+        }
+    }
+    (wire_bytes, decoded_bytes)
+}
+
+priv fn stream_zstd(
+    mut handle: http.BodyHandle,
+    limit: u64,
+    mut scratch: ScrapeScratch,
+    on_chunk: |[u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (u64, u64) needs { http.Client } fails { ScrapeError } {
+    let max_window: u64 = std.num.min<u64>(limit, SCRAPE_ZSTD_MAX_WINDOW_BYTES)
+    let dec: std.compress.zstd.Decoder = std.compress.zstd.Decoder.with_options(
+        std.compress.zstd.DecodeOptions.strict_window(limit, max_window),
+    )
+    let wire_bytes: u64 = 0u64
+    let decoded_bytes: u64 = 0u64
+    let empty_reads: u32 = 0u32
+    let empty_slice: [u8] = []
+    scratch.decomp_buf.clear()
+    loop {
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, SCRAPE_READ_CHUNK_BYTES)?
+        } catch {
+            err => fail map_client_error(err),
+        }
+        let n: u64 = chunk.data.len()
+        if n > std.u64.saturating_sub(limit, wire_bytes) {
+            fail ScrapeError {
+                kind: ScrapeErrorKind.BodyTooLarge,
+                msg: "compressed scrape response body exceeded limit ($limit bytes)",
+            }
+        }
+        wire_bytes += n
+        if n > 0u64 {
+            empty_reads = 0u32
+            let data: [u8] = chunk.data.view_of()
+            let at: u64 = 0u64
+            loop {
+                let step_cap: u64 = next_step_cap(limit, decoded_bytes)
+                let slice: [u8] = if at < data.len() { data[at..data.len()] } else { empty_slice }
+                let (consumed, produced): (u64, u64) = try {
+                    dec.push_bounded(slice, step_cap, mut scratch.decomp_buf)?
+                } catch {
+                    err => fail map_zstd_error(err, limit),
+                }
+                at += consumed
+                emit_decomp_buf(mut scratch.decomp_buf, limit, mut decoded_bytes, on_chunk)?
+                if at >= data.len() && produced == 0u64 {
+                    break
+                }
+                if consumed == 0u64 && produced == 0u64 {
+                    fail ScrapeError {
+                        kind: ScrapeErrorKind.Decompress,
+                        msg: "zstd decoder made no progress",
+                    }
+                }
+            }
+        } else if !chunk.done {
+            empty_reads += 1u32
+            if empty_reads >= SCRAPE_MAX_EMPTY_READS {
+                fail ScrapeError {
+                    kind: ScrapeErrorKind.Transport,
+                    msg: "scrape response stalled with repeated empty reads",
+                }
+            }
+        }
+        if chunk.done {
+            break
+        }
+    }
+    if wire_bytes == 0u64 {
+        return (0u64, 0u64)
+    }
+    let _ = try {
+        dec.finish_reuse(mut scratch.decomp_buf)?
+    } catch {
+        err => fail map_zstd_error(err, limit),
+    }
+    emit_decomp_buf(mut scratch.decomp_buf, limit, mut decoded_bytes, on_chunk)?
+    (wire_bytes, decoded_bytes)
+}
+
+/// Fetches a Prometheus scrape target over `http.Client`, enforces HTTP 200, wire and
+/// decompressed body size limits, streams decoded chunks to `on_chunk`, and always closes
+/// the linear `http.BodyHandle` on every exit path.
+///
+/// Returns `(wire_bytes, decoded_bytes)`.
+pub fn fetch_and_stream_scrape(
+    target: ScrapeTarget,
+    mut scratch: ScrapeScratch,
+    on_chunk: |[u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (u64, u64) needs { http.Client, std.sys.Fs } fails { ScrapeError } {
+    let req: http.ClientRequest = build_scrape_request(target)?
+    let limit: u64 = effective_body_limit(target)
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.InvalidUrl { .. }, .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "invalid scrape target URL `${redact_url_for_display(target.url)}`",
+        },
+        err => fail map_client_error(err),
+    }
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status != 200u16 {
+        close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "scrape target `${redact_url_for_display(target.url)}` returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let encoding_res: Result<ScrapeContentEncoding, ScrapeError> = try {
+        validate_content_type(headers)?
+        .Ok(parse_content_encoding(headers)?)
+    } catch {
+        err => .Err(err),
+    }
+    let encoding: ScrapeContentEncoding = match encoding_res {
+        .Ok(enc) => enc,
+        .Err(err) => {
+            close_body_quiet(move handle)
+            fail err
+        },
+    }
+
+    scratch.decomp_buf.clear()
+    let stream_res: Result<(u64, u64), ScrapeError> = try {
+        let counts: (u64, u64) = match encoding {
+            ScrapeContentEncoding.Identity => stream_identity(mut handle, limit, on_chunk)?,
+            ScrapeContentEncoding.Gzip => stream_gzip(mut handle, limit, mut scratch, on_chunk)?,
+            ScrapeContentEncoding.Zstd => stream_zstd(mut handle, limit, mut scratch, on_chunk)?,
+        }
+        .Ok(counts)
+    } catch {
+        err => .Err(err),
+    }
+    scratch.decomp_buf.clear()
+    close_body_quiet(move handle)
+
+    match stream_res {
+        .Ok(counts) => counts,
+        .Err(err) => fail err,
+    }
+}
+
+/// Fetches a Prometheus or OpenMetrics scrape target over `http.Client`, negotiates the
+/// exposition format (`OpenMetrics` vs `PrometheusText`) from `Content-Type`, enforces HTTP 200,
+/// wire/decompressed body size limits, streams decoded chunks to `on_chunk(fmt, chunk)`, and
+/// closes the linear `http.BodyHandle` on every exit path.
+///
+/// Returns `(format, wire_bytes, decoded_bytes)`.
+pub fn fetch_and_stream_scrape_typed(
+    target: ScrapeTarget,
+    mut scratch: ScrapeScratch,
+    on_chunk: |ExpositionFormat, [u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (ExpositionFormat, u64, u64) needs { http.Client, std.sys.Fs } fails { ScrapeError } {
+    let req: http.ClientRequest = build_typed_scrape_request(target)?
+    let limit: u64 = effective_body_limit(target)
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.InvalidUrl { .. }, .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "invalid scrape target URL `${redact_url_for_display(target.url)}`",
+        },
+        err => fail map_client_error(err),
+    }
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status != 200u16 {
+        close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "scrape target `${redact_url_for_display(target.url)}` returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let neg_res: Result<(ExpositionFormat, ScrapeContentEncoding), ScrapeError> = try {
+        let fmt: ExpositionFormat = negotiate_exposition_format(headers)?
+        let enc: ScrapeContentEncoding = parse_content_encoding(headers)?
+        .Ok((fmt, enc))
+    } catch {
+        err => .Err(err),
+    }
+    let (fmt, encoding): (ExpositionFormat, ScrapeContentEncoding) = match neg_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            close_body_quiet(move handle)
+            fail err
+        },
+    }
+
+    scratch.decomp_buf.clear()
+    let stream_res: Result<(u64, u64), ScrapeError> = try {
+        let counts: (u64, u64) = match encoding {
+            ScrapeContentEncoding.Identity => stream_identity(mut handle, limit, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+            ScrapeContentEncoding.Gzip => stream_gzip(mut handle, limit, mut scratch, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+            ScrapeContentEncoding.Zstd => stream_zstd(mut handle, limit, mut scratch, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+        }
+        .Ok(counts)
+    } catch {
+        err => .Err(err),
+    }
+    scratch.decomp_buf.clear()
+    close_body_quiet(move handle)
+
+    match stream_res {
+        .Ok((wire_bytes, decoded_bytes)) => (fmt, wire_bytes, decoded_bytes),
+        .Err(err) => fail err,
+    }
+}
+
+/// Emits the four standard Prometheus synthetic scrape metrics (`up`,
+/// `scrape_duration_seconds`, `scrape_samples_scraped`, and
+/// `scrape_samples_post_metric_relabeling`) as gauges into a typed `bs_core.TypedMetricBatch`.
+pub fn emit_synthetic_scrape_metrics_typed(
+    target: ScrapeTarget,
+    scrape_time_ns: i64,
+    up: bool,
+    duration_sec: f64,
+    samples_scraped: u64,
+    samples_emitted: u64,
+    mut batch: bs_core.TypedMetricBatch,
+) {
+    let (eff_job, eff_instance): (str, str) =
+        resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
+    let svc_id: u32 = batch.strings.intern(eff_job)
+    let inst_id: u32 = batch.strings.intern(eff_instance)
+
+    let attr_keys: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let attr_vals: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let base_attr_bytes: u64 = eff_job.len() + eff_instance.len()
+    for i in 0u64..target.labels.len() {
+        let (lk, lv): (str, str) = target.labels[i]
+        if lk == "job" || lk == "instance" {
+            continue
+        }
+        attr_keys.push(batch.strings.intern(lk))
+        attr_vals.push(batch.strings.intern(lv))
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, lk.len() + lv.len())
+    }
+    let res_keys: Vec<u32> = Vec.with_capacity(2u64)
+    let res_vals: Vec<u32> = Vec.with_capacity(2u64)
+    if !eff_job.is_empty() {
+        res_keys.push(batch.strings.intern("service.name"))
+        res_vals.push(svc_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 12u64 + eff_job.len())
+    }
+    if !eff_instance.is_empty() {
+        res_keys.push(batch.strings.intern("service.instance.id"))
+        res_vals.push(inst_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 19u64 + eff_instance.len())
+    }
+
+    let up_id: u32 = batch.strings.intern("up")
+    let dur_id: u32 = batch.strings.intern("scrape_duration_seconds")
+    let sec_id: u32 = batch.strings.intern("s")
+    let scraped_id: u32 = batch.strings.intern("scrape_samples_scraped")
+    let post_id: u32 = batch.strings.intern("scrape_samples_post_metric_relabeling")
+    let up_val: f64 = if up { 1.0 } else { 0.0 }
+
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: up_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        up_val,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 2u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: dur_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: sec_id
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        duration_sec,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 24u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: scraped_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        samples_scraped.to_f64(),
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 22u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: post_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        samples_emitted.to_f64(),
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 37u64),
+    )
+}
+
+/// Emits staleness markers (`FLAG_NO_RECORDED_VALUE` + `StaleNaN`) for the four synthetic
+/// scrape metrics (`up`, `scrape_duration_seconds`, `scrape_samples_scraped`, and
+/// `scrape_samples_post_metric_relabeling`) when a target is permanently removed.
+/// Returns `4u64` (number of staleness markers emitted).
+pub fn emit_synthetic_scrape_stale_typed(
+    target: ScrapeTarget,
+    stale_time_ns: i64,
+    mut batch: bs_core.TypedMetricBatch,
+) -> u64 {
+    let (eff_job, eff_instance): (str, str) =
+        resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
+    let svc_id: u32 = batch.strings.intern(eff_job)
+    let inst_id: u32 = batch.strings.intern(eff_instance)
+
+    let attr_keys: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let attr_vals: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let base_attr_bytes: u64 = eff_job.len() + eff_instance.len()
+    for i in 0u64..target.labels.len() {
+        let (lk, lv): (str, str) = target.labels[i]
+        if lk == "job" || lk == "instance" {
+            continue
+        }
+        attr_keys.push(batch.strings.intern(lk))
+        attr_vals.push(batch.strings.intern(lv))
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, lk.len() + lv.len())
+    }
+    let res_keys: Vec<u32> = Vec.with_capacity(2u64)
+    let res_vals: Vec<u32> = Vec.with_capacity(2u64)
+    if !eff_job.is_empty() {
+        res_keys.push(batch.strings.intern("service.name"))
+        res_vals.push(svc_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 12u64 + eff_job.len())
+    }
+    if !eff_instance.is_empty() {
+        res_keys.push(batch.strings.intern("service.instance.id"))
+        res_vals.push(inst_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 19u64 + eff_instance.len())
+    }
+
+    let up_id: u32 = batch.strings.intern("up")
+    let dur_id: u32 = batch.strings.intern("scrape_duration_seconds")
+    let sec_id: u32 = batch.strings.intern("s")
+    let scraped_id: u32 = batch.strings.intern("scrape_samples_scraped")
+    let post_id: u32 = batch.strings.intern("scrape_samples_post_metric_relabeling")
+    let stale_v: f64 = bs_core.stale_nan()
+
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: up_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 2u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: dur_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: sec_id
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 24u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: scraped_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 22u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: post_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: stale_time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        },
+        stale_v,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 37u64),
+    )
+    4u64
+}
+
+/// Emits the four standard Prometheus synthetic scrape metrics (`up`,
+/// `scrape_duration_seconds`, `scrape_samples_scraped`, and
+/// `scrape_samples_post_metric_relabeling`) as gauges into `batch`.
+pub fn emit_synthetic_scrape_metrics(
+    target: ScrapeTarget,
+    scrape_time_ns: i64,
+    up: bool,
+    duration_sec: f64,
+    samples_scraped: u64,
+    samples_emitted: u64,
+    mut batch: bs_core.SampleBatch,
+) {
+    let (eff_job, eff_instance): (str, str) =
+        resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
+    let attr_keys: Vec<str> = Vec.with_capacity(target.labels.len())
+    let attr_vals: Vec<str> = Vec.with_capacity(target.labels.len())
+    for i in 0u64..target.labels.len() {
+        let (lk, lv): (str, str) = target.labels[i]
+        if lk == "job" || lk == "instance" {
+            continue
+        }
+        attr_keys.push(lk.clone())
+        attr_vals.push(lv.clone())
+    }
+    let res_keys: Vec<str> = Vec.with_capacity(2u64)
+    let res_vals: Vec<str> = Vec.with_capacity(2u64)
+    if !eff_job.is_empty() {
+        res_keys.push("service.name")
+        res_vals.push(eff_job.clone())
+    }
+    if !eff_instance.is_empty() {
+        res_keys.push("service.instance.id")
+        res_vals.push(eff_instance.clone())
+    }
+    let up_val: f64 = if up { 1.0 } else { 0.0 }
+
+    batch.push_sample(
+        "up", eff_job, eff_instance, "", "",
+        0i64, scrape_time_ns, up_val, 0u32,
+        attr_keys.view_of(), attr_vals.view_of(),
+        res_keys.view_of(), res_vals.view_of(),
+    )
+    batch.push_sample(
+        "scrape_duration_seconds", eff_job, eff_instance, "", "s",
+        0i64, scrape_time_ns, duration_sec, 0u32,
+        attr_keys.view_of(), attr_vals.view_of(),
+        res_keys.view_of(), res_vals.view_of(),
+    )
+    batch.push_sample(
+        "scrape_samples_scraped", eff_job, eff_instance, "", "",
+        0i64, scrape_time_ns, samples_scraped.to_f64(), 0u32,
+        attr_keys.view_of(), attr_vals.view_of(),
+        res_keys.view_of(), res_vals.view_of(),
+    )
+    batch.push_sample(
+        "scrape_samples_post_metric_relabeling", eff_job, eff_instance, "", "",
+        0i64, scrape_time_ns, samples_emitted.to_f64(), 0u32,
+        attr_keys.view_of(), attr_vals.view_of(),
+        res_keys.view_of(), res_vals.view_of(),
+    )
+}

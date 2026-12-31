@@ -1,0 +1,471 @@
+/// End-to-end single-target scrape execution tying HTTP streaming, text parsing,
+/// synthetic scrape metrics, `TargetRegistry`, and `ScraperMetrics` together.
+namespace bs_scrape
+
+/// Per-worker reusable scratch pair separating HTTP decompression from text parsing
+/// so streaming callbacks never alias mutable borrows.
+pub struct WorkerScratch {
+    pub fetch: ScrapeScratch
+    pub parse: ScrapeScratch
+}
+
+pub fn WorkerScratch.new() -> WorkerScratch {
+    WorkerScratch {
+        fetch: ScrapeScratch {
+            line_buf: []
+            decomp_buf: Vec.with_capacity(65_536u64)
+            unescape_buf: []
+            label_keys: []
+            label_vals: []
+            target_label_keys: []
+            target_label_vals: []
+            res_key_ids: []
+            res_val_ids: []
+        }
+        parse: ScrapeScratch.new()
+    }
+}
+
+/// Outcome of executing a single target scrape attempt.
+pub struct ScrapeOutcome {
+    pub up: bool
+    pub duration_sec: f64
+    pub stats: ScrapeStats
+    pub error: Option<ScrapeError>
+    pub batch: bs_core.SampleBatch
+}
+
+/// Executes one complete scrape of `target`:
+/// 1. Streams HTTP response body with bounded gzip/zstd decompression.
+/// 2. Streams decoded bytes into `TextParser`, interning strings directly into a `SampleBatch`.
+/// 3. Emits synthetic Prometheus scrape metrics (`up`, `scrape_duration_seconds`,
+///    `scrape_samples_scraped`, `scrape_samples_post_metric_relabeling`) on both success and failure.
+/// 4. Freezes the resulting `SampleBatch` (releasing temporary string hash slots) for queueing.
+///
+/// On scrape failure, any partial scraped samples are discarded so only the synthetic `up=0`
+/// metrics are emitted (matching Prometheus atomic scrape semantics).
+pub fn scrape_target_once(
+    target: ScrapeTarget,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+) -> ScrapeOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t0_mono_ns: u64 = std.sys.Clock.now()
+    let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+
+    fetch_scratch.reset()
+    parse_scratch.reset()
+
+    let ctx: ParseTargetContext = ParseTargetContext {
+        job_name: target.job_name.clone()
+        instance: target.instance.clone()
+        target_labels: target.labels.clone()
+        scrape_time_ns: scrape_wall_ns
+        honor_labels: target.honor_labels
+        honor_timestamps: target.honor_timestamps
+        sample_limit: target.sample_limit
+        include_untyped_as_gauge: target.include_untyped_as_gauge
+    }
+    let parser: TextParser = TextParser.new(ctx)
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(64u64)
+
+    let decoded_seen: u64 = 0u64
+    let fetch_res: Result<(u64, u64), ScrapeError> = try {
+        fetch_and_stream_scrape(target, mut fetch_scratch, |chunk: [u8]| -> Result<(), ScrapeError> {
+            decoded_seen = std.u64.saturating_add(decoded_seen, chunk.len)
+            try {
+                parser.feed(chunk, mut batch, mut parse_scratch)?
+            }
+        })?
+    }
+
+    let final_res: Result<ScrapeStats, ScrapeError> = match move fetch_res {
+        .Ok((wire_bytes, decoded_bytes)) => {
+            let fin: Result<ScrapeStats, ScrapeError> = try {
+                parser.finish(mut batch, mut parse_scratch)?
+            }
+            match move fin {
+                .Ok(st) => {
+                    let full_stats: ScrapeStats = ScrapeStats {
+                        wire_bytes: wire_bytes
+                        decoded_bytes: decoded_bytes
+                        ..st
+                    }
+                    .Ok(full_stats)
+                },
+                .Err(err) => .Err(err),
+            }
+        },
+        .Err(err) => .Err(err),
+    }
+
+    let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0_mono_ns)
+    let duration_sec: f64 = elapsed_ns.to_f64() / 1_000_000_000.0f64
+
+    match move final_res {
+        .Ok(stats) => {
+            emit_synthetic_scrape_metrics(
+                target,
+                scrape_wall_ns,
+                true,
+                duration_sec,
+                stats.samples_scraped,
+                stats.samples_emitted,
+                mut batch,
+            )
+            batch.freeze()
+            ScrapeOutcome {
+                up: true
+                duration_sec: duration_sec
+                stats: stats
+                error: .None
+                batch: move batch
+            }
+        },
+        .Err(err) => {
+            // Preserve partial transfer/parse telemetry on failure while discarding partial rows.
+            let partial_stats: ScrapeStats = parser.current_stats()
+            let fail_stats: ScrapeStats = ScrapeStats {
+                samples_scraped: partial_stats.samples_scraped
+                samples_emitted: 0u64
+                unsupported_counter: partial_stats.unsupported_counter
+                unsupported_histogram: partial_stats.unsupported_histogram
+                unsupported_summary: partial_stats.unsupported_summary
+                unsupported_untyped: partial_stats.unsupported_untyped
+                unsupported_other: partial_stats.unsupported_other
+                wire_bytes: 0u64
+                decoded_bytes: decoded_seen
+            }
+            // Discard partial samples from failed/truncated scrapes; emit only synthetic up=0 metrics.
+            let fail_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(4u64)
+            emit_synthetic_scrape_metrics(
+                target,
+                scrape_wall_ns,
+                false,
+                duration_sec,
+                0u64,
+                0u64,
+                mut fail_batch,
+            )
+            fail_batch.freeze()
+            ScrapeOutcome {
+                up: false
+                duration_sec: duration_sec
+                stats: fail_stats
+                error: .Some(err)
+                batch: move fail_batch
+            }
+        },
+    }
+}
+
+/// Runs `scrape_target_once` and records its result into `registry` and `sm`.
+pub fn scrape_and_record(
+    target: ScrapeTarget,
+    target_idx: u64,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+    registry: TargetRegistry,
+    sm: ScraperMetrics,
+) -> bs_core.SampleBatch needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    sm.inc_in_flight()
+    let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+    let outcome: ScrapeOutcome = scrape_target_once(target, mut fetch_scratch, mut parse_scratch)
+    sm.dec_in_flight()
+
+    if outcome.up {
+        registry.record_success(target_idx, scrape_wall_ns, outcome.duration_sec, outcome.stats)
+        sm.record_success(target.job_name, outcome.duration_sec, outcome.stats)
+    } else {
+        let (kind, msg): (ScrapeErrorKind, str) = match outcome.error {
+            .Some(e) => (e.kind, e.msg.clone()),
+            .None => (ScrapeErrorKind.Transport, "unknown scrape error"),
+        }
+        registry.record_failure(target_idx, scrape_wall_ns, outcome.duration_sec, msg)
+        sm.record_failure(target.job_name, kind, outcome.duration_sec)
+    }
+
+    outcome.batch
+}
+
+/// Outcome of executing a single typed Milestone 2 target scrape attempt.
+pub struct TypedScrapeOutcome {
+    pub up: bool
+    pub duration_sec: f64
+    pub stats: ScrapeStats
+    pub error: Option<ScrapeError>
+    pub batch: bs_core.TypedMetricBatch
+}
+
+/// Executes one complete typed scrape of `target` with a precompiled `metric_relabel` rule set.
+///
+/// When `metric_relabel` is non-empty, metric relabeling runs BEFORE stateful reset/staleness
+/// tracking and BEFORE emitting synthetic metrics so dropped series never pollute
+/// `TargetScrapeState` and `scrape_samples_post_metric_relabeling` reports the exact count.
+pub fn scrape_target_typed_with_relabel(
+    target: ScrapeTarget,
+    metric_relabel: CompiledRelabelSet,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+) -> TypedScrapeOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let t0_mono_ns: u64 = std.sys.Clock.now()
+    let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+
+    fetch_scratch.reset()
+    parse_scratch.reset()
+
+    let ctx: ParseTargetContext = ParseTargetContext {
+        job_name: target.job_name.clone()
+        instance: target.instance.clone()
+        target_labels: target.labels.clone()
+        scrape_time_ns: scrape_wall_ns
+        honor_labels: target.honor_labels
+        honor_timestamps: target.honor_timestamps
+        sample_limit: target.sample_limit
+        include_untyped_as_gauge: target.include_untyped_as_gauge
+    }
+    let parser: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.PrometheusText)
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let has_relabel: bool = !metric_relabel.is_empty()
+
+    let decoded_seen: u64 = 0u64
+    let format_applied: bool = false
+    let fetch_res: Result<(ExpositionFormat, u64, u64), ScrapeError> = try {
+        fetch_and_stream_scrape_typed(
+            target,
+            mut fetch_scratch,
+            |fmt: ExpositionFormat, chunk: [u8]| -> Result<(), ScrapeError> {
+                if !format_applied {
+                    parser.set_format(fmt)
+                    format_applied = true
+                }
+                decoded_seen = std.u64.saturating_add(decoded_seen, chunk.len)
+                try {
+                    parser.feed(chunk, mut batch, mut parse_scratch)?
+                }
+            },
+        )?
+    }
+
+    let final_res: Result<(ScrapeStats, bs_core.TypedMetricBatch), ScrapeError> = match move fetch_res {
+        .Ok((fmt, wire_bytes, decoded_bytes)) => {
+            if !format_applied {
+                parser.set_format(fmt)
+            }
+            if !has_relabel {
+                let fin: Result<ScrapeStats, ScrapeError> = try {
+                    parser.finish(mut batch, mut parse_scratch, mut state)?
+                }
+                match move fin {
+                    .Ok(st) => {
+                        let full_stats: ScrapeStats = ScrapeStats {
+                            wire_bytes: wire_bytes
+                            decoded_bytes: decoded_bytes
+                            ..st
+                        }
+                        .Ok((full_stats, move batch))
+                    },
+                    .Err(err) => .Err(err),
+                }
+            } else {
+                let fin: Result<ScrapeStats, ScrapeError> = try {
+                    parser.finish_for_relabel(mut batch, mut parse_scratch)?
+                }
+                match move fin {
+                    .Ok(st) => {
+                        let (relabeled, post_rows): (bs_core.TypedMetricBatch, u64) =
+                            relabel_metric_batch(move batch, metric_relabel)
+                        let (resets, stale_n): (u64, u64) =
+                            state.reconcile_batch(mut relabeled, scrape_wall_ns)
+                        let full_stats: ScrapeStats = ScrapeStats {
+                            samples_emitted: post_rows
+                            wire_bytes: wire_bytes
+                            decoded_bytes: decoded_bytes
+                            counter_resets: resets
+                            stale_markers: stale_n
+                            ..st
+                        }
+                        .Ok((full_stats, move relabeled))
+                    },
+                    .Err(err) => .Err(err),
+                }
+            }
+        },
+        .Err(err) => .Err(err),
+    }
+
+    let elapsed_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0_mono_ns)
+    let duration_sec: f64 = elapsed_ns.to_f64() / 1_000_000_000.0f64
+
+    match move final_res {
+        .Ok((stats, out_batch)) => {
+            emit_synthetic_scrape_metrics_typed(
+                target,
+                scrape_wall_ns,
+                true,
+                duration_sec,
+                stats.samples_scraped,
+                stats.samples_emitted,
+                mut out_batch,
+            )
+            out_batch.freeze()
+            TypedScrapeOutcome {
+                up: true
+                duration_sec: duration_sec
+                stats: stats
+                error: .None
+                batch: move out_batch
+            }
+        },
+        .Err(err) => {
+            let partial: ScrapeStats = parser.current_stats()
+            let fail_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+            let stale_count: u64 = state.emit_stale_all(scrape_wall_ns, mut fail_batch)
+            let fail_stats: ScrapeStats = ScrapeStats {
+                samples_scraped: partial.samples_scraped
+                decoded_bytes: decoded_seen
+                stale_markers: stale_count
+                incomplete_families: partial.incomplete_families
+                exemplars_seen: partial.exemplars_seen
+                ..ScrapeStats.empty()
+            }
+            emit_synthetic_scrape_metrics_typed(
+                target,
+                scrape_wall_ns,
+                false,
+                duration_sec,
+                0u64,
+                0u64,
+                mut fail_batch,
+            )
+            fail_batch.freeze()
+            TypedScrapeOutcome {
+                up: false
+                duration_sec: duration_sec
+                stats: fail_stats
+                error: .Some(err)
+                batch: move fail_batch
+            }
+        },
+    }
+}
+
+/// Executes one complete typed scrape of `target`, compiling `target.metric_relabel_configs`
+/// on demand if non-empty. Prefer `scrape_target_typed_with_relabel` in hot loops.
+pub fn scrape_target_typed(
+    target: ScrapeTarget,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+) -> TypedScrapeOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if target.metric_relabel_configs.is_empty() {
+        return scrape_target_typed_with_relabel(
+            target,
+            CompiledRelabelSet.empty(),
+            mut fetch_scratch,
+            mut parse_scratch,
+            mut state,
+        )
+    }
+    match (try CompiledRelabelSet.compile(target.metric_relabel_configs.view_of())) {
+        .Ok(compiled) => scrape_target_typed_with_relabel(
+            target,
+            compiled,
+            mut fetch_scratch,
+            mut parse_scratch,
+            mut state,
+        ),
+        .Err(ConfigError { msg }) => {
+            let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+            let fail_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+            let stale_count: u64 = state.emit_stale_all(scrape_wall_ns, mut fail_batch)
+            emit_synthetic_scrape_metrics_typed(
+                target,
+                scrape_wall_ns,
+                false,
+                0.0f64,
+                0u64,
+                0u64,
+                mut fail_batch,
+            )
+            fail_batch.freeze()
+            TypedScrapeOutcome {
+                up: false
+                duration_sec: 0.0f64
+                stats: ScrapeStats { stale_markers: stale_count, ..ScrapeStats.empty() }
+                error: .Some(ScrapeError { kind: ScrapeErrorKind.InvalidTarget, msg: msg })
+                batch: move fail_batch
+            }
+        },
+    }
+}
+
+/// Runs `scrape_target_typed_with_relabel` and records its result into `registry` and `sm`.
+pub fn scrape_and_record_typed_with_relabel(
+    target: ScrapeTarget,
+    target_idx: u64,
+    metric_relabel: CompiledRelabelSet,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+    registry: TargetRegistry,
+    sm: ScraperMetrics,
+) -> bs_core.TypedMetricBatch needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    sm.inc_in_flight()
+    let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+    let outcome: TypedScrapeOutcome = scrape_target_typed_with_relabel(
+        target,
+        metric_relabel,
+        mut fetch_scratch,
+        mut parse_scratch,
+        mut state,
+    )
+    sm.dec_in_flight()
+
+    if outcome.up {
+        registry.record_success(target_idx, scrape_wall_ns, outcome.duration_sec, outcome.stats)
+        sm.record_success(target.job_name, outcome.duration_sec, outcome.stats)
+    } else {
+        let (kind, msg): (ScrapeErrorKind, str) = match outcome.error {
+            .Some(e) => (e.kind, e.msg.clone()),
+            .None => (ScrapeErrorKind.Transport, "unknown scrape error"),
+        }
+        registry.record_failure(target_idx, scrape_wall_ns, outcome.duration_sec, msg)
+        sm.record_failure(target.job_name, kind, outcome.duration_sec)
+        sm.record_stale_markers(target.job_name, outcome.stats.stale_markers)
+    }
+
+    outcome.batch
+}
+
+/// Runs `scrape_target_typed` and records its result into `registry` and `sm`.
+pub fn scrape_and_record_typed(
+    target: ScrapeTarget,
+    target_idx: u64,
+    mut fetch_scratch: ScrapeScratch,
+    mut parse_scratch: ScrapeScratch,
+    mut state: TargetScrapeState,
+    registry: TargetRegistry,
+    sm: ScraperMetrics,
+) -> bs_core.TypedMetricBatch needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    sm.inc_in_flight()
+    let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+    let outcome: TypedScrapeOutcome =
+        scrape_target_typed(target, mut fetch_scratch, mut parse_scratch, mut state)
+    sm.dec_in_flight()
+
+    if outcome.up {
+        registry.record_success(target_idx, scrape_wall_ns, outcome.duration_sec, outcome.stats)
+        sm.record_success(target.job_name, outcome.duration_sec, outcome.stats)
+    } else {
+        let (kind, msg): (ScrapeErrorKind, str) = match outcome.error {
+            .Some(e) => (e.kind, e.msg.clone()),
+            .None => (ScrapeErrorKind.Transport, "unknown scrape error"),
+        }
+        registry.record_failure(target_idx, scrape_wall_ns, outcome.duration_sec, msg)
+        sm.record_failure(target.job_name, kind, outcome.duration_sec)
+        sm.record_stale_markers(target.job_name, outcome.stats.stale_markers)
+    }
+
+    outcome.batch
+}
