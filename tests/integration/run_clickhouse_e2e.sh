@@ -1394,7 +1394,7 @@ global:
   listen_addr: "127.0.0.1"
   listen_port: ${scraper_port}
   scrape_interval: 1s
-  scrape_timeout: 5s
+  scrape_timeout: 1s
   max_concurrent_scrapes: 4
   drain_ms: 5s
   workers: 2
@@ -1424,7 +1424,7 @@ clickhouse:
 scrape_configs:
   - job_name: "e2e-fixture"
     scrape_interval: 1s
-    scrape_timeout: 5s
+    scrape_timeout: 1s
     metrics_path: "/metrics"
     allow_private_ips: true
     static_configs:
