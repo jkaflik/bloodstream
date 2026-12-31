@@ -1225,3 +1225,74 @@ test "M5 remote_write validation rejects invalid configurations in YAML and TOML
         "[[remote_write]]\nname = \"qbig\"\nurl = \"https://rw.example.com/w\"\nqueue_size = 4097\n",
     ).msg.contains("queue_size")
 }
+
+test "M4 allows __replica__ label and requires explicit collector_id in target_allocator mode" {
+    let ok_y: ScraperConfig = parse_config_yaml(
+        "sharding:\n  replica_id: pod-0\n  replica_label: __replica__\n",
+    )?
+    assert ok_y.sharding.replica_label == "__replica__"
+    let ok_t: ScraperConfig = parse_config_toml(
+        "[sharding]\nreplica_id = \"pod-0\"\nreplica_label = \"__replica__\"\n",
+    )?
+    assert ok_t.sharding.replica_label == "__replica__"
+
+    // replica_id alone must NOT satisfy collector_id requirement for target_allocator
+    assert expect_yaml_err(
+        "sharding:\n  mode: target_allocator\n  target_allocator_url: https://ta.example.com\n  replica_id: pod-0\n",
+    ).msg.contains("collector_id")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"target_allocator\"\ntarget_allocator_url = \"https://ta.example.com\"\nreplica_id = \"pod-0\"\n",
+    ).msg.contains("collector_id")
+}
+
+test "H4 realistic uncommented YAML and TOML remote_write and __replica__ config parses cleanly" {
+    let y: str = ""
+    y.push("global:\n")
+    y.push("  sink: none\n")
+    y.push("sharding:\n")
+    y.push("  replica_id: scraper-a\n")
+    y.push("  replica_label: __replica__\n")
+    y.push("  cluster: prod-eu\n")
+    y.push("remote_write:\n")
+    y.push("  - name: mimir\n")
+    y.push("    url: https://mimir.example.com/api/v1/push\n")
+    y.push("    timeout: 15s\n")
+    y.push("    headers:\n")
+    y.push("      X-Scope-OrgID: tenant-prod\n")
+    y.push("    batch_max_rows: 1000\n")
+    y.push("    batch_max_bytes: 4MiB\n")
+    y.push("    batch_flush_interval: 2s\n")
+    y.push("    retry_max_attempts: 5\n")
+    y.push("    retry_initial: 200ms\n")
+    y.push("    retry_max: 5s\n")
+
+    let t: str = ""
+    t.push("[global]\n")
+    t.push("sink = \"none\"\n")
+    t.push("[sharding]\n")
+    t.push("replica_id = \"scraper-a\"\n")
+    t.push("replica_label = \"__replica__\"\n")
+    t.push("cluster = \"prod-eu\"\n")
+    t.push("[[remote_write]]\n")
+    t.push("name = \"mimir\"\n")
+    t.push("url = \"https://mimir.example.com/api/v1/push\"\n")
+    t.push("timeout = \"15s\"\n")
+    t.push("batch_max_rows = 1000\n")
+    t.push("batch_max_bytes = \"4MiB\"\n")
+    t.push("batch_flush_interval = \"2s\"\n")
+    t.push("retry_max_attempts = 5\n")
+    t.push("retry_initial = \"200ms\"\n")
+    t.push("retry_max = \"5s\"\n")
+    t.push("[remote_write.headers]\n")
+    t.push("X-Scope-OrgID = \"tenant-prod\"\n")
+
+    let cy: ScraperConfig = parse_config_yaml(y)?
+    let ct: ScraperConfig = parse_config_toml(t)?
+    assert cy == ct
+    assert cy.sharding.replica_label == "__replica__"
+    assert cy.remote_write.len() == 1u64
+    let rw: RemoteWriteDestConfig = cy.remote_write[0u64]
+    assert rw.batch_flush_ms == 2_000u64
+    assert rw.retry_initial_ms == 200u64
+    assert rw.retry_max_ms == 5_000u64
+}

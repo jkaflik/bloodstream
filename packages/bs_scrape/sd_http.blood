@@ -215,7 +215,7 @@ pub fn build_http_sd_request(cfg: HttpSdConfig) -> http.ClientRequest needs { st
         if !std.text.eq_ignore_ascii_case(parsed.host, cfg.tls_config.server_name) {
             fail ScrapeError {
                 kind: ScrapeErrorKind.TlsConfig,
-                msg: "http_sd: tls_config.server_name override (`${cfg.tls_config.server_name}`) is not supported by Blood 0.0.25 http.ClientRequest",
+                msg: "http_sd: tls_config.server_name override (`${cfg.tls_config.server_name}`) is not supported by Blood 0.0.28 http.ClientRequest",
             }
         }
     }

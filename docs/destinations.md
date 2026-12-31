@@ -33,7 +33,11 @@ Each `remote_write` destination encodes `bs_core.TypedMetricBatch` into official
   - Classic histograms → `_bucket` (cumulative counts + `+Inf`), `_sum`/`_gsum`, and `_count`/`_gcount` series with `HISTOGRAM`/`GAUGEHISTOGRAM` metadata
   - Exponential histograms → PRW 2.0 native `Histogram` messages (`scale`, `zero_count`, sparse `BucketSpan`s + zigzag deltas, OTel `offset + 1`)
   - Summaries → `quantile`, `_sum`, and `_count` series with `SUMMARY` metadata
-- Retry policy: retries transient transport/timeout errors and HTTP `408`, `425`, `429`, and `5xx` with jittered exponential backoff; fails fast without retry on permanent `4xx` responses (`400`, `401`, `403`, `404`, `413`, `415`).
+- Retry policy: retries transient transport/timeout errors (including transient TLS handshake/close errors) and HTTP `408`, `425`, `429`, and `5xx` with jittered exponential backoff; fails fast without retry on permanent `4xx` responses (`400`, `401`, `403`, `404`, `413`, `415`). Responses returning `2xx` other than `202` with no `X-Prometheus-Remote-Write-*-Written` headers are treated as permanent `415` (incompatible PRW 1.0 receiver) per the PRW 2.0 specification.
+- **Compatibility notes:**
+  - Outbound HTTPS uses `tls.awslc` (TLS 1.3).
+  - Classic histograms are exported as PRW 2.0 float-sample `_bucket`/`_sum`/`_count` series (with `HISTOGRAM` metadata) for broad compatibility with Prometheus/Mimir/ClickHouse receivers rather than custom-bucket native histograms (`schema = -53`).
+  - Native exponential histogram `zero_threshold` is not preserved in `TypedMetricBatch` (matching ClickHouse's `otel_metrics_exponential_histogram` schema).
 
 ## Per-Destination Observability (`/metrics`)
 

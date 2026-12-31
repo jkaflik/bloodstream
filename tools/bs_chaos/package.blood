@@ -12,6 +12,7 @@ Package {
         Dep { name: "bs_clickhouse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bs_spool", caps: [.Fs] }
         Dep { name: "bs_pipeline", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "bs_scrape", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "proto", source: .Blood }
         Dep { name: "snappy", source: .Blood }
         Dep { name: "toml", source: .Blood }

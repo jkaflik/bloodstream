@@ -178,6 +178,7 @@ priv fn ep_build_label_refs(
         let ak: str = pool.get_str(common.attr_key_ids[ai])
         let av: str = pool.get_str(common.attr_val_ids[ai])
         let skip: bool = ak.is_empty()
+            || av.is_empty()
             || ak == "__name__"
             || (!svc.is_empty() && ak == "job")
             || (!inst.is_empty() && ak == "instance")
@@ -222,7 +223,7 @@ priv fn ep_build_label_refs(
         } else {
             keys[cur] != keys[order[idx + 1u64]]
         }
-        if is_last_for_key {
+        if is_last_for_key && !vals[cur].is_empty() {
             let kr: u32 = ep_intern(mut st, keys[cur])
             let vr: u32 = ep_intern(mut st, vals[cur])
             refs.push(kr)
@@ -439,6 +440,54 @@ priv fn ep_encode_histograms(
         let stale: bool = (h.common.flags[r] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
 
         if stale {
+            let bucket_name: str = "${name}_bucket"
+            let (e_start, e_end): (u64, u64) = h.bounds_range(r)
+            let bounds_len: u64 = e_end - e_start
+            let bi: u64 = 0u64
+            while bi < bounds_len {
+                let le_str: str = ep_format_f64(h.explicit_bounds[e_start + bi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    h.common,
+                    r,
+                    bucket_name,
+                    "le",
+                    le_str,
+                    meta_type,
+                    bs_core.stale_nan(),
+                    ts_ms,
+                    start_ms,
+                )
+                bi += 1u64
+            }
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                bucket_name,
+                "le",
+                "+Inf",
+                meta_type,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
+            let sum_name: str = "${name}${sum_suffix}"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                h.common,
+                r,
+                sum_name,
+                "",
+                "",
+                meta_type,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
             let cnt_name: str = "${name}${cnt_suffix}"
             ep_emit_sample_series(
                 mut st,
@@ -656,6 +705,39 @@ priv fn ep_encode_summaries(
         let cnt_name: str = "${name}_count"
 
         if stale {
+            let (q_start, q_end): (u64, u64) = s.quantile_range(r)
+            let qi: u64 = q_start
+            while qi < q_end {
+                let q_str: str = ep_format_f64(s.quantiles[qi])
+                ep_emit_sample_series(
+                    mut st,
+                    pool,
+                    s.common,
+                    r,
+                    name,
+                    "quantile",
+                    q_str,
+                    EP_TYPE_SUMMARY,
+                    bs_core.stale_nan(),
+                    ts_ms,
+                    start_ms,
+                )
+                qi += 1u64
+            }
+            let sum_name: str = "${name}_sum"
+            ep_emit_sample_series(
+                mut st,
+                pool,
+                s.common,
+                r,
+                sum_name,
+                "",
+                "",
+                EP_TYPE_SUMMARY,
+                bs_core.stale_nan(),
+                ts_ms,
+                start_ms,
+            )
             ep_emit_sample_series(
                 mut st,
                 pool,

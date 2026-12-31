@@ -143,7 +143,7 @@ priv fn prwe_test_new_err_msg(cfg: RemoteWriteDestConfig) -> Option<str> {
     }
 }
 
-/// First two `open` calls answer 503; the third attempt answers 204.
+/// First two `open` calls answer 503; the third attempt answers 204 with PRW 2.0 written header.
 priv layer PrweFlaky503TwiceClient: http.Client needs { http.Client, http.ClientStubCtrl } {
     fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
         let seen_before: u64 = http.ClientStubCtrl.request_count()
@@ -151,6 +151,14 @@ priv layer PrweFlaky503TwiceClient: http.Client needs { http.Client, http.Client
         if seen_before == 1u64 {
             http.ClientStubCtrl.clear_routes()
             http.ClientStubCtrl.on_post("/api/v1/write", 204u16, "")
+        }
+        if resp.status == 204u16 {
+            let (st, hdrs, body): (u16, http.ClientHeaders, http.BodyHandle) =
+                http.OpenedResponse.into_parts(move resp)
+            hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "4") catch {
+                _ => assert false
+            }
+            return http.OpenedResponse.new(st, move hdrs, move body)
         }
         resp
     }
@@ -172,11 +180,21 @@ priv layer PrweFlaky503TwiceClient: http.Client needs { http.Client, http.Client
 }
 
 test "prw_export sends PRW 2.0 Snappy payload with exact headers, auth, custom headers, and round-trips through bs_prw" {
+    let ok_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    ok_hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "4")?
     let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Post),
+            matcher: http.StubMatch.Exact { path: "/api/v1/write" },
+            reply: http.StubReply.Ok {
+                status: 204u16,
+                headers: ok_hdrs,
+                body: [],
+            },
+        })
     provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
         std.sys.Fs.make_dir_all("/secrets")?
         std.sys.Fs.write("/secrets/rw_token", std.bytes.of_str("  super-secret-rw-token\n"))?
-        http.ClientStubCtrl.on_post("/api/v1/write", 204u16, "")
 
         let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
             name: "primary"
@@ -359,4 +377,167 @@ test "prw_export validates fail-closed TLS and embedded URL credentials" {
         basic_auth: .Some(BasicAuthConfig { username: "u", password: "p" })
     })
     assert e_conflict is .Some(msg) && msg.contains("mutually exclusive")
+}
+
+test "prw_export M3 rejects 204 without PRW 2.0 written headers as permanent 415 and accepts 202" {
+    let stub_204: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_204), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 204u16, "")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "prw1-endpoint"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 4u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let failed_415: bool = try {
+            let _ = sender.send_batch(prwe_test_make_batch())?
+            false
+        } catch {
+            bs_core.SinkError { kind, status_code, msg } => {
+                assert kind == bs_core.SinkErrorKind.Permanent
+                assert status_code == 415u16
+                assert msg.contains("PRW 2.0")
+                true
+            }
+        }
+        assert failed_415
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+
+    let stub_202: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_202), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 202u16, "")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "prw2-async"
+            url: "https://prom.example.com/api/v1/write"
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let outcome: RemoteWriteOutcome = sender.send_batch(prwe_test_make_batch())?
+        assert outcome.samples == 4u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "prw_export H2 and M1 send_compressed_cancellable aborts on drain deadline and reports exact retries" {
+    let batch: bs_core.TypedMetricBatch = prwe_test_make_batch()
+    let rows: u64 = batch.total_rows()
+    let (compressed, _stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(batch)
+
+    // H2: stalled 503 with stop_flag=true and drain_deadline_ns=now+250ms aborts within drain budget
+    let stub_h2: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_h2), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 503u16, "stalled")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "drain-abort"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 5u64
+            retry_initial_ms: 400u64
+            retry_max_ms: 2_000u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let now_ns: u64 = std.sys.Clock.now()
+        let deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(now_ns + 250_000_000u64)
+        let aborted: bool = try {
+            let _ = sender.send_compressed_cancellable(
+                rows,
+                compressed.view_of(),
+                .Some(stop_flag),
+                .Some(deadline_ns),
+            )?
+            false
+        } catch {
+            RemoteWriteError { err, retries } => {
+                assert err.kind == bs_core.SinkErrorKind.Permanent
+                assert err.status_code == 503u16
+                assert err.msg.contains("shutdown drain deadline")
+                assert retries < 4u64
+                true
+            }
+        }
+        assert aborted
+        let elapsed_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert elapsed_ns <= 250_000_000u64
+        assert http.ClientStubCtrl.requests().len() < 5u64
+    }
+
+    // M1: exhausted 503 failure with retry_max_attempts=3 reports retries == 2
+    let stub_m1: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_m1), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 503u16, "outage")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "retry-count"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 3u64
+            retry_initial_ms: 20u64
+            retry_max_ms: 100u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let failed: bool = try {
+            let _ = sender.send_compressed_cancellable(rows, compressed.view_of(), .None, .None)?
+            false
+        } catch {
+            RemoteWriteError { err, retries } => {
+                assert err.kind == bs_core.SinkErrorKind.Retryable
+                assert err.status_code == 503u16
+                assert retries == 2u64
+                true
+            }
+        }
+        assert failed
+        assert http.ClientStubCtrl.requests().len() == 3u64
+    }
+}
+
+test "prw_export L3 respects Retry-After header on 429 and L1 retries transient TLS errors" {
+    let batch: bs_core.TypedMetricBatch = prwe_test_make_batch()
+    let rows: u64 = batch.total_rows()
+    let (compressed, _stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(batch)
+
+    // L3: 429 with Retry-After: 1 sleeps 1000ms (clamped to retry_max_ms)
+    let ra_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    ra_hdrs.set("Retry-After", "1")?
+    let stub_429: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(http.Method.Post),
+            matcher: http.StubMatch.Exact { path: "/api/v1/write" },
+            reply: http.StubReply.Ok {
+                status: 429u16,
+                headers: ra_hdrs,
+                body: [],
+            },
+        })
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_429), std.sys.Clock.Test } {
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "rate-limited"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 2u64
+            retry_initial_ms: 10u64
+            retry_max_ms: 5_000u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let failed: bool = try {
+            let _ = sender.send_compressed_cancellable(rows, compressed.view_of(), .None, .None)?
+            false
+        } catch {
+            RemoteWriteError { err, retries } => {
+                assert err.kind == bs_core.SinkErrorKind.Retryable
+                assert err.status_code == 429u16
+                assert retries == 1u64
+                true
+            }
+        }
+        assert failed
+        let slept_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert slept_ns == 1_000_000_000u64
+    }
+
+    // L1: TLS Handshake is retryable; BadCert is permanent
+    assert prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, detail: "reset" })
+    assert prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.Closed, detail: "eof" })
+    assert !prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.BadCert, detail: "bad" })
+    assert !prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.UnknownCa, detail: "ca" })
+    assert !prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.HostnameMismatch, detail: "host" })
+    assert !prwe_request_error_is_retryable(http.RequestError.Tls { kind: http.TlsErrorKind.Expired, detail: "exp" })
 }

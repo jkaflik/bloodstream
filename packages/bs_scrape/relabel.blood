@@ -846,7 +846,7 @@ priv fn rl_build_one_target(
     if !job.tls_config.server_name.is_empty()
         && !std.text.eq_ignore_ascii_case(job.tls_config.server_name, parsed_url.host) {
         fail ConfigError {
-            msg: "job `${job.job_name}`: tls_config.server_name `${job.tls_config.server_name}` does not match target host `${parsed_url.host}` (Blood 0.0.25 http.Client does not support SNI override)"
+            msg: "job `${job.job_name}`: tls_config.server_name `${job.tls_config.server_name}` does not match target host `${parsed_url.host}` (Blood 0.0.28 http.Client does not support SNI override)"
         }
     }
 

@@ -827,7 +827,7 @@ test "parser_typed M1 parity defaults, bucket dip, and H4 bucket cap & dedup" {
     assert b_stale.histograms.mins[0u64] == 0.0f64
     assert b_stale.histograms.maxs[0u64] == 0.0f64
     assert tp_test_hist_buckets(b_stale, 0u64) == []
-    assert tp_test_hist_bounds(b_stale, 0u64) == []
+    assert tp_test_hist_bounds(b_stale, 0u64) == [0.1f64, 0.5f64, 1.0f64]
 
     // H4: exceeding TP_MAX_BUCKETS_PER_GROUP fails with ScrapeErrorKind.Parse
     let big: str = "# TYPE big_h histogram\n"

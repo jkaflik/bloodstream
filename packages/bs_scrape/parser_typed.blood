@@ -1837,6 +1837,16 @@ priv fn tp_clone_u32_vec(src: [u32]) -> Vec<u32> {
     out
 }
 
+priv fn tp_clone_f64_vec(src: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(src.len)
+    let i: u64 = 0u64
+    while i < src.len {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
 priv fn tp_eq_u32_slice(a: [u32], b: [u32]) -> bool {
     if a.len != b.len {
         return false
@@ -2793,6 +2803,7 @@ priv fn TypedTextParser.tp_emit_histogram(
             false,
             temporality,
         )
+        meta.bounds = tp_clone_f64_vec(bounds.view_of())
         if h.mtype == MetricType.GaugeHistogram {
             state.observe_gauge(fp, meta)
             if created_ns > 0i64 { created_ns } else { 0i64 }
@@ -2934,6 +2945,7 @@ priv fn TypedTextParser.tp_emit_summary(
             false,
             bs_core.TEMPORALITY_CUMULATIVE,
         )
+        meta.quantiles = tp_clone_f64_vec(quantiles.view_of())
         if s.has_count {
             let (st_ns, was_reset): (i64, bool) = state.observe_cumulative_count(
                 fp,

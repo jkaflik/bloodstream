@@ -1,0 +1,1930 @@
+/// Deterministic fuzz, property round-trip, config/SD/relabel fuzz, TargetPoolManager
+/// churn/reassignment chaos storm, and multi-destination fan-out outage tests for
+/// the native Prometheus scraper (`bs_scrape`), typed PRW 2.0 (`bs_prw`), and fan-out (`bs_pipeline`).
+namespace bs_chaos
+
+priv fn sc_push_str_bytes(mut out: Vec<u8>, s: str) {
+    let raw: [u8] = s
+    out.push_bytes(raw)
+}
+
+priv fn sc_assert_str_ids_in_bounds(ids: [u32], pool_len: u64) {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        assert ids[i].to_u64() < pool_len
+        i += 1u64
+    }
+}
+
+priv fn sc_assert_csr_offsets(offsets: [u32], rows: u64, values_len: u64) {
+    assert offsets.len() == rows
+    let prev: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows {
+        let cur: u64 = offsets[i].to_u64()
+        assert cur >= prev
+        prev = cur
+        i += 1u64
+    }
+    assert prev == values_len
+}
+
+priv fn sc_assert_common_cols(c: bs_core.CommonMetricCols, pool_len: u64) {
+    let rows: u64 = c.rows
+    assert c.metric_name_ids.len() == rows
+    assert c.service_name_ids.len() == rows
+    assert c.instance_ids.len() == rows
+    assert c.description_ids.len() == rows
+    assert c.unit_ids.len() == rows
+    assert c.start_time_ns.len() == rows
+    assert c.time_ns.len() == rows
+    assert c.flags.len() == rows
+    sc_assert_csr_offsets(c.attr_offsets.view_of(), rows, c.attr_key_ids.len())
+    assert c.attr_key_ids.len() == c.attr_val_ids.len()
+    sc_assert_csr_offsets(c.res_attr_offsets.view_of(), rows, c.res_attr_key_ids.len())
+    assert c.res_attr_key_ids.len() == c.res_attr_val_ids.len()
+    sc_assert_str_ids_in_bounds(c.metric_name_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.service_name_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.instance_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.description_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.unit_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.attr_key_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.attr_val_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.res_attr_key_ids.view_of(), pool_len)
+    sc_assert_str_ids_in_bounds(c.res_attr_val_ids.view_of(), pool_len)
+}
+
+priv fn sc_assert_typed_batch_invariants(b: bs_core.TypedMetricBatch) {
+    let pool_len: u64 = b.strings.len()
+    assert pool_len >= 1u64
+    assert b.strings.offsets.len() == pool_len + 1u64
+    let sp_prev: u64 = 0u64
+    let si: u64 = 0u64
+    while si < b.strings.offsets.len() {
+        let sp_cur: u64 = b.strings.offsets[si].to_u64()
+        assert sp_cur >= sp_prev
+        sp_prev = sp_cur
+        si += 1u64
+    }
+    assert sp_prev == b.strings.bytes.len()
+
+    sc_assert_common_cols(b.gauges.common, pool_len)
+    assert b.gauges.values.len() == b.gauges.common.rows
+
+    sc_assert_common_cols(b.sums.common, pool_len)
+    assert b.sums.values.len() == b.sums.common.rows
+    assert b.sums.aggregation_temporality.len() == b.sums.common.rows
+    assert b.sums.is_monotonic.len() == b.sums.common.rows
+
+    sc_assert_common_cols(b.histograms.common, pool_len)
+    assert b.histograms.counts.len() == b.histograms.common.rows
+    assert b.histograms.sums.len() == b.histograms.common.rows
+    sc_assert_csr_offsets(
+        b.histograms.bucket_offsets.view_of(),
+        b.histograms.common.rows,
+        b.histograms.bucket_counts.len(),
+    )
+    sc_assert_csr_offsets(
+        b.histograms.bounds_offsets.view_of(),
+        b.histograms.common.rows,
+        b.histograms.explicit_bounds.len(),
+    )
+    assert b.histograms.mins.len() == b.histograms.common.rows
+    assert b.histograms.maxs.len() == b.histograms.common.rows
+    assert b.histograms.aggregation_temporality.len() == b.histograms.common.rows
+
+    sc_assert_common_cols(b.exp_histograms.common, pool_len)
+    assert b.exp_histograms.counts.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.sums.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.scales.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.zero_counts.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.positive_offsets.len() == b.exp_histograms.common.rows
+    sc_assert_csr_offsets(
+        b.exp_histograms.pos_bucket_offsets.view_of(),
+        b.exp_histograms.common.rows,
+        b.exp_histograms.pos_bucket_counts.len(),
+    )
+    assert b.exp_histograms.negative_offsets.len() == b.exp_histograms.common.rows
+    sc_assert_csr_offsets(
+        b.exp_histograms.neg_bucket_offsets.view_of(),
+        b.exp_histograms.common.rows,
+        b.exp_histograms.neg_bucket_counts.len(),
+    )
+    assert b.exp_histograms.mins.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.maxs.len() == b.exp_histograms.common.rows
+    assert b.exp_histograms.aggregation_temporality.len() == b.exp_histograms.common.rows
+
+    sc_assert_common_cols(b.summaries.common, pool_len)
+    assert b.summaries.counts.len() == b.summaries.common.rows
+    assert b.summaries.sums.len() == b.summaries.common.rows
+    sc_assert_csr_offsets(
+        b.summaries.quantile_offsets.view_of(),
+        b.summaries.common.rows,
+        b.summaries.quantiles.len(),
+    )
+    assert b.summaries.quantiles.len() == b.summaries.quantile_values.len()
+}
+
+priv fn sc_make_parse_ctx(sample_limit: u64, max_expanded_bytes: u64) -> bs_scrape.ParseTargetContext {
+    bs_scrape.ParseTargetContext {
+        job_name: "chaos_job"
+        instance: "10.0.0.1:9100"
+        target_labels: [("job", "chaos_job"), ("instance", "10.0.0.1:9100")]
+        scrape_time_ns: 1_700_000_000_000_000_000i64
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: sample_limit
+        max_expanded_bytes: max_expanded_bytes
+        include_untyped_as_gauge: true
+    }
+}
+
+priv fn sc_make_hostile_exposition(mut rng: Rng, iter: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let mode: u64 = iter % 8u64
+    if mode == 0u64 {
+        // Pure random bytes including NUL and invalid UTF-8 (0x80..0xFF).
+        let n: u64 = 1u64 + rng.next_bound(240u64)
+        let i: u64 = 0u64
+        while i < n {
+            out.push((rng.next_u64() & 0xffu64).to_u8())
+            i += 1u64
+        }
+    } else if mode == 1u64 {
+        // Hostile metadata fragments with broken escapes and non-UTF8 bytes.
+        sc_push_str_bytes(mut out, "# HELP m1 desc \\")
+        out.push(0xffu8)
+        out.push(0x00u8)
+        sc_push_str_bytes(mut out, "\n# TYPE m1 ")
+        let kinds: [str] = ["counter", "gauge", "histogram", "gaugehistogram", "summary", "info", "stateset", "bogus", ""]
+        sc_push_str_bytes(mut out, kinds[rng.next_bound(kinds.len())])
+        sc_push_str_bytes(mut out, "\n# UNIT m1 seconds\nm1{a=\"unterminated\\")
+        out.push(10u8)
+        sc_push_str_bytes(mut out, "# EOF\n# EOF\n")
+    } else if mode == 2u64 {
+        // Very long metric/comment line exceeding typical chunk sizes.
+        let line_len: u64 = 1_500u64 + rng.next_bound(3_000u64)
+        sc_push_str_bytes(mut out, "# HELP long_m ")
+        let i: u64 = 0u64
+        while i < line_len {
+            let b: u8 = if rng.next_bool(5u64) {
+                0x5cu8
+            } else {
+                (97u64 + rng.next_bound(26u64)).to_u8()
+            }
+            out.push(b)
+            i += 1u64
+        }
+        sc_push_str_bytes(mut out, "\n# TYPE long_m gauge\nlong_m ")
+        sc_push_str_bytes(mut out, "+Inf\n")
+    } else if mode == 3u64 {
+        // Special float values, huge/negative/weird timestamps, malformed exemplars.
+        let vals: [str] = ["+Inf", "-Inf", "NaN", "nan", "inf", "-0.0", "1e309", "-1e309", "1e-400", "abc", "", "42"]
+        let ts_list: [str] = ["0", "-1", "9999999999999999999999999", "1700000000.123456789", "NaN", "+Inf", "not_a_ts"]
+        let ex_list: [str] = ["", " # {trace_id=\"abc\"} 1.0 1700000000.5", " # {broken", " # {} +Inf -1", " # {a=\"b\\n\"} NaN"]
+        let rows: u64 = 1u64 + rng.next_bound(12u64)
+        let r: u64 = 0u64
+        while r < rows {
+            sc_push_str_bytes(mut out, "w_metric{k=\"v")
+            sc_push_str_bytes(mut out, "$r")
+            sc_push_str_bytes(mut out, "\"} ")
+            sc_push_str_bytes(mut out, vals[rng.next_bound(vals.len())])
+            sc_push_str_bytes(mut out, " ")
+            sc_push_str_bytes(mut out, ts_list[rng.next_bound(ts_list.len())])
+            sc_push_str_bytes(mut out, ex_list[rng.next_bound(ex_list.len())])
+            out.push(10u8)
+            r += 1u64
+        }
+        if rng.next_bool(50u64) {
+            sc_push_str_bytes(mut out, "# EOF\n")
+        }
+    } else if mode == 4u64 {
+        // Many valid gauges to force sample_limit enforcement.
+        sc_push_str_bytes(mut out, "# TYPE flood_g gauge\n")
+        let count: u64 = 20u64 + rng.next_bound(40u64)
+        let i: u64 = 0u64
+        while i < count {
+            sc_push_str_bytes(mut out, "flood_g{id=\"$i\",pad=\"xxxxxxxxxxxx\"} $i\n")
+            i += 1u64
+        }
+        sc_push_str_bytes(mut out, "# EOF\n")
+    } else if mode == 5u64 {
+        // Huge label values to force max_expanded_bytes enforcement.
+        sc_push_str_bytes(mut out, "# TYPE bloat_g gauge\n")
+        let pad: str = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+        let i: u64 = 0u64
+        while i < 12u64 {
+            sc_push_str_bytes(mut out, "bloat_g{a=\"$pad$pad$pad$pad\",b=\"$pad$pad$i\"} 1.0\n")
+            i += 1u64
+        }
+        sc_push_str_bytes(mut out, "# EOF\n")
+    } else if mode == 6u64 {
+        // Lone backslashes, NUL bytes inside labels, duplicate braces, broken unicode.
+        let i: u64 = 0u64
+        while i < 6u64 {
+            sc_push_str_bytes(mut out, "bs_m{k=\"\\")
+            out.push(0x00u8)
+            out.push(0xc0u8)
+            out.push(0xafu8)
+            sc_push_str_bytes(mut out, "\\\",k2=\"{{}}\"} ")
+            sc_push_str_bytes(mut out, if i % 2u64 == 0u64 { "1.5\n" } else { "NaN\n" })
+            i += 1u64
+        }
+        sc_push_str_bytes(mut out, "# EOF")
+    } else {
+        // Random printable ASCII mixed with exposition delimiters.
+        let alphabet: [u8] = "# TYPE HELP UNIT EOF{}=,\"\\\n\r\t 0123456789+-.eEinfaN:_abcxyz"
+        let n: u64 = 1u64 + rng.next_bound(200u64)
+        let i: u64 = 0u64
+        while i < n {
+            out.push(alphabet[rng.next_bound(alphabet.len())])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn sc_feed_text_chunked(
+    data: [u8],
+    ctx: bs_scrape.ParseTargetContext,
+    mut rng: Rng,
+    mut batch: bs_core.SampleBatch,
+    mut scratch: bs_scrape.ScrapeScratch,
+) -> Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> {
+    let parser: bs_scrape.TextParser = bs_scrape.TextParser.new(ctx)
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let step: u64 = 1u64 + rng.next_bound(17u64)
+        let end: u64 = std.num.min<u64>(pos + step, n)
+        let res: Result<(), bs_scrape.ScrapeError> = try {
+            parser.feed(data[pos..end], mut batch, mut scratch)?
+        }
+        match res {
+            .Ok(()) => (),
+            .Err(err) => return .Err(err),
+        }
+        pos = end
+    }
+    try {
+        parser.finish(mut batch, mut scratch)?
+    }
+}
+
+priv fn sc_feed_typed_chunked(
+    data: [u8],
+    ctx: bs_scrape.ParseTargetContext,
+    format: bs_scrape.ExpositionFormat,
+    mut rng: Rng,
+    mut batch: bs_core.TypedMetricBatch,
+    mut scratch: bs_scrape.ScrapeScratch,
+    mut state: bs_scrape.TargetScrapeState,
+) -> Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> {
+    let parser: bs_scrape.TypedTextParser = bs_scrape.TypedTextParser.new(ctx, format)
+    let pos: u64 = 0u64
+    let n: u64 = data.len()
+    while pos < n {
+        let step: u64 = 1u64 + rng.next_bound(17u64)
+        let end: u64 = std.num.min<u64>(pos + step, n)
+        let res: Result<(), bs_scrape.ScrapeError> = try {
+            parser.feed(data[pos..end], mut batch, mut scratch)?
+        }
+        match res {
+            .Ok(()) => (),
+            .Err(err) => return .Err(err),
+        }
+        pos = end
+    }
+    try {
+        parser.finish(mut batch, mut scratch, mut state)?
+    }
+}
+
+priv fn sc_valid_openmetrics_payload() -> str {
+    let s: str = ""
+    s.push("# HELP app_cpu_usage_ratio Current CPU usage ratio\n")
+    s.push("# UNIT app_cpu_usage_ratio ratio\n")
+    s.push("# TYPE app_cpu_usage_ratio gauge\n")
+    s.push("app_cpu_usage_ratio{core=\"0\"} 0.42 1700000000.25\n")
+    s.push("app_cpu_usage_ratio{core=\"1\"} 0.73\n")
+    s.push("# HELP app_requests HTTP requests processed\n")
+    s.push("# TYPE app_requests counter\n")
+    s.push("app_requests_total{method=\"GET\",code=\"200\"} 120 1700000000.5 # {trace_id=\"abc123\"} 1.0 1700000000.5\n")
+    s.push("app_requests_created{method=\"GET\",code=\"200\"} 1699999000.0\n")
+    s.push("# HELP app_req_duration_seconds Request latency distribution\n")
+    s.push("# UNIT app_req_duration_seconds seconds\n")
+    s.push("# TYPE app_req_duration_seconds histogram\n")
+    s.push("app_req_duration_seconds_bucket{route=\"/api\",le=\"0.1\"} 4\n")
+    s.push("app_req_duration_seconds_bucket{route=\"/api\",le=\"0.5\"} 9 # {span_id=\"deadbeef\"} 0.35\n")
+    s.push("app_req_duration_seconds_bucket{route=\"/api\",le=\"+Inf\"} 10\n")
+    s.push("app_req_duration_seconds_sum{route=\"/api\"} 2.4\n")
+    s.push("app_req_duration_seconds_count{route=\"/api\"} 10\n")
+    s.push("app_req_duration_seconds_created{route=\"/api\"} 1699999100.0\n")
+    s.push("# HELP app_queue_wait Current queue wait histogram\n")
+    s.push("# TYPE app_queue_wait gaugehistogram\n")
+    s.push("app_queue_wait_bucket{le=\"1.0\"} 3\n")
+    s.push("app_queue_wait_bucket{le=\"+Inf\"} 5\n")
+    s.push("app_queue_wait_gsum 4.5\n")
+    s.push("app_queue_wait_gcount 5\n")
+    s.push("# HELP app_rpc_time RPC duration summary\n")
+    s.push("# TYPE app_rpc_time summary\n")
+    s.push("app_rpc_time{quantile=\"0.5\"} 0.02\n")
+    s.push("app_rpc_time{quantile=\"0.99\"} 0.15\n")
+    s.push("app_rpc_time_sum 1.8\n")
+    s.push("app_rpc_time_count 20\n")
+    s.push("app_rpc_time_created 1699999200.0\n")
+    s.push("# HELP app_build Build metadata\n")
+    s.push("# TYPE app_build info\n")
+    s.push("app_build_info{version=\"1.2.3\",commit=\"cafe\"} 1\n")
+    s.push("# HELP app_mode Service state\n")
+    s.push("# TYPE app_mode stateset\n")
+    s.push("app_mode{app_mode=\"starting\"} 0\n")
+    s.push("app_mode{app_mode=\"serving\"} 1\n")
+    s.push("# EOF\n")
+    s
+}
+
+priv fn sc_mutate_bytes(mut rng: Rng, base: [u8], iter: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(base.len() + 32u64)
+    let op: u64 = iter % 5u64
+    if op == 0u64 {
+        // Flip 1..4 random bytes.
+        out.push_bytes(base)
+        let flips: u64 = 1u64 + rng.next_bound(4u64)
+        let f: u64 = 0u64
+        while f < flips && out.len() > 0u64 {
+            let idx: u64 = rng.next_bound(out.len())
+            out[idx] = out[idx] ^ (1u8 << rng.next_bound(8u64).to_u8())
+            f += 1u64
+        }
+    } else if op == 1u64 {
+        // Truncate to a random prefix.
+        let keep: u64 = rng.next_bound(base.len() + 1u64)
+        out.push_bytes(base[0u64..keep])
+    } else if op == 2u64 {
+        // Insert random hostile bytes at a random offset.
+        let at: u64 = rng.next_bound(base.len() + 1u64)
+        out.push_bytes(base[0u64..at])
+        let ins: u64 = 1u64 + rng.next_bound(8u64)
+        let j: u64 = 0u64
+        while j < ins {
+            out.push((rng.next_u64() & 0xffu64).to_u8())
+            j += 1u64
+        }
+        out.push_bytes(base[at..base.len()])
+    } else if op == 3u64 {
+        // Duplicate a random line slice.
+        let s: u64 = rng.next_bound(base.len())
+        let e: u64 = std.num.min<u64>(base.len(), s + 1u64 + rng.next_bound(80u64))
+        out.push_bytes(base[0u64..e])
+        out.push_bytes(base[s..e])
+        out.push_bytes(base[e..base.len()])
+    } else {
+        // Break quotes or backslashes.
+        out.push_bytes(base)
+        let i: u64 = 0u64
+        let replaced: u64 = 0u64
+        let target: u64 = 1u64 + rng.next_bound(3u64)
+        while i < out.len() && replaced < target {
+            if out[i] == 34u8 || out[i] == 123u8 || out[i] == 125u8 {
+                if rng.next_bool(40u64) {
+                    out[i] = if rng.next_bool(50u64) { 92u8 } else { 0u8 }
+                    replaced += 1u64
+                }
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn sc_assert_same_table_counts(a: bs_core.TypedMetricBatch, b: bs_core.TypedMetricBatch) {
+    assert a.gauges.common.rows == b.gauges.common.rows
+    assert a.sums.common.rows == b.sums.common.rows
+    assert a.histograms.common.rows == b.histograms.common.rows
+    assert a.exp_histograms.common.rows == b.exp_histograms.common.rows
+    assert a.summaries.common.rows == b.summaries.common.rows
+}
+
+test "test_scraper_fuzz_random_garbage_exposition: never traps and enforces limits across 240 inputs" {
+    let rng: Rng = Rng.new(0x5c2a_9e01_f00d_1111u64)
+    let sample_limit: u64 = 16u64
+    let max_expanded: u64 = 4_096u64
+    let scratch: bs_scrape.ScrapeScratch = bs_scrape.ScrapeScratch.new()
+
+    let iterations: u64 = 240u64
+    let text_ok: u64 = 0u64
+    let text_err: u64 = 0u64
+    let typed_ok: u64 = 0u64
+    let typed_err: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < iterations {
+        let payload: Vec<u8> = sc_make_hostile_exposition(mut rng, i)
+        let bytes: [u8] = payload.view_of()
+        let ctx: bs_scrape.ParseTargetContext = sc_make_parse_ctx(sample_limit, max_expanded)
+
+        // 1. parse_prometheus_text (single-chunk)
+        let sb1: bs_core.SampleBatch = bs_core.SampleBatch.new()
+        scratch.reset()
+        let r_text: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> = try {
+            bs_scrape.parse_prometheus_text(bytes, ctx, mut sb1, mut scratch)?
+        }
+        match r_text {
+            .Ok(st) => {
+                assert st.samples_scraped <= sample_limit
+                assert sb1.len() <= sample_limit
+                assert sb1.expanded_str_bytes <= max_expanded
+                text_ok += 1u64
+            },
+            .Err(_) => {
+                text_err += 1u64
+            },
+        }
+
+        // 2. parse_prometheus_text (chunked 1..17 bytes)
+        let sb2: bs_core.SampleBatch = bs_core.SampleBatch.new()
+        scratch.reset()
+        let r_text_c: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> =
+            sc_feed_text_chunked(bytes, ctx, mut rng, mut sb2, mut scratch)
+        match r_text_c {
+            .Ok(st) => {
+                assert st.samples_scraped <= sample_limit
+                assert sb2.expanded_str_bytes <= max_expanded
+            },
+            .Err(_) => (),
+        }
+
+        // 3. parse_exposition_typed (both PrometheusText and OpenMetrics, single & chunked)
+        let fmt: bs_scrape.ExpositionFormat = if i % 2u64 == 0u64 {
+            bs_scrape.ExpositionFormat.PrometheusText
+        } else {
+            bs_scrape.ExpositionFormat.OpenMetrics
+        }
+        let tb1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let st1: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.with_limits(sample_limit, max_expanded)
+        scratch.reset()
+        let r_typed: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> = try {
+            bs_scrape.parse_exposition_typed(bytes, ctx, fmt, mut tb1, mut scratch, mut st1)?
+        }
+        match r_typed {
+            .Ok(st) => {
+                sc_assert_typed_batch_invariants(tb1)
+                assert st.samples_scraped <= sample_limit
+                assert tb1.expanded_str_bytes <= max_expanded
+                typed_ok += 1u64
+            },
+            .Err(_) => {
+                typed_err += 1u64
+            },
+        }
+
+        let tb2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let st2: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.with_limits(sample_limit, max_expanded)
+        scratch.reset()
+        let r_typed_c: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> =
+            sc_feed_typed_chunked(bytes, ctx, fmt, mut rng, mut tb2, mut scratch, mut st2)
+        match r_typed_c {
+            .Ok(st) => {
+                sc_assert_typed_batch_invariants(tb2)
+                assert st.samples_scraped <= sample_limit
+                assert tb2.expanded_str_bytes <= max_expanded
+            },
+            .Err(_) => (),
+        }
+
+        i += 1u64
+    }
+
+    assert text_ok + text_err == iterations
+    assert typed_ok + typed_err == iterations
+    assert text_err > 0u64
+    assert typed_err > 0u64
+}
+
+test "test_scraper_fuzz_mutated_valid_openmetrics_and_chunk_parity: 160 mutations and chunk parity" {
+    let rng: Rng = Rng.new(0x0933_cafe_2222u64)
+    let base_str: str = sc_valid_openmetrics_payload()
+    let base_bytes: [u8] = base_str
+    let ctx: bs_scrape.ParseTargetContext = sc_make_parse_ctx(1_000u64, 1_048_576u64)
+    let scratch: bs_scrape.ScrapeScratch = bs_scrape.ScrapeScratch.new()
+
+    // Baseline valid single-chunk parse must succeed and populate all 4 scraped tables.
+    let ref_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let ref_state: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.default()
+    let ref_stats: bs_scrape.ScrapeStats = bs_scrape.parse_exposition_typed(
+        base_bytes,
+        ctx,
+        bs_scrape.ExpositionFormat.OpenMetrics,
+        mut ref_batch,
+        mut scratch,
+        mut ref_state,
+    )?
+    sc_assert_typed_batch_invariants(ref_batch)
+    assert ref_batch.gauges.common.rows >= 4u64
+    assert ref_batch.sums.common.rows >= 1u64
+    assert ref_batch.histograms.common.rows >= 2u64
+    assert ref_batch.summaries.common.rows >= 1u64
+    assert ref_stats.exemplars_seen >= 2u64
+
+    // 16 randomized small chunk splits (1..17 bytes) must match single-chunk identically.
+    let split_i: u64 = 0u64
+    while split_i < 16u64 {
+        let cb: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let cs: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.default()
+        scratch.reset()
+        let cstats: bs_scrape.ScrapeStats = sc_feed_typed_chunked(
+            base_bytes,
+            ctx,
+            bs_scrape.ExpositionFormat.OpenMetrics,
+            mut rng,
+            mut cb,
+            mut scratch,
+            mut cs,
+        )?
+        sc_assert_typed_batch_invariants(cb)
+        sc_assert_same_table_counts(ref_batch, cb)
+        assert cstats.samples_scraped == ref_stats.samples_scraped
+        assert cstats.exemplars_seen == ref_stats.exemplars_seen
+        split_i += 1u64
+    }
+
+    // 160 deterministic mutations: never trap, and valid mutants match chunk-split parity.
+    let mut_count: u64 = 160u64
+    let mut_ok: u64 = 0u64
+    let mut_err: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mut_count {
+        let mutated: Vec<u8> = sc_mutate_bytes(mut rng, base_bytes, mi)
+        let mb: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let ms: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.default()
+        scratch.reset()
+        let r_single: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> = try {
+            bs_scrape.parse_exposition_typed(
+                mutated.view_of(),
+                ctx,
+                bs_scrape.ExpositionFormat.OpenMetrics,
+                mut mb,
+                mut scratch,
+                mut ms,
+            )?
+        }
+        match r_single {
+            .Ok(_) => {
+                sc_assert_typed_batch_invariants(mb)
+                let mcb: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+                let mcs: bs_scrape.TargetScrapeState = bs_scrape.TargetScrapeState.default()
+                scratch.reset()
+                let r_chunk: Result<bs_scrape.ScrapeStats, bs_scrape.ScrapeError> = sc_feed_typed_chunked(
+                    mutated.view_of(),
+                    ctx,
+                    bs_scrape.ExpositionFormat.OpenMetrics,
+                    mut rng,
+                    mut mcb,
+                    mut scratch,
+                    mut mcs,
+                )
+                match r_chunk {
+                    .Ok(_) => {
+                        sc_assert_typed_batch_invariants(mcb)
+                        sc_assert_same_table_counts(mb, mcb)
+                    },
+                    .Err(_) => assert false,
+                }
+                mut_ok += 1u64
+            },
+            .Err(_) => {
+                mut_err += 1u64
+            },
+        }
+        mi += 1u64
+    }
+
+    assert mut_ok + mut_err == mut_count
+    assert mut_err > 0u64
+}
+
+priv fn sc_encode_hostile_prw_native_hist(mut rng: Rng, variant: u64) -> Vec<u8> {
+    let syms: Vec<str> = ["", "__name__", "nh_fuzz", "instance", "h1", "job", "svc"]
+    let hw = proto.Writer.new()
+    if variant == 0u64 {
+        // Schema -53 (Prometheus custom exponential/zero-threshold edge case).
+        hw.uint64(1u32, 10u64)
+        hw.double(3u32, 4.5f64)
+        hw.present_sint32(4u32, -53i32)
+        hw.int64(15u32, 1_700_000_000_000i64)
+    } else if variant == 1u64 {
+        // Out-of-range schema (e.g., -12, 9, 127, -128).
+        let bad_schemas: [i32] = [-12i32, -5i32, 9i32, 50i32, 127i32, -128i32]
+        hw.uint64(1u32, 5u64)
+        hw.double(3u32, 1.0f64)
+        hw.present_sint32(4u32, bad_schemas[rng.next_bound(bad_schemas.len())])
+        hw.int64(15u32, 1_700_000_000_000i64)
+    } else if variant == 2u64 {
+        // Huge span gap offset and oversized length.
+        hw.uint64(1u32, 5u64)
+        hw.double(3u32, 2.0f64)
+        hw.present_sint32(4u32, 0i32)
+        let sw = proto.Writer.new()
+        sw.present_sint32(1u32, 1_000_000i32)
+        sw.present_uint32(2u32, 100_000u32)
+        let sm: Vec<u8> = sw.finish()
+        hw.message(11u32, sm.view_of())
+        hw.packed_sint64(12u32, [1i64, 2i64])
+        hw.int64(15u32, 1_700_000_000_000i64)
+    } else if variant == 3u64 {
+        // Negative delta driving running bucket count negative.
+        hw.uint64(1u32, 5u64)
+        hw.double(3u32, 2.0f64)
+        hw.present_sint32(4u32, 1i32)
+        let sw = proto.Writer.new()
+        sw.present_sint32(1u32, 0i32)
+        sw.present_uint32(2u32, 3u32)
+        let sm: Vec<u8> = sw.finish()
+        hw.message(11u32, sm.view_of())
+        hw.packed_sint64(12u32, [2i64, -999i64, 1i64])
+        hw.int64(15u32, 1_700_000_000_000i64)
+    } else if variant == 4u64 {
+        // Float histogram fields (count_float / zero_count_float / positive_counts).
+        hw.double(2u32, 12.5f64)
+        hw.double(3u32, 3.25f64)
+        hw.present_sint32(4u32, 2i32)
+        hw.double(7u32, 1.5f64)
+        let sw = proto.Writer.new()
+        sw.present_sint32(1u32, 0i32)
+        sw.present_uint32(2u32, 2u32)
+        let sm: Vec<u8> = sw.finish()
+        hw.message(11u32, sm.view_of())
+        hw.packed_double(13u32, [1.5f64, 2.5f64])
+        hw.int64(15u32, 1_700_000_000_000i64)
+    } else {
+        // Valid-ish native histogram with negative + positive spans and zero count.
+        hw.uint64(1u32, 8u64)
+        hw.double(3u32, 9.5f64)
+        hw.present_sint32(4u32, rng.next_bound(13u64).to_i32() - 4i32)
+        hw.uint64(6u32, 2u64)
+        let sw1 = proto.Writer.new()
+        sw1.present_sint32(1u32, 1i32)
+        sw1.present_uint32(2u32, 2u32)
+        let sm1: Vec<u8> = sw1.finish()
+        hw.message(8u32, sm1.view_of())
+        hw.packed_sint64(9u32, [1i64, 1i64])
+        hw.message(11u32, sm1.view_of())
+        hw.packed_sint64(12u32, [2i64, 0i64])
+        hw.int64(15u32, 1_700_000_000_000i64)
+    }
+    let hist_msg: Vec<u8> = hw.finish()
+
+    let label_refs: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    if variant == 5u64 {
+        // Oversized label list (> 128 label pairs) to verify label-cap rejection.
+        let li: u64 = 0u64
+        while li < 140u64 {
+            let lbl: str = "lbl_$li"
+            let idx: u32 = syms.len().to_u32()
+            syms.push(lbl)
+            label_refs.push(idx)
+            label_refs.push(4u32)
+            li += 1u64
+        }
+    }
+
+    let tw = proto.Writer.new()
+    tw.packed_uint32(1u32, label_refs.view_of())
+    tw.message(3u32, hist_msg.view_of())
+    let mw = proto.Writer.new()
+    mw.enum_i32(1u32, 3i32)
+    tw.message(5u32, mw.finish())
+    let ts_msg: Vec<u8> = tw.finish()
+
+    let rw = proto.Writer.new()
+    let si: u64 = 0u64
+    while si < syms.len() {
+        rw.present_string(4u32, syms[si])
+        si += 1u64
+    }
+    rw.message(5u32, ts_msg.view_of())
+    rw.finish()
+}
+
+priv fn sc_encode_split_classic_hist_frag(
+    metric_suffix: str,
+    extra_key: str,
+    extra_val: str,
+    val: f64,
+    ts_ms: i64,
+) -> Vec<u8> {
+    let syms: Vec<str> = ["", "__name__", metric_suffix.clone(), "instance", "h1", "job", "svc"]
+    let refs: Vec<u32> = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32]
+    if !extra_key.is_empty() {
+        let ki: u32 = syms.len().to_u32()
+        syms.push(extra_key.clone())
+        let vi: u32 = syms.len().to_u32()
+        syms.push(extra_val.clone())
+        refs.push(ki)
+        refs.push(vi)
+    }
+    let sw = proto.Writer.new()
+    sw.double(1u32, val)
+    sw.int64(2u32, ts_ms)
+    let sm: Vec<u8> = sw.finish()
+
+    let tw = proto.Writer.new()
+    tw.packed_uint32(1u32, refs.view_of())
+    tw.message(2u32, sm.view_of())
+    let mw = proto.Writer.new()
+    mw.enum_i32(1u32, 3i32)
+    tw.message(5u32, mw.finish())
+    let ts_msg: Vec<u8> = tw.finish()
+
+    let rw = proto.Writer.new()
+    let si: u64 = 0u64
+    while si < syms.len() {
+        rw.present_string(4u32, syms[si])
+        si += 1u64
+    }
+    rw.message(5u32, ts_msg.view_of())
+    rw.finish()
+}
+
+test "test_prw2_typed_fuzz_random_and_mutated_native_histograms: zero traps and memory limits enforced" {
+    let rng: Rng = Rng.new(0x9a17_b00b_3333u64)
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions {
+        max_uncompressed_bytes: 16_384u64
+        max_decoded_bytes: 16_384u64
+        max_symbols: 256u64
+        max_series: 64u64
+        max_samples: 128u64
+    }
+
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+    let iterations: u64 = 240u64
+    let i: u64 = 0u64
+    while i < iterations {
+        let wire: Vec<u8> = if i < 100u64 {
+            // Pure random protobuf/snappy garbage.
+            let n: u64 = rng.next_bound(256u64)
+            let buf: Vec<u8> = Vec.with_capacity_u8(n)
+            let j: u64 = 0u64
+            while j < n {
+                buf.push((rng.next_u64() & 0xffu64).to_u8())
+                j += 1u64
+            }
+            buf
+        } else {
+            // Hostile native histogram payloads, optionally mutated.
+            let base: Vec<u8> = sc_encode_hostile_prw_native_hist(mut rng, i % 7u64)
+            if i % 2u64 == 0u64 {
+                sc_mutate_bytes(mut rng, base.view_of(), i)
+            } else {
+                base
+            }
+        }
+
+        let r_pb: Result<bs_prw.TypedDecodeResult, bs_prw.DecodeError> = try {
+            bs_prw.decode_protobuf_v2_typed(wire.view_of(), opts)?
+        }
+        match r_pb {
+            .Ok(res) => {
+                sc_assert_typed_batch_invariants(res.batch)
+                assert res.batch.total_rows() <= opts.max_samples
+                assert res.batch.expanded_bytes() <= opts.max_decoded_bytes
+                ok_count += 1u64
+            },
+            .Err(_) => {
+                err_count += 1u64
+            },
+        }
+
+        let r_sn: Result<bs_prw.TypedDecodeResult, bs_prw.DecodeError> = try {
+            bs_prw.decode_snappy_v2_typed(wire.view_of(), opts)?
+        }
+        match r_sn {
+            .Ok(res) => {
+                sc_assert_typed_batch_invariants(res.batch)
+                assert res.batch.total_rows() <= opts.max_samples
+                assert res.batch.expanded_bytes() <= opts.max_decoded_bytes
+            },
+            .Err(_) => (),
+        }
+
+        i += 1u64
+    }
+
+    assert ok_count + err_count == iterations
+    assert err_count > 0u64
+
+    // Verify oversized label list (> 128) is rejected cleanly.
+    let huge_labels: Vec<u8> = sc_encode_hostile_prw_native_hist(mut rng, 5u64)
+    let huge_res: Result<bs_prw.TypedDecodeResult, bs_prw.DecodeError> = try {
+        bs_prw.decode_protobuf_v2_typed(huge_labels.view_of(), opts)?
+    }
+    assert huge_res.is_err()
+
+    // Verify split classic histogram fragments assemble safely via ClassicFamilyAssembler.
+    let asm: bs_prw.ClassicFamilyAssembler = bs_prw.ClassicFamilyAssembler.new(4u64, 1_000u64)
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let ts_ms: i64 = 1_700_000_005_000i64
+    let f1: Vec<u8> = sc_encode_split_classic_hist_frag("split_h_bucket", "le", "0.5", 3.0f64, ts_ms)
+    let f2: Vec<u8> = sc_encode_split_classic_hist_frag("split_h_bucket", "le", "+Inf", 7.0f64, ts_ms)
+    let f3: Vec<u8> = sc_encode_split_classic_hist_frag("split_h_sum", "", "", 5.25f64, ts_ms)
+    let f4: Vec<u8> = sc_encode_split_classic_hist_frag("split_h_count", "", "", 7.0f64, ts_ms)
+
+    let frags: Vec<Vec<u8>> = [f1, f2, f3, f4]
+    let fi: u64 = 0u64
+    while fi < frags.len() {
+        let compressed: Vec<u8> = snappy.compress(frags[fi].view_of())?
+        let (_d, cf): (bs_prw.TypedDecodeResult, bs_prw.ClassicFragments) =
+            bs_prw.decode_snappy_v2_typed_with_fragments(compressed.view_of(), opts)?
+        let _inc: u64 = asm.ingest(cf, (fi + 1u64) * 100_000_000u64, mut out)
+        fi += 1u64
+    }
+    // Also force eviction with 6 more incomplete families to exercise max_groups = 4 bound.
+    let ei: u64 = 0u64
+    while ei < 6u64 {
+        let inc_wire: Vec<u8> = sc_encode_split_classic_hist_frag("evict_h${ei}_count", "", "", 1.0f64, ts_ms + ei.to_i64() * 1_000i64)
+        let inc_comp: Vec<u8> = snappy.compress(inc_wire.view_of())?
+        let (_d2, cf2): (bs_prw.TypedDecodeResult, bs_prw.ClassicFragments) =
+            bs_prw.decode_snappy_v2_typed_with_fragments(inc_comp.view_of(), opts)?
+        let _inc2: u64 = asm.ingest(cf2, 2_000_000_000u64, mut out)
+        assert asm.pending_groups() <= 4u64
+        ei += 1u64
+    }
+    let _exp_inc: u64 = asm.drain_expired(10_000_000_000u64, mut out)
+    let _fin_inc: u64 = asm.drain_all(mut out)
+    assert asm.pending_groups() == 0u64
+    sc_assert_typed_batch_invariants(out)
+    assert out.histograms.common.rows >= 1u64
+}
+
+priv fn sc_make_sorted_attrs(
+    mut rng: Rng,
+    mut pool: bs_core.StringPool,
+) -> (Vec<u32>, Vec<u32>) {
+    let ks: Vec<u32> = []
+    let vs: Vec<u32> = []
+    let count: u64 = rng.next_bound(4u64)
+    let all_keys: [str] = ["env", "region", "team", "zone"]
+    let all_vals: [str] = ["alpha", "beta", "prod", "us-east"]
+    let i: u64 = 0u64
+    while i < count {
+        ks.push(pool.intern(all_keys[i]))
+        vs.push(pool.intern(all_vals[rng.next_bound(all_vals.len())]))
+        i += 1u64
+    }
+    (ks, vs)
+}
+
+priv fn sc_generate_random_typed_batch(mut rng: Rng, batch_idx: u64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let base_ts_ns: i64 = (1_700_000_000i64 + batch_idx.to_i64() * 10i64) * 1_000_000_000i64
+    let start_ts_ns: i64 = base_ts_ns - 60_000_000_000i64
+    let units: [str] = ["1", "By", "s", "ms"]
+    let svc_id: u32 = b.strings.intern("svc_$batch_idx")
+    let inst_id: u32 = b.strings.intern("host-${batch_idx}:9100")
+
+    // 1. Gauges (1..4)
+    let n_g: u64 = 1u64 + rng.next_bound(4u64)
+    let gi: u64 = 0u64
+    while gi < n_g {
+        let stale: bool = rng.next_bool(20u64)
+        let (ak, av): (Vec<u32>, Vec<u32>) = sc_make_sorted_attrs(mut rng, mut b.strings)
+        let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+            metric_name_id: b.strings.intern("chaos_g_${batch_idx}_${gi}")
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: b.strings.intern("gauge desc $gi")
+            unit_id: b.strings.intern(units[rng.next_bound(units.len())])
+            start_time_ns: 0i64
+            time_ns: base_ts_ns
+            flags: if stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+        }
+        let val: f64 = if stale {
+            bs_core.stale_nan()
+        } else {
+            (rng.next_bound(10_000u64).to_i64() - 5_000i64).to_f64() / 4.0f64
+        }
+        b.push_gauge_ids(hdr, val, ak.view_of(), av.view_of(), [], [], 0u64)
+        gi += 1u64
+    }
+
+    // 2. Monotonic Counters (1..4)
+    let n_c: u64 = 1u64 + rng.next_bound(4u64)
+    let ci: u64 = 0u64
+    while ci < n_c {
+        let stale: bool = rng.next_bool(15u64)
+        let (ak, av): (Vec<u32>, Vec<u32>) = sc_make_sorted_attrs(mut rng, mut b.strings)
+        let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+            metric_name_id: b.strings.intern("chaos_c_${batch_idx}_${ci}_total")
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: b.strings.intern("counter desc $ci")
+            unit_id: b.strings.intern(units[rng.next_bound(units.len())])
+            start_time_ns: start_ts_ns
+            time_ns: base_ts_ns
+            flags: if stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+        }
+        let val: f64 = if stale { bs_core.stale_nan() } else { rng.next_bound(50_000u64).to_f64() }
+        b.push_sum_ids(hdr, val, bs_core.TEMPORALITY_CUMULATIVE, true, ak.view_of(), av.view_of(), [], [], 0u64)
+        ci += 1u64
+    }
+
+    // 3. Classic Histograms (1..3)
+    let all_bounds: [f64] = [0.005f64, 0.01f64, 0.05f64, 0.1f64, 0.5f64, 1.0f64, 2.5f64, 5.0f64]
+    let n_h: u64 = 1u64 + rng.next_bound(3u64)
+    let hi: u64 = 0u64
+    while hi < n_h {
+        let stale: bool = rng.next_bool(20u64)
+        let (ak, av): (Vec<u32>, Vec<u32>) = sc_make_sorted_attrs(mut rng, mut b.strings)
+        let nb: u64 = 2u64 + rng.next_bound(4u64)
+        let bounds: Vec<f64> = []
+        let counts: Vec<u64> = []
+        let total: u64 = 0u64
+        let bi: u64 = 0u64
+        while bi < nb {
+            bounds.push(all_bounds[bi])
+            let bc: u64 = rng.next_bound(25u64)
+            counts.push(bc)
+            total += bc
+            bi += 1u64
+        }
+        let inf_bc: u64 = rng.next_bound(15u64)
+        counts.push(inf_bc)
+        total += inf_bc
+        let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+            metric_name_id: b.strings.intern("chaos_h_${batch_idx}_${hi}")
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: b.strings.intern("hist desc $hi")
+            unit_id: b.strings.intern("s")
+            start_time_ns: start_ts_ns
+            time_ns: base_ts_ns
+            flags: if stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+        }
+        let sum_val: f64 = if stale { 0.0f64 } else { (rng.next_bound(1_000u64).to_f64()) / 2.0f64 }
+        b.push_histogram_ids(
+            hdr,
+            if stale { 0u64 } else { total },
+            sum_val,
+            counts.view_of(),
+            bounds.view_of(),
+            0.0f64,
+            0.0f64,
+            bs_core.TEMPORALITY_CUMULATIVE,
+            ak.view_of(),
+            av.view_of(),
+            [],
+            [],
+            0u64,
+        )
+        hi += 1u64
+    }
+
+    // 4. Exponential / Native Histograms (1..3) with scale -4..=8 and sparse zero-gaps.
+    let n_eh: u64 = 1u64 + rng.next_bound(3u64)
+    let ei: u64 = 0u64
+    while ei < n_eh {
+        let stale: bool = rng.next_bool(15u64)
+        let is_gauge_hist: bool = rng.next_bool(30u64)
+        let (ak, av): (Vec<u32>, Vec<u32>) = sc_make_sorted_attrs(mut rng, mut b.strings)
+        let scale: i32 = rng.next_bound(13u64).to_i32() - 4i32
+        let zero_cnt: u64 = rng.next_bound(10u64)
+        let pos_off: i32 = rng.next_bound(5u64).to_i32() - 2i32
+        let neg_off: i32 = rng.next_bound(5u64).to_i32() - 2i32
+        let pos_buckets: Vec<u64> = [
+            1u64 + rng.next_bound(10u64),
+            0u64,
+            0u64,
+            1u64 + rng.next_bound(10u64),
+        ]
+        let neg_buckets: Vec<u64> = if rng.next_bool(60u64) {
+            [1u64 + rng.next_bound(8u64), 0u64, 1u64 + rng.next_bound(8u64)]
+        } else {
+            []
+        }
+        let total: u64 = zero_cnt
+        let pi: u64 = 0u64
+        while pi < pos_buckets.len() {
+            total += pos_buckets[pi]
+            pi += 1u64
+        }
+        let ni: u64 = 0u64
+        while ni < neg_buckets.len() {
+            total += neg_buckets[ni]
+            ni += 1u64
+        }
+        let temp: i32 = if is_gauge_hist {
+            bs_core.TEMPORALITY_UNSPECIFIED
+        } else {
+            bs_core.TEMPORALITY_CUMULATIVE
+        }
+        let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+            metric_name_id: b.strings.intern("chaos_eh_${batch_idx}_${ei}")
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: b.strings.intern("exp hist desc $ei")
+            unit_id: b.strings.intern("s")
+            start_time_ns: start_ts_ns
+            time_ns: base_ts_ns
+            flags: if stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+        }
+        let empty_u64: Vec<u64> = []
+        b.push_exp_histogram_ids(
+            hdr,
+            if stale { 0u64 } else { total },
+            if stale { 0.0f64 } else { (rng.next_bound(500u64).to_f64()) / 4.0f64 },
+            scale,
+            if stale { 0u64 } else { zero_cnt },
+            pos_off,
+            if stale { empty_u64.view_of() } else { pos_buckets.view_of() },
+            neg_off,
+            if stale { empty_u64.view_of() } else { neg_buckets.view_of() },
+            0.0f64,
+            0.0f64,
+            temp,
+            ak.view_of(),
+            av.view_of(),
+            [],
+            [],
+            0u64,
+        )
+        ei += 1u64
+    }
+
+    // 5. Summaries (1..3)
+    let all_q: [f64] = [0.5f64, 0.9f64, 0.95f64, 0.99f64]
+    let n_s: u64 = 1u64 + rng.next_bound(3u64)
+    let si: u64 = 0u64
+    while si < n_s {
+        let stale: bool = rng.next_bool(20u64)
+        let (ak, av): (Vec<u32>, Vec<u32>) = sc_make_sorted_attrs(mut rng, mut b.strings)
+        let nq: u64 = 2u64 + rng.next_bound(3u64)
+        let qs: Vec<f64> = []
+        let qvs: Vec<f64> = []
+        let qi: u64 = 0u64
+        while qi < nq {
+            qs.push(all_q[qi])
+            qvs.push((qi + 1u64).to_f64() * 0.25f64)
+            qi += 1u64
+        }
+        let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+            metric_name_id: b.strings.intern("chaos_s_${batch_idx}_${si}")
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: b.strings.intern("summary desc $si")
+            unit_id: b.strings.intern("s")
+            start_time_ns: start_ts_ns
+            time_ns: base_ts_ns
+            flags: if stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+        }
+        b.push_summary_ids(
+            hdr,
+            if stale { 0u64 } else { 10u64 + rng.next_bound(90u64) },
+            if stale { 0.0f64 } else { (rng.next_bound(400u64).to_f64()) / 4.0f64 },
+            qs.view_of(),
+            qvs.view_of(),
+            ak.view_of(),
+            av.view_of(),
+            [],
+            [],
+            0u64,
+        )
+        si += 1u64
+    }
+
+    b.freeze()
+    b
+}
+
+priv fn sc_find_row_by_name(pool: bs_core.StringPool, c: bs_core.CommonMetricCols, name: str) -> u64 {
+    let i: u64 = 0u64
+    while i < c.rows {
+        if pool.get_str(c.metric_name_ids[i]) == name {
+            return i
+        }
+        i += 1u64
+    }
+    assert false
+    0u64
+}
+
+priv fn sc_assert_prw_roundtrip(src: bs_core.TypedMetricBatch, dst: bs_core.TypedMetricBatch) {
+    sc_assert_typed_batch_invariants(dst)
+    sc_assert_same_table_counts(src, dst)
+
+    // Gauges
+    let gi: u64 = 0u64
+    while gi < src.gauges.common.rows {
+        let name: str = src.strings.get_str(src.gauges.common.metric_name_ids[gi])
+        let di: u64 = sc_find_row_by_name(dst.strings, dst.gauges.common, name)
+        assert dst.gauges.common.flags[di] == src.gauges.common.flags[gi]
+        assert dst.gauges.common.time_ns[di] == src.gauges.common.time_ns[gi]
+        if (src.gauges.common.flags[gi] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32 {
+            assert bs_core.is_stale_nan(dst.gauges.values[di])
+        } else {
+            assert dst.gauges.values[di] == src.gauges.values[gi]
+        }
+        gi += 1u64
+    }
+
+    // Sums / Counters
+    let ci: u64 = 0u64
+    while ci < src.sums.common.rows {
+        let name: str = src.strings.get_str(src.sums.common.metric_name_ids[ci])
+        let di: u64 = sc_find_row_by_name(dst.strings, dst.sums.common, name)
+        assert dst.sums.common.flags[di] == src.sums.common.flags[ci]
+        assert dst.sums.common.start_time_ns[di] == src.sums.common.start_time_ns[ci]
+        assert dst.sums.is_monotonic[di] == src.sums.is_monotonic[ci]
+        assert dst.sums.aggregation_temporality[di] == src.sums.aggregation_temporality[ci]
+        if (src.sums.common.flags[ci] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32 {
+            assert bs_core.is_stale_nan(dst.sums.values[di])
+        } else {
+            assert dst.sums.values[di] == src.sums.values[ci]
+        }
+        ci += 1u64
+    }
+
+    // Classic Histograms
+    let hi: u64 = 0u64
+    while hi < src.histograms.common.rows {
+        let name: str = src.strings.get_str(src.histograms.common.metric_name_ids[hi])
+        let di: u64 = sc_find_row_by_name(dst.strings, dst.histograms.common, name)
+        assert dst.histograms.common.flags[di] == src.histograms.common.flags[hi]
+        assert dst.histograms.aggregation_temporality[di] == src.histograms.aggregation_temporality[hi]
+        if (src.histograms.common.flags[hi] & bs_core.FLAG_NO_RECORDED_VALUE) == 0u32 {
+            assert dst.histograms.counts[di] == src.histograms.counts[hi]
+            assert dst.histograms.sums[di] == src.histograms.sums[hi]
+            let (sb, se): (u64, u64) = src.histograms.bounds_range(hi)
+            let (db, de): (u64, u64) = dst.histograms.bounds_range(di)
+            assert (se - sb) == (de - db)
+            let k: u64 = 0u64
+            while k < (se - sb) {
+                assert dst.histograms.explicit_bounds[db + k] == src.histograms.explicit_bounds[sb + k]
+                k += 1u64
+            }
+            let (sc, sce): (u64, u64) = src.histograms.bucket_range(hi)
+            let (dc, dce): (u64, u64) = dst.histograms.bucket_range(di)
+            assert (sce - sc) == (dce - dc)
+            let bk: u64 = 0u64
+            while bk < (sce - sc) {
+                assert dst.histograms.bucket_counts[dc + bk] == src.histograms.bucket_counts[sc + bk]
+                bk += 1u64
+            }
+        }
+        hi += 1u64
+    }
+
+    // Exponential / Native Histograms
+    let ei: u64 = 0u64
+    while ei < src.exp_histograms.common.rows {
+        let name: str = src.strings.get_str(src.exp_histograms.common.metric_name_ids[ei])
+        let di: u64 = sc_find_row_by_name(dst.strings, dst.exp_histograms.common, name)
+        assert dst.exp_histograms.common.flags[di] == src.exp_histograms.common.flags[ei]
+        assert dst.exp_histograms.scales[di] == src.exp_histograms.scales[ei]
+        assert dst.exp_histograms.aggregation_temporality[di] == src.exp_histograms.aggregation_temporality[ei]
+        if (src.exp_histograms.common.flags[ei] & bs_core.FLAG_NO_RECORDED_VALUE) == 0u32 {
+            assert dst.exp_histograms.counts[di] == src.exp_histograms.counts[ei]
+            assert dst.exp_histograms.sums[di] == src.exp_histograms.sums[ei]
+            assert dst.exp_histograms.zero_counts[di] == src.exp_histograms.zero_counts[ei]
+            assert dst.exp_histograms.positive_offsets[di] == src.exp_histograms.positive_offsets[ei]
+            let (sp, spe): (u64, u64) = src.exp_histograms.pos_range(ei)
+            let (dp, dpe): (u64, u64) = dst.exp_histograms.pos_range(di)
+            assert (spe - sp) == (dpe - dp)
+            let pk: u64 = 0u64
+            while pk < (spe - sp) {
+                assert dst.exp_histograms.pos_bucket_counts[dp + pk] == src.exp_histograms.pos_bucket_counts[sp + pk]
+                pk += 1u64
+            }
+            let (sn, sne): (u64, u64) = src.exp_histograms.neg_range(ei)
+            let (dn, dne): (u64, u64) = dst.exp_histograms.neg_range(di)
+            assert (sne - sn) == (dne - dn)
+            if (sne - sn) > 0u64 {
+                assert dst.exp_histograms.negative_offsets[di] == src.exp_histograms.negative_offsets[ei]
+                let nk: u64 = 0u64
+                while nk < (sne - sn) {
+                    assert dst.exp_histograms.neg_bucket_counts[dn + nk] == src.exp_histograms.neg_bucket_counts[sn + nk]
+                    nk += 1u64
+                }
+            }
+        }
+        ei += 1u64
+    }
+
+    // Summaries
+    let si: u64 = 0u64
+    while si < src.summaries.common.rows {
+        let name: str = src.strings.get_str(src.summaries.common.metric_name_ids[si])
+        let di: u64 = sc_find_row_by_name(dst.strings, dst.summaries.common, name)
+        assert dst.summaries.common.flags[di] == src.summaries.common.flags[si]
+        if (src.summaries.common.flags[si] & bs_core.FLAG_NO_RECORDED_VALUE) == 0u32 {
+            assert dst.summaries.counts[di] == src.summaries.counts[si]
+            assert dst.summaries.sums[di] == src.summaries.sums[si]
+            let (sq, sqe): (u64, u64) = src.summaries.quantile_range(si)
+            let (dq, dqe): (u64, u64) = dst.summaries.quantile_range(di)
+            assert (sqe - sq) == (dqe - dq)
+            let qk: u64 = 0u64
+            while qk < (sqe - sq) {
+                assert dst.summaries.quantiles[dq + qk] == src.summaries.quantiles[sq + qk]
+                assert dst.summaries.quantile_values[dq + qk] == src.summaries.quantile_values[sq + qk]
+                qk += 1u64
+            }
+        }
+        si += 1u64
+    }
+}
+
+test "test_prw2_property_roundtrip_fuzz: 40 random 5-table TypedMetricBatches round-trip losslessly" {
+    let rng: Rng = Rng.new(0x7052_5732_4444u64)
+    let opts: bs_prw.DecodeOptions = bs_prw.DecodeOptions.default()
+    let total_batches: u64 = 40u64
+    let i: u64 = 0u64
+    while i < total_batches {
+        let src: bs_core.TypedMetricBatch = sc_generate_random_typed_batch(mut rng, i)
+        let (wire, stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(src)
+        assert wire.len() > 0u64
+        assert stats.series > 0u64
+        let decoded: bs_prw.TypedDecodeResult = bs_prw.decode_snappy_v2_typed(wire.view_of(), opts)?
+        sc_assert_prw_roundtrip(src, decoded.batch)
+        i += 1u64
+    }
+}
+
+priv fn sc_make_hostile_config_text(mut rng: Rng, iter: u64, is_toml: bool) -> str {
+    let base: str = if is_toml {
+        "listen_port = 9091\n[[scrape_configs]]\njob_name = \"api\"\nscrape_interval = \"15s\"\n"
+    } else {
+        "listen_port: 9091\nscrape_configs:\n  - job_name: api\n    scrape_interval: 15s\n"
+    }
+    let mutated: Vec<u8> = sc_mutate_bytes(mut rng, base, iter)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mutated.len())
+    out.push_bytes(mutated.view_of())
+    out.into_str_lossy()
+}
+
+priv fn sc_make_hostile_k8s_json(mut rng: Rng, iter: u64, is_watch: bool) -> Vec<u8> {
+    let base: str = if is_watch {
+        let evs: [str] = ["ADDED", "MODIFIED", "DELETED", "BOOKMARK", "ERROR", "BOGUS"]
+        let ev: str = evs[rng.next_bound(evs.len())]
+        "{\"type\":\"$ev\",\"object\":{\"metadata\":{\"name\":\"p1\",\"namespace\":\"default\",\"resourceVersion\":\"10\"},\"status\":{\"podIP\":\"10.0.0.1\"}}}"
+    } else {
+        "{\"metadata\":{\"resourceVersion\":\"42\"},\"items\":[{\"metadata\":{\"name\":\"p1\",\"namespace\":\"ns\"},\"status\":{\"podIP\":\"10.0.0.2\"}}]}"
+    }
+    sc_mutate_bytes(mut rng, base, iter)
+}
+
+test "test_scraper_config_sd_relabel_fuzz: 160 random/mutated inputs never trap" {
+    let rng: Rng = Rng.new(0xc09f_5d00_5555u64)
+    let roles: [bs_scrape.K8sRole] = [
+        bs_scrape.K8sRole.Pod,
+        bs_scrape.K8sRole.Service,
+        bs_scrape.K8sRole.Endpoints,
+        bs_scrape.K8sRole.EndpointSlice,
+        bs_scrape.K8sRole.Node,
+    ]
+    let actions: [bs_scrape.RelabelAction] = [
+        bs_scrape.RelabelAction.Replace,
+        bs_scrape.RelabelAction.Keep,
+        bs_scrape.RelabelAction.Drop,
+        bs_scrape.RelabelAction.HashMod,
+        bs_scrape.RelabelAction.LabelMap,
+        bs_scrape.RelabelAction.LabelDrop,
+        bs_scrape.RelabelAction.LabelKeep,
+        bs_scrape.RelabelAction.Lowercase,
+        bs_scrape.RelabelAction.Uppercase,
+        bs_scrape.RelabelAction.KeepEqual,
+        bs_scrape.RelabelAction.DropEqual,
+    ]
+
+    let iterations: u64 = 160u64
+    let yaml_ok: u64 = 0u64
+    let yaml_err: u64 = 0u64
+    let toml_ok: u64 = 0u64
+    let toml_err: u64 = 0u64
+    let sd_json_ok: u64 = 0u64
+    let sd_json_err: u64 = 0u64
+    let sd_yaml_ok: u64 = 0u64
+    let sd_yaml_err: u64 = 0u64
+    let k8s_list_ok: u64 = 0u64
+    let k8s_list_err: u64 = 0u64
+    let k8s_watch_ok: u64 = 0u64
+    let k8s_watch_err: u64 = 0u64
+    let relabel_ok: u64 = 0u64
+    let relabel_err: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iterations {
+        // 1. YAML and TOML config parsing
+        let yaml_in: str = sc_make_hostile_config_text(mut rng, i, false)
+        let ry: Result<bs_scrape.ScraperConfig, bs_scrape.ConfigError> = try {
+            bs_scrape.parse_config_yaml(yaml_in)?
+        }
+        if ry.is_ok() { yaml_ok += 1u64 } else { yaml_err += 1u64 }
+        let toml_in: str = sc_make_hostile_config_text(mut rng, i, true)
+        let rt: Result<bs_scrape.ScraperConfig, bs_scrape.ConfigError> = try {
+            bs_scrape.parse_config_toml(toml_in)?
+        }
+        if rt.is_ok() { toml_ok += 1u64 } else { toml_err += 1u64 }
+
+        // 2. File SD JSON and YAML parsing
+        let sd_json_base: str = "[{\"targets\":[\"10.0.0.1:9100\"],\"labels\":{\"env\":\"prod\"}}]"
+        let sd_json: Vec<u8> = sc_mutate_bytes(mut rng, sd_json_base, i)
+        let rj: Result<Vec<bs_scrape.DiscoveredGroup>, bs_scrape.ScrapeError> = try {
+            bs_scrape.parse_sd_json_groups(sd_json.view_of(), "fuzz.json", "__meta_file", "fuzz.json")?
+        }
+        if rj.is_ok() { sd_json_ok += 1u64 } else { sd_json_err += 1u64 }
+        let sd_yaml_base: str = "- targets:\n    - 10.0.0.1:9100\n  labels:\n    env: prod\n"
+        let sd_yaml_bytes: Vec<u8> = sc_mutate_bytes(mut rng, sd_yaml_base, i)
+        let sd_yaml_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sd_yaml_bytes.len())
+        sd_yaml_b.push_bytes(sd_yaml_bytes.view_of())
+        let ryw: Result<Vec<bs_scrape.DiscoveredGroup>, bs_scrape.ScrapeError> = try {
+            bs_scrape.parse_file_sd_yaml_groups(sd_yaml_b.into_str_lossy(), "fuzz.yaml")?
+        }
+        if ryw.is_ok() { sd_yaml_ok += 1u64 } else { sd_yaml_err += 1u64 }
+
+        // 3. K8s discovery cache across all 5 roles
+        let role: bs_scrape.K8sRole = roles[i % roles.len()]
+        let cache: bs_scrape.K8sDiscoveryCache = bs_scrape.K8sDiscoveryCache.new(role)
+        let list_json: Vec<u8> = sc_make_hostile_k8s_json(mut rng, i, false)
+        let rl: Result<u64, bs_scrape.ScrapeError> = try {
+            cache.apply_list_json(list_json.view_of())?
+        }
+        if rl.is_ok() { k8s_list_ok += 1u64 } else { k8s_list_err += 1u64 }
+        let watch_json: Vec<u8> = sc_make_hostile_k8s_json(mut rng, i, true)
+        let rw: Result<bs_scrape.K8sWatchEventKind, bs_scrape.ScrapeError> = try {
+            cache.apply_watch_event_json(watch_json.view_of())?
+        }
+        if rw.is_ok() { k8s_watch_ok += 1u64 } else { k8s_watch_err += 1u64 }
+        let _snap: Vec<bs_scrape.DiscoveredGroup> = cache.snapshot_groups()
+
+        // 4. Relabel rule compile + apply
+        let action: bs_scrape.RelabelAction = actions[i % actions.len()]
+        let regex_cands: [str] = ["(.*)", "api.*", "[invalid(", "(a+)+", "foo|bar", "", "^[0-9]+$"]
+        let repl_cands: [str] = ["$$1", "$${1}_suffix", "$$99", "$$$$", "", "fixed"]
+        let rule: bs_scrape.RelabelConfig = bs_scrape.RelabelConfig {
+            source_labels: ["__name__", "env"]
+            separator: ";"
+            target_label: "out_lbl"
+            regex: regex_cands[rng.next_bound(regex_cands.len())].clone()
+            modulus: rng.next_bound(8u64)
+            replacement: repl_cands[rng.next_bound(repl_cands.len())].clone()
+            action: action
+        }
+        let rc: Result<bs_scrape.CompiledRelabelSet, bs_scrape.ConfigError> = try {
+            bs_scrape.CompiledRelabelSet.compile([rule])?
+        }
+        match rc {
+            .Ok(compiled) => {
+                let _applied: Option<Vec<(str, str)>> =
+                    compiled.apply([("__name__", "http_requests_total"), ("env", "prod"), ("out_lbl", "x")])
+                relabel_ok += 1u64
+            },
+            .Err(_) => {
+                relabel_err += 1u64
+            },
+        }
+
+        i += 1u64
+    }
+
+    assert yaml_ok + yaml_err == iterations
+    assert toml_ok + toml_err == iterations
+    assert sd_json_ok + sd_json_err == iterations
+    assert sd_yaml_ok + sd_yaml_err == iterations
+    assert k8s_list_ok + k8s_list_err == iterations
+    assert k8s_watch_ok + k8s_watch_err == iterations
+    assert relabel_ok + relabel_err == iterations
+    assert relabel_ok > 0u64
+    assert relabel_err > 0u64
+}
+
+priv fn sc_assert_stale_batch(batch: bs_core.TypedMetricBatch, min_ts_ns: i64) {
+    sc_assert_typed_batch_invariants(batch)
+    let gi: u64 = 0u64
+    while gi < batch.gauges.common.rows {
+        assert (batch.gauges.common.flags[gi] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        assert bs_core.is_stale_nan(batch.gauges.values[gi])
+        assert batch.gauges.common.time_ns[gi] >= min_ts_ns
+        gi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < batch.sums.common.rows {
+        assert (batch.sums.common.flags[si] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        assert bs_core.is_stale_nan(batch.sums.values[si])
+        assert batch.sums.common.time_ns[si] >= min_ts_ns
+        si += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < batch.histograms.common.rows {
+        assert (batch.histograms.common.flags[hi] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        assert batch.histograms.common.time_ns[hi] >= min_ts_ns
+        hi += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < batch.exp_histograms.common.rows {
+        assert (batch.exp_histograms.common.flags[ei] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        assert batch.exp_histograms.common.time_ns[ei] >= min_ts_ns
+        ei += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < batch.summaries.common.rows {
+        assert (batch.summaries.common.flags[ui] & bs_core.FLAG_NO_RECORDED_VALUE) != 0u32
+        assert batch.summaries.common.time_ns[ui] >= min_ts_ns
+        ui += 1u64
+    }
+}
+
+priv fn sc_build_chaos_sd_json(active_ids: [u64]) -> Vec<u8> {
+    let s: str = "[{\"targets\":["
+    let i: u64 = 0u64
+    while i < active_ids.len() {
+        if i > 0u64 {
+            s.push(",")
+        }
+        let id: u64 = active_ids[i]
+        s.push("\"10.0.0.")
+        s.push("${id + 1u64}")
+        s.push(":9100\"")
+        i += 1u64
+    }
+    s.push("],\"labels\":{\"env\":\"chaos\"}}]")
+    std.bytes.of_str(s)
+}
+
+priv fn sc_build_chaos_round_stub(
+    mut rng: Rng,
+    round: u64,
+    total_targets: u64,
+    healthy_tid: u64,
+) -> http.ClientStubConfig {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(19u64)
+    let ti: u64 = 0u64
+    while ti < total_targets {
+        let path: str = "/metrics"
+        let full_path: str = if ti == healthy_tid {
+            "/t$ti$path"
+        } else {
+            "/t$ti$path"
+        }
+        let fault: u64 = if ti == healthy_tid {
+            0u64
+        } else {
+            rng.next_bound(5u64)
+        }
+        if fault == 0u64 || fault == 1u64 {
+            // Healthy or counter reset payload.
+            let cval: u64 = if fault == 1u64 {
+                1u64
+            } else {
+                (round + 1u64) * 10u64 + ti
+            }
+            let body: str = "# TYPE chaos_gauge gauge\nchaos_gauge{t=\"$ti\"} ${round}.5\n"
+            body.push("# TYPE chaos_req counter\nchaos_req_total{t=\"$ti\"} $cval\n")
+            body.push("# TYPE drop_me gauge\ndrop_me{t=\"$ti\"} 99\n")
+            cfg = cfg.with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: full_path },
+                200u16,
+                body,
+            ))
+        } else if fault == 2u64 {
+            cfg = cfg.with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: full_path },
+                500u16,
+                "internal error",
+            ))
+        } else if fault == 3u64 {
+            cfg = cfg.with_route(http.StubRoute.text(
+                http.Method.Get,
+                http.StubMatch.Exact { path: full_path },
+                503u16,
+                "overloaded",
+            ))
+        } else {
+            let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+            let _h = try { hdrs.set("Content-Encoding", "gzip")? }
+            let bad_gz: Vec<u8> = [0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0xdeu8, 0xadu8, 0xbeu8, 0xefu8]
+            cfg = cfg.with_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: full_path },
+                200u16,
+                move hdrs,
+                move bad_gz,
+            ))
+        }
+        ti += 1u64
+    }
+    cfg
+}
+
+priv fn sc_run_collector_dispatched(
+    mut mgr: bs_scrape.TargetPoolManager,
+    move dispatched: Vec<bs_scrape.DispatchedScrape>,
+    metric_relabel: bs_scrape.CompiledRelabelSet,
+    mut ws: bs_scrape.WorkerScratch,
+    wall_ns: i64,
+    mut stale_batches: u64,
+    mut ok_scrapes: u64,
+) -> (u64, u64) needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    while !dispatched.is_empty() {
+        let item: bs_scrape.DispatchedScrape = match (try dispatched.pop()) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let outcome: bs_scrape.TypedScrapeOutcome = bs_scrape.scrape_target_typed_with_relabel(
+            item.target,
+            metric_relabel,
+            mut ws.fetch,
+            mut ws.parse,
+            mut item.state,
+        )
+        if outcome.up {
+            ok_scrapes += 1u64
+        }
+        let err_msg: str = match outcome.error {
+            .Some(e) => e.msg,
+            .None => "",
+        }
+        let stale_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
+            item.target_id,
+            move item.state,
+            outcome.up,
+            wall_ns,
+            outcome.duration_sec,
+            outcome.stats,
+            err_msg,
+        )
+        match move stale_opt {
+            .Some(sb) => {
+                sc_assert_stale_batch(sb, 0i64)
+                stale_batches += 1u64
+            },
+            .None => (),
+        }
+    }
+    (stale_batches, ok_scrapes)
+}
+
+test "test_scraper_chaos_target_churn_reassignment_and_faults: 40-round dual-collector storm" {
+    let rng: Rng = Rng.new(0xc4a0_5101_6666u64)
+    let total_targets: u64 = 8u64
+    let healthy_tid: u64 = 0u64
+
+    let drop_rule: bs_scrape.RelabelConfig = bs_scrape.RelabelConfig {
+        source_labels: ["__name__"]
+        regex: "drop_me"
+        action: bs_scrape.RelabelAction.Drop
+    }
+    let metric_relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.compile([drop_rule])?
+    let empty_relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
+
+    let mgr_a: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 8u64)
+    let mgr_b: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 8u64)
+    let ws: bs_scrape.WorkerScratch = bs_scrape.WorkerScratch.new()
+
+    let stale_batches_seen: u64 = 0u64
+    let ok_scrapes_a: u64 = 0u64
+    let ok_scrapes_b: u64 = 0u64
+    let prev_wall_ns: i64 = 0i64
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/sd")?
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000i64 })
+
+        let round: u64 = 0u64
+        while round < 40u64 {
+            std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000i64 })
+            let now_ns: u64 = std.sys.Clock.now()
+            let wall_ns: i64 = std.sys.Clock.wall().ns
+            assert wall_ns > prev_wall_ns
+
+            // Build active target set (always keep healthy_tid=0 so recovery is observable).
+            let active_ids: Vec<u64> = [healthy_tid]
+            let ti: u64 = 1u64
+            while ti < total_targets {
+                if rng.next_bool(60u64) {
+                    active_ids.push(ti)
+                }
+                ti += 1u64
+            }
+
+            // Persist target group via SimFs and discover via file_sd.
+            let sd_bytes: Vec<u8> = sc_build_chaos_sd_json(active_ids.view_of())
+            std.sys.Fs.write("/sd/targets.json", sd_bytes)?
+            let sd_res: bs_scrape.FileSdResult = bs_scrape.discover_file_targets(bs_scrape.FileSdConfig {
+                files: ["/sd/targets.json"]
+            })
+            assert sd_res.errors.is_empty()
+
+            let job: bs_scrape.ScrapeJobConfig = bs_scrape.ScrapeJobConfig {
+                job_name: "chaos"
+                scrape_interval_ms: 1_000u64
+                scrape_timeout_ms: 2_000u64
+                sample_limit: 200u64
+            }
+            let built: bs_scrape.BuildTargetsResult = bs_scrape.build_targets_from_groups_resilient(
+                job,
+                sd_res.groups.view_of(),
+                empty_relabel,
+                64u64,
+            )
+            // Rewrite each target URL to its deterministic per-target stub path `/t<idx>/metrics`.
+            let bi: u64 = 0u64
+            while bi < built.targets.len() {
+                let tid: u64 = active_ids[bi]
+                built.targets[bi].url = "http://10.0.0.${tid + 1u64}:9100/t${tid}/metrics"
+                bi += 1u64
+            }
+
+            // Partition targets across col-a and col-b using Rendezvous sharding, plus
+            // deterministic TA reassignment swaps on every 3rd round.
+            let ta_flip: bool = (round / 3u64) % 2u64 == 1u64
+            let cfg_a: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+                mode: bs_scrape.ShardingMode.Hash
+                shard_id: if ta_flip { 1u64 } else { 0u64 }
+                total_shards: 2u64
+            }
+            let cfg_b: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+                mode: bs_scrape.ShardingMode.Hash
+                shard_id: if ta_flip { 0u64 } else { 1u64 }
+                total_shards: 2u64
+            }
+            let (owned_a, _skip_a): (Vec<bs_scrape.ScrapeTarget>, u64) =
+                bs_scrape.filter_targets_for_shard(built.targets.view_of(), cfg_a)
+            let (owned_b, _skip_b): (Vec<bs_scrape.ScrapeTarget>, u64) =
+                bs_scrape.filter_targets_for_shard(built.targets.view_of(), cfg_b)
+
+            // Reconcile idle targets first.
+            let rec_a: bs_scrape.ReconcileResult =
+                mgr_a.reconcile_job_targets(0u64, "chaos", owned_a.view_of(), 0u64, now_ns, wall_ns)
+            if rec_a.stale_markers > 0u64 {
+                sc_assert_stale_batch(rec_a.stale_batch, prev_wall_ns)
+                stale_batches_seen += 1u64
+            }
+            let rec_b: bs_scrape.ReconcileResult =
+                mgr_b.reconcile_job_targets(0u64, "chaos", owned_b.view_of(), 0u64, now_ns, wall_ns)
+            if rec_b.stale_markers > 0u64 {
+                sc_assert_stale_batch(rec_b.stale_batch, prev_wall_ns)
+                stale_batches_seen += 1u64
+            }
+
+            // Dispatch due scrapes for both collectors.
+            let disp_a: Vec<bs_scrape.DispatchedScrape> = mgr_a.dispatch_due(now_ns)
+            let disp_b: Vec<bs_scrape.DispatchedScrape> = mgr_b.dispatch_due(now_ns)
+
+            // On every 4th round, force in-flight removal/reassignment churn BEFORE completion!
+            if round % 4u64 == 2u64 {
+                let _rm_a: bs_scrape.ReconcileResult =
+                    mgr_a.reconcile_job_targets(0u64, "chaos", [], 0u64, now_ns, wall_ns + 1i64)
+                let _rm_b: bs_scrape.ReconcileResult =
+                    mgr_b.reconcile_job_targets(0u64, "chaos", [], 0u64, now_ns, wall_ns + 1i64)
+            }
+
+            // Execute HTTP scrapes against per-round fault-injected stub.
+            let stub_cfg: http.ClientStubConfig =
+                sc_build_chaos_round_stub(mut rng, round, total_targets, healthy_tid)
+            provide { http.Client.Stub(move stub_cfg) } {
+                let (sa, oa): (u64, u64) = sc_run_collector_dispatched(
+                    mut mgr_a,
+                    move disp_a,
+                    metric_relabel,
+                    mut ws,
+                    wall_ns,
+                    mut stale_batches_seen,
+                    mut ok_scrapes_a,
+                )
+                stale_batches_seen = sa
+                ok_scrapes_a = oa
+
+                let (sb, ob): (u64, u64) = sc_run_collector_dispatched(
+                    mut mgr_b,
+                    move disp_b,
+                    metric_relabel,
+                    mut ws,
+                    wall_ns,
+                    mut stale_batches_seen,
+                    mut ok_scrapes_b,
+                )
+                stale_batches_seen = sb
+                ok_scrapes_b = ob
+
+                assert http.ClientStubCtrl.open_body_count() == 0u64
+            }
+
+            assert mgr_a.in_flight_count() == 0u64
+            assert mgr_b.in_flight_count() == 0u64
+            assert mgr_a.active_target_count() <= total_targets
+            assert mgr_b.active_target_count() <= total_targets
+            prev_wall_ns = wall_ns
+            round += 1u64
+        }
+    }
+
+    assert stale_batches_seen > 0u64
+    assert ok_scrapes_a + ok_scrapes_b > 0u64
+}
+
+priv fn sc_fanout_batch(seq: u64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let ts_ns: i64 = (1_700_000_000i64 + seq.to_i64()) * 1_000_000_000i64
+    let hdr: bs_core.RowHeaderIds = bs_core.RowHeaderIds {
+        metric_name_id: b.strings.intern("fanout_chaos_gauge")
+        service_name_id: b.strings.intern("chaos-svc")
+        instance_id: b.strings.intern("node-1:9100")
+        description_id: b.strings.intern("fanout chaos metric")
+        unit_id: b.strings.intern("1")
+        start_time_ns: 0i64
+        time_ns: ts_ns
+        flags: bs_core.FLAG_NONE
+    }
+    b.push_gauge_ids(hdr, seq.to_f64(), [], [], [], [], 0u64)
+    b.push_gauge_ids(hdr, (seq + 1u64).to_f64(), [], [], [], [], 0u64)
+    b.freeze()
+    b
+}
+
+priv fn sc_close_dests(move dests: Vec<bs_pipeline.DestSink>) {
+    dests.drain_with { move d => d.close() }
+}
+
+test "test_scraper_chaos_slow_destination_and_sustained_outage_fanout: 60-round outage & recovery" {
+    let ch_cap: u64 = 4u64
+    let healthy_cfg: bs_scrape.RemoteWriteDestConfig = bs_scrape.RemoteWriteDestConfig {
+        name: "prw-healthy"
+        url: "https://healthy.example.com/healthy/write"
+        retry_max_attempts: 2u64
+        retry_initial_ms: 1u64
+        retry_max_ms: 5u64
+    }
+    let flaky_cfg: bs_scrape.RemoteWriteDestConfig = bs_scrape.RemoteWriteDestConfig {
+        name: "prw-flaky"
+        url: "https://flaky.example.com/flaky/write"
+        retry_max_attempts: 3u64
+        retry_initial_ms: 1u64
+        retry_max_ms: 5u64
+    }
+    let healthy_rw: bs_scrape.PreparedRemoteWrite = bs_scrape.PreparedRemoteWrite.new(healthy_cfg, 0u64)?
+    let flaky_rw: bs_scrape.PreparedRemoteWrite = bs_scrape.PreparedRemoteWrite.new(flaky_cfg, 1u64)?
+
+    let ch_clickhouse: std.sync.Channel<bs_core.TypedMetricBatch> =
+        std.sync.Channel.new<bs_core.TypedMetricBatch>(ch_cap)
+    let ch_healthy: std.sync.Channel<bs_core.TypedMetricBatch> =
+        std.sync.Channel.new<bs_core.TypedMetricBatch>(ch_cap)
+    let ch_flaky: std.sync.Channel<bs_core.TypedMetricBatch> =
+        std.sync.Channel.new<bs_core.TypedMetricBatch>(ch_cap)
+
+    let dests: Vec<bs_pipeline.DestSink> = []
+    dests.push(move bs_pipeline.DestSink { name: "clickhouse", sink: ch_clickhouse.sink() })
+    dests.push(move bs_pipeline.DestSink { name: "prw-healthy", sink: ch_healthy.sink() })
+    dests.push(move bs_pipeline.DestSink { name: "prw-flaky", sink: ch_flaky.sink() })
+
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(ch_cap)
+
+    let healthy_delivered: u64 = 0u64
+    let flaky_delivered: u64 = 0u64
+    let flaky_failed: u64 = 0u64
+    let ch_received: u64 = 0u64
+    let ch_expected_dropped_rows: u64 = 0u64
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move stub_cfg) } {
+        let round: u64 = 1u64
+        while round <= 60u64 {
+            // ClickHouse recovers at start of round 41: drain before pushing new batches.
+            if round > 40u64 {
+                while ch_clickhouse.len() > 0u64 {
+                    match ch_clickhouse.try_recv() {
+                        .Ok(_b) => {
+                            ch_received += 1u64
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+
+            let batch: bs_core.TypedMetricBatch = sc_fanout_batch(round)
+            let rows: u64 = batch.total_rows()
+            let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(
+                dests.view_of(),
+                move batch,
+                pm,
+            )
+            assert res.rows == rows
+
+            // ClickHouse stalled for rounds 1..40, strictly bounded <= 4.
+            if round <= 40u64 {
+                assert ch_clickhouse.len() <= ch_cap
+                if round > ch_cap {
+                    ch_expected_dropped_rows += rows
+                }
+            } else {
+                // ClickHouse recovered on rounds 41..60: drain the newly arrived batch.
+                while ch_clickhouse.len() > 0u64 {
+                    match ch_clickhouse.try_recv() {
+                        .Ok(_b) => {
+                            ch_received += 1u64
+                        },
+                        .Err(_) => break,
+                    }
+                }
+            }
+
+            // Configure stub routes for this round: prw-healthy always 204; prw-flaky 503 on 1..35, 204 on 36..60.
+            http.ClientStubCtrl.clear_routes()
+            let healthy_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+            healthy_hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "1") ?? ()
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Post,
+                http.StubMatch.Exact { path: "/healthy/write" },
+                204u16,
+                move healthy_hdrs,
+                [],
+            ))
+            if round <= 35u64 {
+                http.ClientStubCtrl.on_post("/flaky/write", 503u16, "sustained outage")
+            } else {
+                let flaky_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+                flaky_hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "1") ?? ()
+                http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                    http.Method.Post,
+                    http.StubMatch.Exact { path: "/flaky/write" },
+                    204u16,
+                    move flaky_hdrs,
+                    [],
+                ))
+            }
+
+            // Drain and export prw-healthy (must deliver 60/60 with 0 drops and 0 stalls).
+            match ch_healthy.try_recv() {
+                .Ok(hb) => {
+                    let hres: Result<bs_scrape.RemoteWriteOutcome, bs_core.SinkError> = try {
+                        healthy_rw.send_batch(hb)?
+                    }
+                    match hres {
+                        .Ok(out) => {
+                            assert out.retries == 0u64
+                            assert out.samples == rows
+                            healthy_delivered += 1u64
+                        },
+                        .Err(_) => assert false,
+                    }
+                },
+                .Err(_) => assert false,
+            }
+            assert ch_healthy.len() == 0u64
+
+            // Drain and export prw-flaky (bounded retries on 503, clean recovery on 36..60).
+            match ch_flaky.try_recv() {
+                .Ok(fb) => {
+                    let before_reqs: u64 = http.ClientStubCtrl.request_count()
+                    let fres: Result<bs_scrape.RemoteWriteOutcome, bs_core.SinkError> = try {
+                        flaky_rw.send_batch(fb)?
+                    }
+                    let attempts_used: u64 = http.ClientStubCtrl.request_count() - before_reqs
+                    assert attempts_used <= flaky_cfg.retry_max_attempts
+                    match fres {
+                        .Ok(out) => {
+                            assert round > 35u64
+                            assert out.samples == rows
+                            flaky_delivered += 1u64
+                        },
+                        .Err(err) => {
+                            assert round <= 35u64
+                            assert err.kind == bs_core.SinkErrorKind.Retryable
+                            flaky_failed += 1u64
+                        },
+                    }
+                },
+                .Err(_) => assert false,
+            }
+            assert ch_flaky.len() == 0u64
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+
+            round += 1u64
+        }
+    }
+
+    assert healthy_delivered == 60u64
+    assert flaky_failed == 35u64
+    assert flaky_delivered == 25u64
+    assert ch_received == 24u64
+
+    let prom: str = pm.export_prometheus()
+    assert prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} $ch_expected_dropped_rows")
+    assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"prw-healthy\"}")
+    assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"prw-flaky\"}")
+
+    sc_close_dests(move dests)
+    ch_clickhouse.close()
+    ch_healthy.close()
+    ch_flaky.close()
+    let _rem_ch: Vec<bs_core.TypedMetricBatch> =
+        std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_clickhouse)
+    let _rem_h: Vec<bs_core.TypedMetricBatch> =
+        std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_healthy)
+    let _rem_f: Vec<bs_core.TypedMetricBatch> =
+        std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_flaky)
+    assert _rem_h.is_empty()
+    assert _rem_f.is_empty()
+    pm.close()
+}

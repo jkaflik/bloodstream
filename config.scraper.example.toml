@@ -57,10 +57,10 @@ retry_max_ms = 15000
 # workers = 2
 # batch_max_rows = 10000
 # batch_max_bytes = "4MiB"
-# batch_flush_ms = "2s"
+# batch_flush_interval = "2s"
 # retry_max_attempts = 5
-# retry_initial_ms = 1000
-# retry_max_ms = 15000
+# retry_initial = "1s"
+# retry_max = "15s"
 # # [remote_write.tls_config]
 # # ca_file = "/etc/bloodstream/certs/mimir-ca.pem"
 

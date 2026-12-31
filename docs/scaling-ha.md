@@ -8,7 +8,7 @@ Two concerns are intentionally decoupled in the `sharding` configuration block:
 
 1. **Shard ownership** determines *which* targets a scraper instance owns:
    - `mode: hash` with `shard_id` (`0 <= shard_id < total_shards`) and `total_shards`.
-   - `mode: target_allocator` delegating target assignment to an external Target Allocator identified by `collector_id`.
+   - `mode: target_allocator` delegating target assignment to an external Target Allocator identified by an explicit `collector_id`.
 2. **Replica identity** (`replica_id`, `replica_label`, `cluster`, `cluster_label`, `external_labels`) determines *how* emitted series are labeled for downstream HA deduplication.
 
 Shard assignment **never** hashes `replica_id`, `cluster`, or `external_labels`. Two HA replicas configured with the same `(shard_id, total_shards)` and distinct `replica_id` values (for example `replica-a` and `replica-b`) scrape the **exact same target subset** independently.
@@ -19,7 +19,7 @@ Bloodstream uses **Rendezvous (Highest Random Weight) hashing** over each target
 
 - **Deterministic & coordination-free:** Every scraper with the same discovery view and `total_shards` agrees on shard ownership without consensus or gossip.
 - **Minimal churn on scale-out/scale-in:** Scaling from `N` to `N + 1` shards reassigns only `~1 / (N + 1)` of targets (compared to `~N / (N + 1)` for naive modulo sharding), keeping counter reset state and staleness emission bounded.
-- **Clean HA pairs:** Run two StatefulSets (`bloodstream-scraper-a` with `BLOODSTREAM_REPLICA_ID=a` and `bloodstream-scraper-b` with `BLOODSTREAM_REPLICA_ID=b`), each with `replicas: N`, `BLOODSTREAM_TOTAL_SHARDS=N`, and `BLOODSTREAM_SHARD_ID` set to the pod ordinal (`0..N-1`).
+- **Clean HA pairs:** Run two StatefulSets (`bloodstream-scraper-a` with `BLOODSTREAM_REPLICA_ID=a` and `BLOODSTREAM_REPLICA_ID=b`), each with `replicas: N`, `BLOODSTREAM_TOTAL_SHARDS=N`, and `BLOODSTREAM_SHARD_ID` set to the pod ordinal (`0..N-1`).
 
 ```yaml
 sharding:
@@ -27,8 +27,8 @@ sharding:
   shard_id: 0            # override per pod with BLOODSTREAM_SHARD_ID
   total_shards: 4        # override with BLOODSTREAM_TOTAL_SHARDS
   replica_id: replica-a  # override per HA group with BLOODSTREAM_REPLICA_ID
-  replica_label: replica
-  cluster: prod-eu-west
+  replica_label: __replica__  # or "replica"
+  cluster: prod-eu-west-shard-0
   cluster_label: cluster
   external_labels:
     region: eu-west-1
@@ -42,14 +42,18 @@ Compatible with the OpenTelemetry Operator Target Allocator HTTP SD protocol:
 GET <target_allocator_url>/jobs/<url_encoded_job_name>/targets?collector_id=<url_encoded_collector_id>
 ```
 
-Each configured scrape job polls the Target Allocator independently (honoring `X-Prometheus-Refresh-Interval-Seconds`, auth, and pinned TLS CA). When the Target Allocator reassigns a target from Collector A to Collector B:
-- Collector A's `TargetPoolManager` reconciles the removal and emits staleness markers (`Flags = 1`, `StaleNaN`) for all active scraped series and synthetic scrape metrics (`up`, etc.), stamped with Collector A's `replica` label.
-- Collector B reconciles the addition and begins scraping the target under Collector B's `replica` label.
+Each configured scrape job polls the Target Allocator independently (honoring `X-Prometheus-Refresh-Interval-Seconds`, auth, and pinned TLS CA). Always set an explicit `collector_id` for Target Allocator allocation.
+
+> **Important when combining Target Allocator with Mimir/Cortex HA deduplication:** Collectors receiving *disjoint* target subsets from a Target Allocator must **not** share the same Mimir `cluster` label with different `replica` labels, or Mimir's HA tracker will elect one collector and discard the other collectors' disjoint targets. Either omit `replica_id` when using non-replicated Target Allocator sharding, or give each HA shard pair its own distinct `cluster` value (e.g. `prod-shard-0` vs `prod-shard-1`) with a separate Target Allocator / pool per HA replica!
+
+When the Target Allocator reassigns a target from Collector A to Collector B:
+- Collector A's `TargetPoolManager` reconciles the removal and emits staleness markers (`Flags = 1`, `StaleNaN`) for all active scraped series (including classic histogram `_bucket`/`_sum`/`_count` and summary `quantile` series) plus synthetic scrape metrics (`up`, etc.), stamped with Collector A's external labels.
+- Collector B reconciles the addition and begins scraping the target under Collector B's external labels.
 
 ## How Downstream Deduplication Works
 
 Every exported batch (including removal staleness batches) carries:
-- `Attributes[replica_label] = replica_id` (default key `replica`, always overriding any conflicting label so replica identity cannot be spoofed by a target)
+- `Attributes[replica_label] = replica_id` (default key `replica`, also supports Mimir's `__replica__`; always overrides any conflicting label so replica identity cannot be spoofed by a target)
 - `Attributes[cluster_label] = cluster` (when configured)
 - `ResourceAttributes['bloodstream.replica'] = replica_id` and `ResourceAttributes['bloodstream.cluster'] = cluster` (when configured)
 
@@ -57,12 +61,9 @@ Every exported batch (including removal staleness batches) carries:
 
 Because HA pairs scrape the same target at independent scrape phases (offset by up to one `scrape_interval`), ClickHouse receives two time-aligned series differing only in `Attributes['replica']`.
 
-#### Query-Time HA Deduplication (Recommended)
-
-Choose one deterministic primary replica per `(cluster, scrape_bucket)` or collapse per time window while stripping `replica` from the grouping key:
+#### Query-Time HA Deduplication for Gauges
 
 ```sql
--- Example: deduplicated gauge query across HA replicas in 15s buckets
 SELECT
     toStartOfInterval(TimeUnix, INTERVAL 15 SECOND) AS bucket,
     ServiceName,
@@ -77,22 +78,37 @@ GROUP BY bucket, ServiceName, MetricName, labels
 ORDER BY bucket;
 ```
 
-For cumulative counters (`otel_metrics_sum`), compute `rate()` **within** a single replica first, then collapse across replicas (never mix cumulative raw counter values from two replicas with different start times in the same `rate()` window!):
+#### Query-Time HA Deduplication for Cumulative Counters (Reset-Safe)
+
+Always compute per-sample increases with `lagInFrame` **within** a single replica first (handling counter resets where `Value < prev_value` by treating the post-reset value as the increase), sum those increases per time bucket, and then pick one replica per bucket:
 
 ```sql
--- Example: safe HA counter rate in ClickHouse (rate per replica, then pick preferred replica)
-WITH per_replica AS (
+WITH ordered AS (
     SELECT
-        toStartOfInterval(TimeUnix, INTERVAL 60 SECOND) AS bucket,
         ServiceName,
         MetricName,
         Attributes['replica'] AS replica,
         mapFilter((k, v) -> k != 'replica', Attributes) AS labels,
-        greatest(0, max(Value) - min(Value)) / 60.0 AS rps
+        TimeUnix,
+        Value,
+        lagInFrame(Value, 1, Value) OVER (
+            PARTITION BY ServiceName, MetricName, replica, labels
+            ORDER BY TimeUnix
+        ) AS prev_value
     FROM otel_metrics_sum
     WHERE MetricName = 'http_requests_total'
       AND TimeUnix >= now() - INTERVAL 1 HOUR
       AND Flags = 0
+),
+per_replica AS (
+    SELECT
+        toStartOfInterval(TimeUnix, INTERVAL 60 SECOND) AS bucket,
+        ServiceName,
+        MetricName,
+        replica,
+        labels,
+        sum(if(Value >= prev_value, Value - prev_value, Value)) / 60.0 AS rps
+    FROM ordered
     GROUP BY bucket, ServiceName, MetricName, replica, labels
 )
 SELECT
@@ -103,9 +119,8 @@ GROUP BY bucket, ServiceName, MetricName, labels
 ORDER BY bucket;
 ```
 
-### Prometheus Remote Write HA Receivers (Mimir / Thanos Receive / VictoriaMetrics)
+### Prometheus Remote Write HA Receivers
 
-When exporting over Remote Write (Milestone 5), configure your downstream receiver's HA deduplication labels to match `cluster_label` and `replica_label` (default `cluster` and `replica`):
-- **Grafana Mimir / Cortex:** `ha_tracker.enable_ha_tracker: true`, `ha_tracker.cluster_label: cluster`, `ha_tracker.replica_label: replica`
-- **Thanos Receive:** `--receive.replica-header` / `--tsdb.out-of-order.time-window` + Thanos Querier `--query.replica-label=replica`
-- **VictoriaMetrics (`vmagent`/`vminsert`):** `-dedup.minScrapeInterval=15s` with identical `cluster` and distinct `replica` labels
+- **Grafana Mimir / Cortex:** Enable HA tracking in `limits` (`accept_ha_samples: true`, `ha_cluster_label: cluster`, `ha_replica_label: __replica__` or `replica`) and ensure each HA shard pair uses a unique `cluster` value (`<env>-shard-<id>`) with distinct `replica_id` per replica in that pair.
+- **Thanos Receive / Querier:** Configure Thanos Receive with distinct `replica` labels per HA replica (`replica_label: replica`) and pass `--query.replica-label=replica` to Thanos Querier.
+- **VictoriaMetrics:** VictoriaMetrics deduplicates series with **identical** label sets within `-dedup.minScrapeInterval`. When exporting to VictoriaMetrics HA, **omit `replica_id`** (leave `replica_id: ""`) so both HA scrapers emit identical label sets and VictoriaMetrics deduplicates them automatically.

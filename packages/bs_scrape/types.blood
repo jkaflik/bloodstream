@@ -760,16 +760,16 @@ pub fn redact_url_for_display(url: str) -> str {
     }
 }
 
-/// Validates a `TlsClientConfig` fail-closed against capabilities supported by Blood 0.0.25 `pkg/tls`.
+/// Validates a `TlsClientConfig` fail-closed against capabilities supported by Blood 0.0.28 `pkg/tls`.
 pub fn validate_tls_config(tls: TlsClientConfig, job_name: str) fails { ConfigError } {
     if tls.insecure_skip_verify {
         fail ConfigError {
-            msg: "job `$job_name`: tls_config.insecure_skip_verify is not supported by Blood 0.0.25 pkg/tls (refusing to silently ignore)"
+            msg: "job `$job_name`: tls_config.insecure_skip_verify is not supported by Blood 0.0.28 pkg/tls (refusing to silently ignore)"
         }
     }
     if !tls.cert_file.is_empty() || !tls.key_file.is_empty() {
         fail ConfigError {
-            msg: "job `$job_name`: tls_config client certificates (cert_file/key_file mTLS) are not supported by Blood 0.0.25 pkg/tls (refusing to silently ignore)"
+            msg: "job `$job_name`: tls_config client certificates (cert_file/key_file mTLS) are not supported by Blood 0.0.28 pkg/tls (refusing to silently ignore)"
         }
     }
 }
@@ -1031,7 +1031,7 @@ priv fn is_valid_prom_ext_label_name(name: str) -> bool {
 
 /// Validates horizontal sharding, Target Allocator, and HA replica identity settings.
 pub fn validate_sharding_config(s: ShardingConfig) fails { ConfigError } {
-    if !s.replica_id.is_empty() && !is_valid_prom_ext_label_name(s.replica_label) {
+    if !s.replica_id.is_empty() && s.replica_label != "__replica__" && !is_valid_prom_ext_label_name(s.replica_label) {
         fail ConfigError { msg: "sharding.replica_label `${s.replica_label}` is not a valid Prometheus label name" }
     }
     if !s.cluster.is_empty() && !is_valid_prom_ext_label_name(s.cluster_label) {
@@ -1066,9 +1066,8 @@ pub fn validate_sharding_config(s: ShardingConfig) fails { ConfigError } {
             if authority_has_userinfo(s.target_allocator_url, se) {
                 fail ConfigError { msg: "sharding.target_allocator_url must not contain embedded credentials" }
             }
-            let eff_cid: str = if !s.collector_id.is_empty() { s.collector_id } else { s.replica_id }
-            if eff_cid.trim().is_empty() {
-                fail ConfigError { msg: "sharding.collector_id (or replica_id) is required when mode is target_allocator" }
+            if s.collector_id.trim().is_empty() {
+                fail ConfigError { msg: "sharding.collector_id is required when mode is target_allocator" }
             }
             if s.refresh_interval_ms == 0u64 {
                 fail ConfigError { msg: "sharding.refresh_interval must be > 0" }
@@ -1154,7 +1153,7 @@ pub fn expand_static_targets(cfg: ScraperConfig) -> Vec<ScrapeTarget> fails { Co
                 }
                 if !job.tls_config.server_name.is_empty() && !std.text.eq_ignore_ascii_case(job.tls_config.server_name, parsed_url.host) {
                     fail ConfigError {
-                        msg: "job `${job.job_name}`: tls_config.server_name `${job.tls_config.server_name}` does not match target host `${parsed_url.host}` (Blood 0.0.25 http.Client does not support SNI override)"
+                        msg: "job `${job.job_name}`: tls_config.server_name `${job.tls_config.server_name}` does not match target host `${parsed_url.host}` (Blood 0.0.28 http.Client does not support SNI override)"
                     }
                 }
                 let labels: Vec<(str, str)> = []

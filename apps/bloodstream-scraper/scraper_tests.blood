@@ -888,7 +888,15 @@ test "validate_runtime_config supports sink none, fan-out, and rejects invalid r
 test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 batch" {
     let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
-        http.ClientStubCtrl.on_post("/api/v1/push", 204u16, "")
+        let ok_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        ok_hdrs.set("X-Prometheus-Remote-Write-Samples-Written", "2")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact { path: "/api/v1/push" },
+            204u16,
+            move ok_hdrs,
+            [],
+        ))
 
         let rw_cfg: bs_scrape.RemoteWriteDestConfig = bs_scrape.RemoteWriteDestConfig {
             name: "mimir"
@@ -907,7 +915,7 @@ test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 
         let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
         let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
         let flush_ch: std.sync.Channel<EncodedRwBatch> = std.sync.Channel.new<EncodedRwBatch>(8u64)
-        let flush_sink: std.sync.Sink<EncodedRwBatch> = flush_ch.sink()
+        let flush_sinks: Vec<std.sync.Sink<EncodedRwBatch>> = [flush_ch.sink()]
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
         let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
         let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
@@ -920,7 +928,16 @@ test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 
         assert submitted is .Ok(())
         ingest_sink.close()
 
-        run_rw_encoded_batcher("mimir", rw_cfg.batch_max_rows, rw_cfg.batch_max_bytes, rw_cfg.batch_flush_ms, ingest_ch, flush_sink, pm)
+        run_rw_encoded_batcher(
+            "mimir",
+            rw_cfg.batch_max_rows,
+            rw_cfg.batch_max_bytes,
+            rw_cfg.batch_flush_ms,
+            ingest_ch,
+            flush_sinks.view_of(),
+            pm,
+            true,
+        )
         run_rw_flush_worker("mimir", rw_cfg, 0u64, flush_ch, pm, stop_flag, drain_deadline_ns)
 
         assert http.ClientStubCtrl.open_body_count() == 0u64
@@ -937,11 +954,130 @@ test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 
         assert !prom_text.contains("bloodstream_failed_samples_total{sink=\"mimir\"}")
 
         ingest_sink.release()
-        flush_sink.release()
+        std.Vec.drain_with<std.sync.Sink<EncodedRwBatch>>(
+            move flush_sinks,
+            |move s| { s.release() },
+        )
         std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
         std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
         std.sync.Shared.release_atomic<bool>(move stop_flag)
         pm.close()
     }
+}
+
+priv fn build_rw_series_batch(ts_ns: i64, val_offset: f64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+    let svc_id: u32 = b.strings.intern("api")
+    let inst_id: u32 = b.strings.intern("10.0.0.1:9100")
+    let desc_id: u32 = b.strings.intern("desc")
+    let unit_id: u32 = b.strings.intern("1")
+    let k_id: u32 = b.strings.intern("shard_label")
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let name_id: u32 = b.strings.intern("series_metric_$i")
+        let v_id: u32 = b.strings.intern("v$i")
+        b.push_gauge_ids(
+            bs_core.RowHeaderIds {
+                metric_name_id: name_id
+                service_name_id: svc_id
+                instance_id: inst_id
+                description_id: desc_id
+                unit_id: unit_id
+                start_time_ns: 0i64
+                time_ns: ts_ns
+                flags: bs_core.FLAG_NONE
+            },
+            i.to_f64() + val_offset,
+            [k_id],
+            [v_id],
+            [],
+            [],
+            0u64,
+        )
+        i += 1u64
+    }
+    b
+}
+
+test "partition_batch_for_rw_workers keeps series sticky across batches and distributes across shards" {
+    let b1: bs_core.TypedMetricBatch = build_rw_series_batch(1_700_000_000_000_000_000i64, 0.0f64)
+    let b2: bs_core.TypedMetricBatch = build_rw_series_batch(1_700_000_015_000_000_000i64, 100.0f64)
+    let shards1: Vec<bs_core.TypedMetricBatch> = partition_batch_for_rw_workers(b1, 4u64)
+    let shards2: Vec<bs_core.TypedMetricBatch> = partition_batch_for_rw_workers(b2, 4u64)
+    assert shards1.len() == 4u64
+    assert shards2.len() == 4u64
+
+    let total1: u64 = 0u64
+    let non_empty: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < 4u64 {
+        let s1: bs_core.TypedMetricBatch = shards1[wi]
+        let s2: bs_core.TypedMetricBatch = shards2[wi]
+        assert s1.total_rows() == s2.total_rows()
+        if s1.total_rows() > 0u64 {
+            non_empty += 1u64
+        }
+        total1 += s1.total_rows()
+        let ri: u64 = 0u64
+        while ri < s1.gauges.common.rows {
+            let n1: [u8] = s1.strings.get_bytes(s1.gauges.common.metric_name_ids[ri])
+            let n2: [u8] = s2.strings.get_bytes(s2.gauges.common.metric_name_ids[ri])
+            assert std.bytes.eq(n1, n2)
+            assert s2.gauges.values[ri] == s1.gauges.values[ri] + 100.0f64
+            ri += 1u64
+        }
+        wi += 1u64
+    }
+    assert total1 == 16u64
+    assert non_empty >= 2u64
+}
+
+test "validate_runtime_config rejects excessive total runtime task budget" {
+    let huge_yaml: str = "global:\n  sink: noop\n  workers: 100\n  max_concurrent_scrapes: 128\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    workers: 16\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/huge_tasks.yaml", std.bytes.of_str(huge_yaml))?
+        let msg: str = load_error(["--config", "/huge_tasks.yaml"])
+        assert msg.contains("exceeds budget")
+        assert msg.contains("240")
+    }
+}
+
+test "fanout_stale_batch_with_retry retries only the overflowing destination" {
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(1u64)
+    let dests: Vec<bs_pipeline.DestSink> = [
+        bs_pipeline.DestSink { name: "clickhouse", sink: ch_a.sink() },
+        bs_pipeline.DestSink { name: "mimir", sink: ch_b.sink() },
+    ]
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(2u64)
+
+    // Pre-fill ch_b so only mimir overflows on the stale batch.
+    let blocker: bs_core.TypedMetricBatch = build_multitable_test_batch()
+    assert dests[1u64].sink.try_send(move blocker) is .Ok(())
+
+    let warnings: Vec<str> = []
+    let stale: bs_core.TypedMetricBatch = build_multitable_test_batch()
+    provide { std.sys.Stdio.Null } {
+        fanout_stale_batch_with_retry("job=api", move stale, pool, dests.view_of(), pm, mut warnings)
+        assert ch_a.len() == 1u64
+        assert ch_b.len() == 1u64
+        assert warnings.len() == 1u64
+        assert warnings[0u64].contains("queued stale batch for retry")
+
+        // Drain blocker from ch_b, then run drain_pending_stale_retries.
+        assert ch_b.try_recv() is .Ok(_)
+        assert ch_b.len() == 0u64
+        drain_pending_stale_retries(pool, dests.view_of(), pm)
+        assert ch_a.len() == 1u64
+        assert ch_b.len() == 1u64
+    }
+
+    close_dest_sinks(move dests)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
+    pool.close()
+    pm.close()
 }

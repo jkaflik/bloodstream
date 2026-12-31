@@ -498,3 +498,175 @@ test "PRW 2.0 export handles empty batch and deduplicates sorted symbol table" {
     assert syms[first_labels[6].to_u64()] == "zone"
     assert syms[first_labels[7].to_u64()] == "eu-1"
 }
+
+priv fn ep_test_collect_series_names_and_vals(
+    wire: [u8],
+) -> Vec<(str, str, str, f64)> fails { proto.Error, DecodeError } {
+    let ropts = proto.Options {
+        max_message_bytes: 1_048_576u64
+        max_fields: 1_048_576u64
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire, ropts)?
+    let syms: Vec<str> = []
+    let raw_series: Vec<(Vec<u32>, f64)> = []
+    while true {
+        let next = r.next(wire)?
+        let .Some(f) = next else { break }
+        if f.number() == 4u32 {
+            let s: str = std.text.from_utf8_lossy(r.bytes_view(wire, f)?)
+            syms.push(s)
+        } else if f.number() == 5u32 {
+            let tr = r.child(wire, f)?
+            let lrefs: Vec<u32> = []
+            let sval: f64 = 0.0f64
+            while true {
+                let tn = tr.next(wire)?
+                let .Some(tf) = tn else { break }
+                if tf.number() == 1u32 {
+                    let payload: [u8] = tr.bytes_view(wire, tf)?
+                    let pos: u64 = 0u64
+                    while pos < payload.len {
+                        let ref_id: u64 = tp_read_varint_u64(payload, mut pos)?
+                        lrefs.push(ref_id.to_u32())
+                    }
+                } else if tf.number() == 2u32 {
+                    let sr = tr.child(wire, tf)?
+                    while true {
+                        let sn = sr.next(wire)?
+                        let .Some(sf) = sn else { break }
+                        if sf.number() == 1u32 {
+                            sval = sr.double(wire, sf)?
+                        }
+                    }
+                }
+            }
+            raw_series.push((lrefs, sval))
+        }
+    }
+    let out: Vec<(str, str, str, f64)> = []
+    let si: u64 = 0u64
+    while si < raw_series.len() {
+        let (lrefs, sval): (Vec<u32>, f64) = raw_series[si]
+        let name: str = ""
+        let extra_k: str = ""
+        let extra_v: str = ""
+        let li: u64 = 0u64
+        while li + 1u64 < lrefs.len() {
+            let k: str = syms[lrefs[li].to_u64()]
+            let v: str = syms[lrefs[li + 1u64].to_u64()]
+            if k == "__name__" {
+                name = v.clone()
+            } else if k == "le" || k == "quantile" {
+                extra_k = k.clone()
+                extra_v = v.clone()
+            }
+            li += 2u64
+        }
+        out.push((name, extra_k, extra_v, sval))
+        si += 1u64
+    }
+    out
+}
+
+test "PRW 2.0 export stale classic histogram and summary emit StaleNaN on all derived series and omit empty label values" {
+    let batch = bs_core.TypedMetricBatch.new()
+    let ts_ns: i64 = 1_700_000_090_000_000_000i64
+    let ak_env: u32 = batch.strings.intern("env")
+    let av_prod: u32 = batch.strings.intern("prod")
+    let ak_empty: u32 = batch.strings.intern("empty_lbl")
+    let av_empty: u32 = batch.strings.intern("")
+
+    // Stale classic histogram with bounds [0.1, 0.5] -> 5 derived series
+    let h_hdr = ep_test_hdr(
+        mut batch.strings,
+        "req_latency",
+        "api",
+        "api-1:8080",
+        "Latency",
+        "s",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NO_RECORDED_VALUE,
+    )
+    batch.push_histogram_ids(
+        h_hdr,
+        0u64,
+        bs_core.stale_nan(),
+        [],
+        [0.1f64, 0.5f64],
+        0.0f64,
+        0.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [ak_env, ak_empty],
+        [av_prod, av_empty],
+        [],
+        [],
+        0u64,
+    )
+
+    // Stale summary with quantiles [0.5, 0.99] -> 4 derived series
+    let s_hdr = ep_test_hdr(
+        mut batch.strings,
+        "rpc_dur",
+        "rpc",
+        "rpc-1:7070",
+        "RPC duration",
+        "s",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NO_RECORDED_VALUE,
+    )
+    batch.push_summary_ids(
+        s_hdr,
+        0u64,
+        bs_core.stale_nan(),
+        [0.5f64, 0.99f64],
+        [bs_core.stale_nan(), bs_core.stale_nan()],
+        [ak_empty],
+        [av_empty],
+        [],
+        [],
+        0u64,
+    )
+
+    let (wire, stats): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(batch)
+    assert stats.series == 9u64
+    assert stats.samples == 9u64
+
+    let entries: Vec<(str, str, str, f64)> = ep_test_collect_series_names_and_vals(wire.view_of())?
+    assert entries.len() == 9u64
+
+    // Histogram: _bucket{le="0.1"}, _bucket{le="0.5"}, _bucket{le="+Inf"}, _sum, _count
+    assert entries[0u64].0 == "req_latency_bucket" && entries[0u64].1 == "le" && entries[0u64].2 == "0.1" && bs_core.is_stale_nan(entries[0u64].3)
+    assert entries[1u64].0 == "req_latency_bucket" && entries[1u64].1 == "le" && entries[1u64].2 == "0.5" && bs_core.is_stale_nan(entries[1u64].3)
+    assert entries[2u64].0 == "req_latency_bucket" && entries[2u64].1 == "le" && entries[2u64].2 == "+Inf" && bs_core.is_stale_nan(entries[2u64].3)
+    assert entries[3u64].0 == "req_latency_sum" && entries[3u64].1 == "" && bs_core.is_stale_nan(entries[3u64].3)
+    assert entries[4u64].0 == "req_latency_count" && entries[4u64].1 == "" && bs_core.is_stale_nan(entries[4u64].3)
+
+    // Summary: {quantile="0.5"}, {quantile="0.99"}, _sum, _count
+    assert entries[5u64].0 == "rpc_dur" && entries[5u64].1 == "quantile" && entries[5u64].2 == "0.5" && bs_core.is_stale_nan(entries[5u64].3)
+    assert entries[6u64].0 == "rpc_dur" && entries[6u64].1 == "quantile" && entries[6u64].2 == "0.99" && bs_core.is_stale_nan(entries[6u64].3)
+    assert entries[7u64].0 == "rpc_dur_sum" && entries[7u64].1 == "" && bs_core.is_stale_nan(entries[7u64].3)
+    assert entries[8u64].0 == "rpc_dur_count" && entries[8u64].1 == "" && bs_core.is_stale_nan(entries[8u64].3)
+
+    // Verify empty_lbl key/value pair was omitted from the symbol table & labels_refs
+    let ropts = proto.Options {
+        max_message_bytes: 1_048_576u64
+        max_fields: 1_048_576u64
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire.view_of(), ropts)?
+    let found_empty_key: bool = false
+    while true {
+        let next = r.next(wire.view_of())?
+        let .Some(f) = next else { break }
+        if f.number() == 4u32 {
+            let s: str = std.text.from_utf8_lossy(r.bytes_view(wire.view_of(), f)?)
+            if s == "empty_lbl" {
+                found_empty_key = true
+            }
+        }
+    }
+    assert !found_empty_key
+}

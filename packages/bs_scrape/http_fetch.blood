@@ -101,7 +101,7 @@ priv fn effective_timeout_ms(target: ScrapeTarget) -> u64 {
 /// Validates TLS settings fail-closed, sets Prometheus scrape headers and timeouts, and
 /// applies bearer or basic authentication to construct an outbound `http.ClientRequest`.
 ///
-/// Note: Blood 0.0.25 `http.ClientRequest` does not expose a per-request TLS SNI override;
+/// Note: Blood 0.0.28 `http.ClientRequest` does not expose a per-request TLS SNI override;
 /// if `target.tls_config.server_name` is non-empty and differs from the URL host, this
 /// function fails closed with `ScrapeErrorKind.TlsConfig`.
 /// Builds a fully configured HTTP scrape request for `target` negotiating OpenMetrics 1.0
@@ -132,7 +132,7 @@ priv fn build_scrape_request_with_accept(target: ScrapeTarget, accept_header: st
         if !std.text.eq_ignore_ascii_case(parsed.host, target.tls_config.server_name) {
             fail ScrapeError {
                 kind: ScrapeErrorKind.TlsConfig,
-                msg: "job `${target.job_name}`: tls_config.server_name override (`${target.tls_config.server_name}`) is not supported by Blood 0.0.25 http.ClientRequest",
+                msg: "job `${target.job_name}`: tls_config.server_name override (`${target.tls_config.server_name}`) is not supported by Blood 0.0.28 http.ClientRequest",
             }
         }
     }

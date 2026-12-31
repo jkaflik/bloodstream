@@ -688,5 +688,5 @@ test "parity M1/M2 edge cases: dip buckets, missing sum, Min/Max=0, gaugehistogr
     assert stale_batch.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
     assert bs_core.is_stale_nan(stale_batch.histograms.sums[0u64])
     assert parity_hist_buckets(stale_batch, 0u64).is_empty()
-    assert parity_hist_bounds(stale_batch, 0u64).is_empty()
+    assert parity_hist_bounds(stale_batch, 0u64) == [1.0f64, 2.0f64]
 }

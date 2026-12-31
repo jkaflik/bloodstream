@@ -48,30 +48,44 @@ pub struct EncodedRwBatch {
     pub payload: Vec<u8>
 }
 
-/// Thread-safe shared wrapper around `bs_scrape.TargetPoolManager`.
+/// Maximum number of queued per-destination stale-marker retry batches in fan-out mode.
+const MAX_PER_DEST_STALE_RETRIES: u64 = 64u64
+
+/// One queued removal staleness batch bound to a specific destination index after queue overflow.
+pub struct PendingDestStale {
+    pub dest_idx: u64
+    pub batch: bs_core.TypedMetricBatch
+}
+
+/// Thread-safe shared wrapper around `bs_scrape.TargetPoolManager` plus a bounded
+/// per-destination stale-marker retry queue for fan-out mode.
 ///
 /// Mutex holds are strictly limited to target reconciliation, state swap-out/in,
-/// scheduling decisions, and status JSON rendering; no HTTP or filesystem I/O ever
-/// runs under the lock.
+/// scheduling decisions, stale retry enqueue/swap, and status JSON rendering; no HTTP
+/// or filesystem I/O ever runs under the lock.
 pub struct SharedPool {
     priv inner: std.sync.Shared<std.sync.Mutex<bs_scrape.TargetPoolManager>>
+    priv dest_stale_retries: std.sync.Shared<std.sync.Mutex<Vec<PendingDestStale>>>
 }
 
 pub fn SharedPool.new(move mgr: bs_scrape.TargetPoolManager) -> SharedPool {
     SharedPool {
         inner: std.sync.Shared.new_mutex(move mgr)
+        dest_stale_retries: std.sync.Shared.new_mutex<Vec<PendingDestStale>>([])
     }
 }
 
 pub fn SharedPool.share(p: SharedPool) -> SharedPool {
     SharedPool {
         inner: std.sync.Shared.share(p.inner)
+        dest_stale_retries: std.sync.Shared.share(p.dest_stale_retries)
     }
 }
 
 pub fn SharedPool.close(move p: SharedPool) {
-    let SharedPool { inner } = move p
+    let SharedPool { inner, dest_stale_retries } = move p
     std.sync.Shared.release_mutex<bs_scrape.TargetPoolManager>(move inner)
+    std.sync.Shared.release_mutex<Vec<PendingDestStale>>(move dest_stale_retries)
 }
 
 pub fn SharedPool.active_target_count(p: SharedPool) -> u64 {
@@ -123,6 +137,69 @@ pub fn SharedPool.pop_stale_retry(p: SharedPool) -> Option<bs_core.TypedMetricBa
     })
 }
 
+/// Enqueues a removal staleness batch for retry strictly on `dest_idx` (bounded at `MAX_PER_DEST_STALE_RETRIES`).
+pub fn SharedPool.enqueue_dest_stale_retry(
+    p: SharedPool,
+    dest_idx: u64,
+    move batch: bs_core.TypedMetricBatch,
+) -> bool {
+    std.sync.Shared.with_mutex(p.dest_stale_retries, |mut q| {
+        if q.len() >= MAX_PER_DEST_STALE_RETRIES {
+            false
+        } else {
+            q.push(PendingDestStale { dest_idx, batch: move batch })
+            true
+        }
+    })
+}
+
+/// Atomically swaps out all queued per-destination stale retry entries in FIFO order.
+pub fn SharedPool.take_dest_stale_retries(p: SharedPool) -> Vec<PendingDestStale> {
+    std.sync.Shared.with_mutex(p.dest_stale_retries, |mut q| {
+        std.mem.take<Vec<PendingDestStale>>(mut q)
+    })
+}
+
+/// Restores un-retried entries back into the bounded per-destination stale retry queue,
+/// preserving FIFO order ahead of newly arrived entries. Returns any overflow entries.
+pub fn SharedPool.restore_dest_stale_retries(
+    p: SharedPool,
+    move items: Vec<PendingDestStale>,
+) -> Vec<PendingDestStale> {
+    if items.is_empty() {
+        return []
+    }
+    std.sync.Shared.with_mutex(p.dest_stale_retries, |mut q| {
+        let existing: Vec<PendingDestStale> = std.mem.take<Vec<PendingDestStale>>(mut q)
+        let overflow: Vec<PendingDestStale> = []
+        let kept: Vec<PendingDestStale> = Vec.with_capacity(
+            std.num.min<u64>(items.len() + existing.len(), MAX_PER_DEST_STALE_RETRIES),
+        )
+        std.Vec.drain_with<PendingDestStale>(
+            move items,
+            |move entry| {
+                if kept.len() < MAX_PER_DEST_STALE_RETRIES {
+                    kept.push(move entry)
+                } else {
+                    overflow.push(move entry)
+                }
+            },
+        )
+        std.Vec.drain_with<PendingDestStale>(
+            move existing,
+            |move entry| {
+                if kept.len() < MAX_PER_DEST_STALE_RETRIES {
+                    kept.push(move entry)
+                } else {
+                    overflow.push(move entry)
+                }
+            },
+        )
+        q = move kept
+        move overflow
+    })
+}
+
 pub fn SharedPool.dispatch_due(p: SharedPool, now_ns: u64) -> Vec<bs_scrape.DispatchedScrape> {
     std.sync.Shared.with_mutex(p.inner, |mut mgr| {
         mgr.dispatch_due(now_ns)
@@ -155,6 +232,7 @@ const USAGE_TEXT: str = "Usage: bloodstream-scraper [OPTIONS]\n\nOptions:\n  -c,
 const SCHEDULER_MAX_POLL_MS: u64 = 100u64
 const DISCOVERY_SLEEP_SLICE_MS: u64 = 200u64
 const MAX_SCRAPE_WORKERS: u64 = 128u64
+const MAX_TOTAL_RUNTIME_TASKS: u64 = 240u64
 const K8S_IN_CLUSTER_CA_PATH: str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 const K8S_WATCH_TIMEOUT_CAP_SECS: u64 = 5u64
 const K8S_BACKOFF_INITIAL_MS: u64 = 500u64
@@ -443,9 +521,51 @@ pub fn validate_runtime_config(cfg: bs_scrape.ScraperConfig) fails { bs_scrape.C
         }
     }
     let rwi: u64 = 0u64
+    let rw_workers_total: u64 = 0u64
     while rwi < cfg.remote_write.len() {
         let _ = bs_scrape.PreparedRemoteWrite.new(cfg.remote_write[rwi], rwi)?
+        let rw_w: u64 = std.num.max<u64>(cfg.remote_write[rwi].workers, 1u64)
+        rw_workers_total = std.u64.saturating_add(rw_workers_total, rw_w)
         rwi += 1u64
+    }
+    let scrape_tasks: u64 = effective_scrape_worker_count(cfg.max_concurrent_scrapes)
+    let primary_workers: u64 = if sink_kind != SinkKind.None {
+        std.num.max<u64>(cfg.workers, 1u64)
+    } else {
+        0u64
+    }
+    let has_file_sd: bool = false
+    let discovery_tasks: u64 = 0u64
+    let ji: u64 = 0u64
+    while ji < cfg.scrape_configs.len() {
+        let job: bs_scrape.ScrapeJobConfig = cfg.scrape_configs[ji]
+        if !job.file_sd_configs.is_empty() {
+            has_file_sd = true
+        }
+        discovery_tasks = std.u64.saturating_add(discovery_tasks, job.http_sd_configs.len())
+        let ki: u64 = 0u64
+        while ki < job.kubernetes_sd_configs.len() {
+            let ksd: bs_scrape.K8sSdConfig = job.kubernetes_sd_configs[ki]
+            let ns_tasks: u64 = if ksd.namespaces.is_empty() { 1u64 } else { ksd.namespaces.len() }
+            discovery_tasks = std.u64.saturating_add(discovery_tasks, ns_tasks)
+            ki += 1u64
+        }
+        ji += 1u64
+    }
+    if has_file_sd {
+        discovery_tasks = std.u64.saturating_add(discovery_tasks, 1u64)
+    }
+    if cfg.sharding.mode == bs_scrape.ShardingMode.TargetAllocator {
+        discovery_tasks = std.u64.saturating_add(discovery_tasks, cfg.scrape_configs.len())
+    }
+    let estimated_tasks: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(scrape_tasks, primary_workers),
+        std.u64.saturating_add(rw_workers_total, std.u64.saturating_add(discovery_tasks, 8u64)),
+    )
+    if estimated_tasks > MAX_TOTAL_RUNTIME_TASKS {
+        fail bs_scrape.ConfigError {
+            msg: "estimated total runtime tasks ($estimated_tasks) exceeds budget ($MAX_TOTAL_RUNTIME_TASKS); reduce max_concurrent_scrapes, workers, remote_write[].workers, or discovery sources"
+        }
     }
 }
 
@@ -895,8 +1015,19 @@ pub fn encode_metric_table_item(
     }
 }
 
+priv fn update_primary_queue_metrics(
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
+    sink_name: str,
+    pm: bs_pipeline.PipelineMetrics,
+) {
+    let cur_q: i64 = ingest_ch.len().to_i64()
+    pm.set_queue_size(cur_q)
+    pm.set_dest_queue_size(sink_name, cur_q)
+}
+
 priv fn emit_table_kind(
     sink_kind: SinkKind,
+    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     kind: bs_core.MetricTableKind,
     batch: bs_core.TypedMetricBatch,
@@ -925,13 +1056,17 @@ priv fn emit_table_kind(
     match flush_sink.send(move timed_item) {
         .Ok(_) => (),
         .Err(err) => match move err {
-            .Full { item } | .Closed { item } => pm.record_dropped(item.rows),
+            .Full { item } | .Closed { item } => {
+                pm.record_dest_dropped(sink_name, item.rows)
+                pm.record_dropped(item.rows)
+            },
         },
     }
 }
 
 priv fn emit_encoded_pending(
     sink_kind: SinkKind,
+    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
@@ -951,7 +1086,7 @@ priv fn emit_encoded_pending(
     ]
     let i: u64 = 0u64
     while i < kinds.len() {
-        emit_table_kind(sink_kind, ch_cfg, kinds[i], batch, mut scratch, flush_sink, pm)
+        emit_table_kind(sink_kind, sink_name, ch_cfg, kinds[i], batch, mut scratch, flush_sink, pm)
         i += 1u64
     }
     scratch.trim_if_oversized(8_388_608u64)
@@ -966,7 +1101,9 @@ priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
 
 priv fn append_received_batch(
     sink_kind: SinkKind,
+    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
     incoming: bs_core.TypedMetricBatch,
@@ -976,7 +1113,8 @@ priv fn append_received_batch(
     mut last_trim_ns: u64,
 ) -> bool needs { std.sys.Clock } {
     if acc.would_exceed(incoming) {
-        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        update_primary_queue_metrics(ingest_ch, sink_name, pm)
+        emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
         maybe_periodic_trim(received_at, mut last_trim_ns)
     }
     acc.push(incoming, received_at)
@@ -1003,13 +1141,12 @@ pub fn run_encoded_batcher(
     let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
     let running: bool = true
     let last_trim_ns: u64 = std.sys.Clock.now()
-    let init_q: i64 = ingest_ch.len().to_i64()
-    pm.set_queue_size(init_q)
-    pm.set_dest_queue_size(cfg.sink_name, init_q)
+    update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
     while running {
         let now: u64 = std.sys.Clock.now()
         if acc.should_flush(now) {
-            emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+            update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
+            emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
             maybe_periodic_trim(now, mut last_trim_ns)
         }
         if acc.is_empty() {
@@ -1019,7 +1156,9 @@ pub fn run_encoded_batcher(
                         let received_at: u64 = std.sys.Clock.now()
                         append_received_batch(
                             sink_kind,
+                            cfg.sink_name,
                             ch_cfg,
+                            ingest_ch,
                             mut acc,
                             mut scratch,
                             batch,
@@ -1036,20 +1175,18 @@ pub fn run_encoded_batcher(
                 }
             }
             if ready {
-                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
-            let cur_q: i64 = ingest_ch.len().to_i64()
-            pm.set_queue_size(cur_q)
-            pm.set_dest_queue_size(cfg.sink_name, cur_q)
+            update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
         } else {
             let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
             if wait_ms == 0u64 {
-                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(now, mut last_trim_ns)
-                let cur_q: i64 = ingest_ch.len().to_i64()
-                pm.set_queue_size(cur_q)
-                pm.set_dest_queue_size(cfg.sink_name, cur_q)
+                update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
             } else {
                 let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
                 let ready: bool = {
@@ -1058,7 +1195,9 @@ pub fn run_encoded_batcher(
                             let received_at: u64 = std.sys.Clock.now()
                             append_received_batch(
                                 sink_kind,
+                                cfg.sink_name,
                                 ch_cfg,
+                                ingest_ch,
                                 mut acc,
                                 mut scratch,
                                 batch,
@@ -1076,17 +1215,17 @@ pub fn run_encoded_batcher(
                     }
                 }
                 if ready {
-                    emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
+                    emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                     maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
-                let cur_q: i64 = ingest_ch.len().to_i64()
-                pm.set_queue_size(cur_q)
-                pm.set_dest_queue_size(cfg.sink_name, cur_q)
+                update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
             }
         }
     }
     if !acc.is_empty() {
-        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        update_primary_queue_metrics(ingest_ch, cfg.sink_name, pm)
+        emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
     }
     let _ = std.mem.trim_heap()
     pm.set_queue_size(0i64)
@@ -1159,6 +1298,7 @@ pub fn run_flush_worker(
                 let rem_ms: u64 = if stopping {
                     let now_ns: u64 = std.sys.Clock.now()
                     if now_ns >= raw_deadline {
+                        pm.record_dest_dropped(sink_name, rows)
                         pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
                             "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (table=${table_kind.as_str()}, rows=$rows)",
@@ -1168,6 +1308,7 @@ pub fn run_flush_worker(
                     let left_ns: u64 = raw_deadline - now_ns
                     let left_ms: u64 = left_ns / 1_000_000u64
                     if left_ms == 0u64 {
+                        pm.record_dest_dropped(sink_name, rows)
                         pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
                             "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (table=${table_kind.as_str()}, rows=$rows)",
@@ -1334,18 +1475,366 @@ priv fn close_dest_sinks(move dests: Vec<bs_pipeline.DestSink>) {
     )
 }
 
-priv fn emit_rw_pending(
+priv fn update_rw_queue_metrics(
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     dest_name: str,
-    mut acc: bs_pipeline.MetricBatchAccumulator,
-    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    is_only_dest: bool,
+) {
+    let q: i64 = ingest_ch.len().to_i64()
+    pm.set_dest_queue_size(dest_name, q)
+    if is_only_dest {
+        pm.set_queue_size(q)
+    }
+}
+
+priv fn rw_series_shard_for_row(
+    kind: bs_core.MetricTableKind,
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    worker_count: u64,
+) -> u64 {
+    let (a0, a1): (u64, u64) = c.attr_range(row)
+    let fp: u64 = bs_scrape.compute_series_fingerprint_ids(
+        kind,
+        pool,
+        c.metric_name_ids[row],
+        c.service_name_ids[row],
+        c.instance_ids[row],
+        c.attr_key_ids[a0..a1],
+        c.attr_val_ids[a0..a1],
+    )
+    fp % worker_count
+}
+
+priv fn rw_shard_indices_for_table(
+    kind: bs_core.MetricTableKind,
+    pool: bs_core.StringPool,
+    c: bs_core.CommonMetricCols,
+    worker_count: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(c.rows)
+    let i: u64 = 0u64
+    while i < c.rows {
+        out.push(rw_series_shard_for_row(kind, pool, c, i, worker_count))
+        i += 1u64
+    }
+    out
+}
+
+priv fn rw_remap_id(
+    mut dst_pool: bs_core.StringPool,
+    src_pool: bs_core.StringPool,
+    mut remap: Vec<u32>,
+    id: u32,
+) -> u32 {
+    let idx: u64 = id.to_u64()
+    if id == 0u32 || idx >= remap.len() {
+        return 0u32
+    }
+    let cached: u32 = remap[idx]
+    if cached != std.u32.MAX {
+        return cached
+    }
+    let raw: [u8] = src_pool.get_bytes(id)
+    let new_id: u32 = dst_pool.intern_bytes(raw)
+    remap[idx] = new_id
+    new_id
+}
+
+priv fn rw_remap_row_common(
+    mut dst_pool: bs_core.StringPool,
+    src_pool: bs_core.StringPool,
+    mut remap: Vec<u32>,
+    c: bs_core.CommonMetricCols,
+    row: u64,
+    mut ak: Vec<u32>,
+    mut av: Vec<u32>,
+    mut rk: Vec<u32>,
+    mut rv: Vec<u32>,
+) -> bs_core.RowHeaderIds {
+    ak.clear()
+    av.clear()
+    rk.clear()
+    rv.clear()
+    let (a0, a1): (u64, u64) = c.attr_range(row)
+    let ai: u64 = a0
+    while ai < a1 {
+        ak.push(rw_remap_id(mut dst_pool, src_pool, mut remap, c.attr_key_ids[ai]))
+        av.push(rw_remap_id(mut dst_pool, src_pool, mut remap, c.attr_val_ids[ai]))
+        ai += 1u64
+    }
+    let (r0, r1): (u64, u64) = c.res_attr_range(row)
+    let ri: u64 = r0
+    while ri < r1 {
+        rk.push(rw_remap_id(mut dst_pool, src_pool, mut remap, c.res_attr_key_ids[ri]))
+        rv.push(rw_remap_id(mut dst_pool, src_pool, mut remap, c.res_attr_val_ids[ri]))
+        ri += 1u64
+    }
+    bs_core.RowHeaderIds {
+        metric_name_id: rw_remap_id(mut dst_pool, src_pool, mut remap, c.metric_name_ids[row])
+        service_name_id: rw_remap_id(mut dst_pool, src_pool, mut remap, c.service_name_ids[row])
+        instance_id: rw_remap_id(mut dst_pool, src_pool, mut remap, c.instance_ids[row])
+        description_id: rw_remap_id(mut dst_pool, src_pool, mut remap, c.description_ids[row])
+        unit_id: rw_remap_id(mut dst_pool, src_pool, mut remap, c.unit_ids[row])
+        start_time_ns: c.start_time_ns[row]
+        time_ns: c.time_ns[row]
+        flags: c.flags[row]
+    }
+}
+
+/// Partitions `batch` into `worker_count` disjoint shards keyed by series identity
+/// (`xxh64(kind, metric_name, service_name, instance, attrs) % worker_count`) so every
+/// sample and staleness marker for a series always routes to the exact same Remote Write worker.
+pub fn partition_batch_for_rw_workers(
+    batch: bs_core.TypedMetricBatch,
+    worker_count: u64,
+) -> Vec<bs_core.TypedMetricBatch> {
+    if worker_count <= 1u64 {
+        return [batch.clone_batch()]
+    }
+    let out: Vec<bs_core.TypedMetricBatch> = Vec.with_capacity(worker_count)
+    if batch.is_empty() {
+        let wi: u64 = 0u64
+        while wi < worker_count {
+            out.push(bs_core.TypedMetricBatch.new())
+            wi += 1u64
+        }
+        return out
+    }
+
+    let g_shards: Vec<u64> = rw_shard_indices_for_table(
+        bs_core.MetricTableKind.Gauge,
+        batch.strings,
+        batch.gauges.common,
+        worker_count,
+    )
+    let s_shards: Vec<u64> = rw_shard_indices_for_table(
+        bs_core.MetricTableKind.Sum,
+        batch.strings,
+        batch.sums.common,
+        worker_count,
+    )
+    let h_shards: Vec<u64> = rw_shard_indices_for_table(
+        bs_core.MetricTableKind.Histogram,
+        batch.strings,
+        batch.histograms.common,
+        worker_count,
+    )
+    let e_shards: Vec<u64> = rw_shard_indices_for_table(
+        bs_core.MetricTableKind.ExpHistogram,
+        batch.strings,
+        batch.exp_histograms.common,
+        worker_count,
+    )
+    let q_shards: Vec<u64> = rw_shard_indices_for_table(
+        bs_core.MetricTableKind.Summary,
+        batch.strings,
+        batch.summaries.common,
+        worker_count,
+    )
+
+    let pool_len: u64 = batch.strings.len()
+    let ak: Vec<u32> = []
+    let av: Vec<u32> = []
+    let rk: Vec<u32> = []
+    let rv: Vec<u32> = []
+    let w: u64 = 0u64
+    while w < worker_count {
+        let dst: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
+        let remap: Vec<u32> = Vec.with_capacity(pool_len)
+        let ri: u64 = 0u64
+        while ri < pool_len {
+            if ri == 0u64 {
+                remap.push(0u32)
+            } else {
+                remap.push(std.u32.MAX)
+            }
+            ri += 1u64
+        }
+
+        let gi: u64 = 0u64
+        while gi < g_shards.len() {
+            if g_shards[gi] == w {
+                let hdr: bs_core.RowHeaderIds = rw_remap_row_common(
+                    mut dst.strings,
+                    batch.strings,
+                    mut remap,
+                    batch.gauges.common,
+                    gi,
+                    mut ak,
+                    mut av,
+                    mut rk,
+                    mut rv,
+                )
+                dst.push_gauge_ids(
+                    hdr,
+                    batch.gauges.values[gi],
+                    ak.view_of(),
+                    av.view_of(),
+                    rk.view_of(),
+                    rv.view_of(),
+                    0u64,
+                )
+            }
+            gi += 1u64
+        }
+
+        let si: u64 = 0u64
+        while si < s_shards.len() {
+            if s_shards[si] == w {
+                let hdr: bs_core.RowHeaderIds = rw_remap_row_common(
+                    mut dst.strings,
+                    batch.strings,
+                    mut remap,
+                    batch.sums.common,
+                    si,
+                    mut ak,
+                    mut av,
+                    mut rk,
+                    mut rv,
+                )
+                dst.push_sum_ids(
+                    hdr,
+                    batch.sums.values[si],
+                    batch.sums.aggregation_temporality[si],
+                    batch.sums.is_monotonic[si],
+                    ak.view_of(),
+                    av.view_of(),
+                    rk.view_of(),
+                    rv.view_of(),
+                    0u64,
+                )
+            }
+            si += 1u64
+        }
+
+        let hi: u64 = 0u64
+        while hi < h_shards.len() {
+            if h_shards[hi] == w {
+                let hdr: bs_core.RowHeaderIds = rw_remap_row_common(
+                    mut dst.strings,
+                    batch.strings,
+                    mut remap,
+                    batch.histograms.common,
+                    hi,
+                    mut ak,
+                    mut av,
+                    mut rk,
+                    mut rv,
+                )
+                let (b0, b1): (u64, u64) = batch.histograms.bucket_range(hi)
+                let (e0, e1): (u64, u64) = batch.histograms.bounds_range(hi)
+                dst.push_histogram_ids(
+                    hdr,
+                    batch.histograms.counts[hi],
+                    batch.histograms.sums[hi],
+                    batch.histograms.bucket_counts[b0..b1],
+                    batch.histograms.explicit_bounds[e0..e1],
+                    batch.histograms.mins[hi],
+                    batch.histograms.maxs[hi],
+                    batch.histograms.aggregation_temporality[hi],
+                    ak.view_of(),
+                    av.view_of(),
+                    rk.view_of(),
+                    rv.view_of(),
+                    0u64,
+                )
+            }
+            hi += 1u64
+        }
+
+        let ei: u64 = 0u64
+        while ei < e_shards.len() {
+            if e_shards[ei] == w {
+                let hdr: bs_core.RowHeaderIds = rw_remap_row_common(
+                    mut dst.strings,
+                    batch.strings,
+                    mut remap,
+                    batch.exp_histograms.common,
+                    ei,
+                    mut ak,
+                    mut av,
+                    mut rk,
+                    mut rv,
+                )
+                let (p0, p1): (u64, u64) = batch.exp_histograms.pos_range(ei)
+                let (n0, n1): (u64, u64) = batch.exp_histograms.neg_range(ei)
+                dst.push_exp_histogram_ids(
+                    hdr,
+                    batch.exp_histograms.counts[ei],
+                    batch.exp_histograms.sums[ei],
+                    batch.exp_histograms.scales[ei],
+                    batch.exp_histograms.zero_counts[ei],
+                    batch.exp_histograms.positive_offsets[ei],
+                    batch.exp_histograms.pos_bucket_counts[p0..p1],
+                    batch.exp_histograms.negative_offsets[ei],
+                    batch.exp_histograms.neg_bucket_counts[n0..n1],
+                    batch.exp_histograms.mins[ei],
+                    batch.exp_histograms.maxs[ei],
+                    batch.exp_histograms.aggregation_temporality[ei],
+                    ak.view_of(),
+                    av.view_of(),
+                    rk.view_of(),
+                    rv.view_of(),
+                    0u64,
+                )
+            }
+            ei += 1u64
+        }
+
+        let qi: u64 = 0u64
+        while qi < q_shards.len() {
+            if q_shards[qi] == w {
+                let hdr: bs_core.RowHeaderIds = rw_remap_row_common(
+                    mut dst.strings,
+                    batch.strings,
+                    mut remap,
+                    batch.summaries.common,
+                    qi,
+                    mut ak,
+                    mut av,
+                    mut rk,
+                    mut rv,
+                )
+                let (q0, q1): (u64, u64) = batch.summaries.quantile_range(qi)
+                dst.push_summary_ids(
+                    hdr,
+                    batch.summaries.counts[qi],
+                    batch.summaries.sums[qi],
+                    batch.summaries.quantiles[q0..q1],
+                    batch.summaries.quantile_values[q0..q1],
+                    ak.view_of(),
+                    av.view_of(),
+                    rk.view_of(),
+                    rv.view_of(),
+                    0u64,
+                )
+            }
+            qi += 1u64
+        }
+
+        if dst.total_rows() > 0u64 {
+            dst.freeze()
+        }
+        out.push(move dst)
+        w += 1u64
+    }
+    out
+}
+
+priv fn send_rw_encoded_shard(
+    dest_name: str,
+    shard: bs_core.TypedMetricBatch,
+    worker_sink: std.sync.Sink<EncodedRwBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) {
-    let batch: bs_core.TypedMetricBatch = acc.take()
-    if batch.is_empty() {
+    let rows: u64 = shard.total_rows()
+    if rows == 0u64 {
         return
     }
-    let rows: u64 = batch.total_rows()
-    let (payload, _stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(batch)
+    let (payload, _stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(shard)
     if payload.is_empty() {
         pm.record_dest_dropped(dest_name, rows)
         pm.record_dropped(rows)
@@ -1355,7 +1844,7 @@ priv fn emit_rw_pending(
         rows: rows
         payload: move payload
     }
-    match flush_sink.send(move item) {
+    match worker_sink.send(move item) {
         .Ok(_) => (),
         .Err(err) => match move err {
             .Full { item: back } | .Closed { item: back } => {
@@ -1366,17 +1855,51 @@ priv fn emit_rw_pending(
     }
 }
 
+priv fn emit_rw_pending(
+    dest_name: str,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    worker_sinks: [std.sync.Sink<EncodedRwBatch>],
+    pm: bs_pipeline.PipelineMetrics,
+) {
+    let batch: bs_core.TypedMetricBatch = acc.take()
+    if batch.is_empty() || worker_sinks.is_empty() {
+        return
+    }
+    if worker_sinks.len() == 1u64 {
+        send_rw_encoded_shard(dest_name, batch, worker_sinks[0u64], pm)
+        return
+    }
+    let shards: Vec<bs_core.TypedMetricBatch> =
+        partition_batch_for_rw_workers(batch, worker_sinks.len())
+    let wi: u64 = 0u64
+    while wi < worker_sinks.len() {
+        send_rw_encoded_shard(dest_name, shards[wi], worker_sinks[wi], pm)
+        wi += 1u64
+    }
+}
+
+priv fn close_rw_worker_sinks(worker_sinks: [std.sync.Sink<EncodedRwBatch>]) {
+    let i: u64 = 0u64
+    while i < worker_sinks.len() {
+        worker_sinks[i].close()
+        i += 1u64
+    }
+}
+
 priv fn append_rw_received_batch(
     dest_name: str,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     mut acc: bs_pipeline.MetricBatchAccumulator,
     incoming: bs_core.TypedMetricBatch,
     received_at: u64,
-    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    worker_sinks: [std.sync.Sink<EncodedRwBatch>],
     pm: bs_pipeline.PipelineMetrics,
+    is_only_dest: bool,
     mut last_trim_ns: u64,
 ) -> bool {
     if acc.would_exceed(incoming) {
-        emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+        update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+        emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
         maybe_periodic_trim(received_at, mut last_trim_ns)
     }
     acc.push(incoming, received_at)
@@ -1384,15 +1907,17 @@ priv fn append_rw_received_batch(
 }
 
 /// Drains one Remote Write destination's ingest channel, accumulates typed metric batches,
-/// encodes them as Snappy-compressed PRW 2.0 payloads, and forwards them to its flush pool.
+/// partitions by series identity when `worker_sinks.len() > 1`, encodes each shard as a
+/// Snappy-compressed PRW 2.0 payload, and sends each shard strictly to its assigned worker sink.
 pub fn run_rw_encoded_batcher(
     dest_name: str,
     batch_max_rows: u64,
     batch_max_bytes: u64,
     batch_flush_ms: u64,
     ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
-    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    worker_sinks: [std.sync.Sink<EncodedRwBatch>],
     pm: bs_pipeline.PipelineMetrics,
+    is_only_dest: bool,
 ) needs { std.tasks.Tasks, std.sys.Clock } {
     let _ = std.tasks.Tasks.width()
     let acc: bs_pipeline.MetricBatchAccumulator = bs_pipeline.MetricBatchAccumulator.new(
@@ -1402,11 +1927,12 @@ pub fn run_rw_encoded_batcher(
     )
     let running: bool = true
     let last_trim_ns: u64 = std.sys.Clock.now()
-    pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+    update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
     while running {
         let now: u64 = std.sys.Clock.now()
         if acc.should_flush(now) {
-            emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+            update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+            emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
             maybe_periodic_trim(now, mut last_trim_ns)
         }
         if acc.is_empty() {
@@ -1416,11 +1942,13 @@ pub fn run_rw_encoded_batcher(
                         let received_at: u64 = std.sys.Clock.now()
                         append_rw_received_batch(
                             dest_name,
+                            ingest_ch,
                             mut acc,
                             batch,
                             received_at,
-                            flush_sink,
+                            worker_sinks,
                             pm,
+                            is_only_dest,
                             mut last_trim_ns,
                         )
                     },
@@ -1431,16 +1959,18 @@ pub fn run_rw_encoded_batcher(
                 }
             }
             if ready {
-                emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+                emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
                 maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
-            pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+            update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
         } else {
             let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
             if wait_ms == 0u64 {
-                emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+                emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
                 maybe_periodic_trim(now, mut last_trim_ns)
-                pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+                update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
             } else {
                 let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
                 let ready: bool = {
@@ -1449,11 +1979,13 @@ pub fn run_rw_encoded_batcher(
                             let received_at: u64 = std.sys.Clock.now()
                             append_rw_received_batch(
                                 dest_name,
+                                ingest_ch,
                                 mut acc,
                                 batch,
                                 received_at,
-                                flush_sink,
+                                worker_sinks,
                                 pm,
+                                is_only_dest,
                                 mut last_trim_ns,
                             )
                         },
@@ -1465,25 +1997,31 @@ pub fn run_rw_encoded_batcher(
                     }
                 }
                 if ready {
-                    emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                    update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+                    emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
                     maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
-                pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+                update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
             }
         }
     }
     if !acc.is_empty() {
-        emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+        update_rw_queue_metrics(ingest_ch, dest_name, pm, is_only_dest)
+        emit_rw_pending(dest_name, mut acc, worker_sinks, pm)
     }
     let _ = std.mem.trim_heap()
     pm.set_dest_queue_size(dest_name, 0i64)
-    flush_sink.close()
+    if is_only_dest {
+        pm.set_queue_size(0i64)
+    }
+    close_rw_worker_sinks(worker_sinks)
 }
 
 /// Worker loop draining Snappy-compressed PRW 2.0 batches to one Remote Write 2.0 destination.
 ///
-/// When `stop_flag` is set during graceful shutdown, retries are disabled and per-request
-/// timeouts are capped to the remaining `drain_deadline_ns` budget.
+/// Uses `send_compressed_cancellable` so in-flight retries check `stop_flag` and
+/// `drain_deadline_ns` before every attempt and during backoff sleeps, capping per-attempt
+/// timeouts to the remaining drain budget and always recording retries even on failure.
 pub fn run_rw_flush_worker(
     dest_name: str,
     rw_cfg: bs_scrape.RemoteWriteDestConfig,
@@ -1512,11 +2050,9 @@ pub fn run_rw_flush_worker(
                 }
                 let raw_deadline: u64 = load_deadline_ns(drain_deadline_ns)
                 let stopping: bool = is_stopped(stop_flag) && raw_deadline > 0u64
-                let timeout_override_ms: u64 = 0u64
-                let max_attempts_override: u64 = 0u64
                 if stopping {
                     let now_ns: u64 = std.sys.Clock.now()
-                    if now_ns >= raw_deadline {
+                    if now_ns >= raw_deadline || (raw_deadline - now_ns) < 1_000_000u64 {
                         pm.record_dest_dropped(dest_name, rows)
                         pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
@@ -1524,26 +2060,15 @@ pub fn run_rw_flush_worker(
                         )
                         continue
                     }
-                    let left_ms: u64 = (raw_deadline - now_ns) / 1_000_000u64
-                    if left_ms == 0u64 {
-                        pm.record_dest_dropped(dest_name, rows)
-                        pm.record_dropped(rows)
-                        std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: sink=$dest_name drain deadline reached; dropping remaining batch (rows=$rows)",
-                        )
-                        continue
-                    }
-                    timeout_override_ms = std.num.min<u64>(rw_cfg.timeout_ms, left_ms)
-                    max_attempts_override = 1u64
                 }
                 pm.inc_in_flight()
                 let t0: u64 = std.sys.Clock.now()
-                let outcome: Result<bs_scrape.RemoteWriteOutcome, bs_core.SinkError> = try {
-                    prepared.send_compressed(
+                let outcome: Result<bs_scrape.RemoteWriteOutcome, bs_scrape.RemoteWriteError> = try {
+                    prepared.send_compressed_cancellable(
                         rows,
                         payload.view_of(),
-                        timeout_override_ms,
-                        max_attempts_override,
+                        .Some(std.sync.Shared.share(stop_flag)),
+                        .Some(std.sync.Shared.share(drain_deadline_ns)),
                     )?
                 }
                 let elapsed_sec: f64 =
@@ -1554,7 +2079,8 @@ pub fn run_rw_flush_worker(
                         pm.record_dest_retry(dest_name, out.retries)
                         pm.record_flush_ok(dest_name, out.samples, out.bytes_sent, elapsed_sec)
                     },
-                    .Err(bs_core.SinkError { kind, status_code, msg }) => {
+                    .Err(bs_scrape.RemoteWriteError { err: bs_core.SinkError { kind, status_code, msg }, retries }) => {
+                        pm.record_dest_retry(dest_name, retries)
                         pm.record_flush_err(dest_name, rows, elapsed_sec)
                         let kind_str: str = match kind {
                             .Retryable => "retryable",
@@ -1563,7 +2089,7 @@ pub fn run_rw_flush_worker(
                             .Closed => "closed",
                         }
                         std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: sink=$dest_name flush failed ($kind_str, status=$status_code, rows=$rows): $msg",
+                            "bloodstream-scraper: sink=$dest_name flush failed ($kind_str, status=$status_code, retries=$retries, rows=$rows): $msg",
                         )
                     },
                 }
@@ -1678,11 +2204,12 @@ priv fn run_rw_dest_with_client(
     rw_cfg: bs_scrape.RemoteWriteDestConfig,
     dest_idx: u64,
     ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
-    flush_ch: std.sync.Channel<EncodedRwBatch>,
-    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    worker_chs: [std.sync.Channel<EncodedRwBatch>],
+    worker_sinks: [std.sync.Sink<EncodedRwBatch>],
     pm: bs_pipeline.PipelineMetrics,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    is_only_dest: bool,
 ) needs {
     http.Client,
     std.sys.Fs,
@@ -1690,7 +2217,7 @@ priv fn run_rw_dest_with_client(
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let worker_count: u64 = std.num.max<u64>(rw_cfg.workers, 1u64)
+    let worker_count: u64 = worker_chs.len()
     let rw_holder: Vec<bs_scrape.RemoteWriteDestConfig> = [clone_remote_write_config(rw_cfg)]
     let rw_view: [bs_scrape.RemoteWriteDestConfig] = rw_holder.view_of()
     let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -1707,21 +2234,23 @@ priv fn run_rw_dest_with_client(
                 b_max_bytes,
                 b_flush_ms,
                 ingest_ch,
-                flush_sink,
+                worker_sinks,
                 batcher_pm,
+                is_only_dest,
             )
         }
 
         let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(worker_count)
         let wi: u64 = 0u64
         while wi < worker_count {
+            let my_idx: u64 = wi
             let wt = fork {
                 let w_name: str = dest_name.clone()
                 let w_pm: bs_pipeline.PipelineMetrics = pm.share()
                 let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
                 let w_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
                     std.sync.Shared.share(drain_deadline_ns)
-                run_rw_flush_worker(w_name, rw_view[0u64], dest_idx, flush_ch, w_pm, w_stop, w_deadline)
+                run_rw_flush_worker(w_name, rw_view[0u64], dest_idx, worker_chs[my_idx], w_pm, w_stop, w_deadline)
                 std.sync.Shared.release_atomic<u64>(move w_deadline)
                 std.sync.Shared.release_atomic<bool>(move w_stop)
                 w_pm.close()
@@ -1751,6 +2280,7 @@ priv fn run_remote_write_destination(
     pm: bs_pipeline.PipelineMetrics,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    is_only_dest: bool,
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -1763,10 +2293,16 @@ priv fn run_remote_write_destination(
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let flush_cap: u64 = std.num.max<u64>(std.u64.saturating_mul(rw_cfg.workers, 2u64), 1u64)
-    let flush_ch: std.sync.Channel<EncodedRwBatch> =
-        std.sync.Channel.new<EncodedRwBatch>(flush_cap)
-    let flush_sink: std.sync.Sink<EncodedRwBatch> = flush_ch.sink()
+    let worker_count: u64 = std.num.max<u64>(rw_cfg.workers, 1u64)
+    let worker_chs: Vec<std.sync.Channel<EncodedRwBatch>> = Vec.with_capacity(worker_count)
+    let worker_sinks: Vec<std.sync.Sink<EncodedRwBatch>> = Vec.with_capacity(worker_count)
+    let wi: u64 = 0u64
+    while wi < worker_count {
+        let ch: std.sync.Channel<EncodedRwBatch> = std.sync.Channel.new<EncodedRwBatch>(2u64)
+        worker_sinks.push(ch.sink())
+        worker_chs.push(move ch)
+        wi += 1u64
+    }
     let rw_rc: http.ClientReactorConfig = build_rw_reactor_config(rw_cfg)
 
     if !rw_cfg.tls_config.ca_file.is_empty() {
@@ -1782,11 +2318,12 @@ priv fn run_remote_write_destination(
                         rw_cfg,
                         dest_idx,
                         ingest_ch,
-                        flush_ch,
-                        flush_sink,
+                        worker_chs.view_of(),
+                        worker_sinks.view_of(),
                         pm,
                         stop_flag,
                         drain_deadline_ns,
+                        is_only_dest,
                     )
                 }
             },
@@ -1794,7 +2331,7 @@ priv fn run_remote_write_destination(
                 std.sys.Stdio.eprintln(
                     "bloodstream-scraper: remote_write `$dest_name` missing preloaded CA bundle `${rw_cfg.tls_config.ca_file}`",
                 )
-                flush_sink.close()
+                close_rw_worker_sinks(worker_sinks.view_of())
             },
         }
     } else {
@@ -1807,17 +2344,24 @@ priv fn run_remote_write_destination(
                 rw_cfg,
                 dest_idx,
                 ingest_ch,
-                flush_ch,
-                flush_sink,
+                worker_chs.view_of(),
+                worker_sinks.view_of(),
                 pm,
                 stop_flag,
                 drain_deadline_ns,
+                is_only_dest,
             )
         }
     }
 
-    flush_sink.release()
-    std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
+    std.Vec.drain_with<std.sync.Sink<EncodedRwBatch>>(
+        move worker_sinks,
+        |move s| { s.release() },
+    )
+    std.Vec.drain_with<std.sync.Channel<EncodedRwBatch>>(
+        move worker_chs,
+        |move ch| { std.sync.Channel.release<EncodedRwBatch>(move ch) },
+    )
 }
 
 priv fn build_scrape_reactor_config(allow_private_ips: bool, pool_cap: u64) -> http.ClientReactorConfig {
@@ -1999,6 +2543,112 @@ priv fn submit_scraped_batch(
     res.delivered_dests > 0u64
 }
 
+priv fn fanout_stale_batch_with_retry(
+    context: str,
+    move stamped: bs_core.TypedMetricBatch,
+    pool: SharedPool,
+    dests: [bs_pipeline.DestSink],
+    pm: bs_pipeline.PipelineMetrics,
+    mut warnings: Vec<str>,
+) {
+    let row_count: u64 = stamped.total_rows()
+    if row_count == 0u64 || dests.is_empty() {
+        return
+    }
+    stamped.freeze()
+    if dests.len() == 1u64 {
+        match dests[0u64].sink.try_send(move stamped) {
+            .Ok(()) => {
+                pm.inc_queue_size()
+                pm.record_request(200u16, row_count)
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    if pool.enqueue_stale_retry(move item) {
+                        warnings.push("queued stale batch for retry (queue_full, rows=$row_count, $context)")
+                    } else {
+                        pm.record_dest_dropped(dests[0u64].name, row_count)
+                        pm.record_dropped(row_count)
+                        pm.record_request(503u16, 0u64)
+                        warnings.push("dropped stale batch (retry_queue_full, rows=$row_count, $context)")
+                    }
+                },
+                .Closed { .. } => {
+                    pm.record_dest_dropped(dests[0u64].name, row_count)
+                    pm.record_dropped(row_count)
+                    pm.record_request(503u16, 0u64)
+                    warnings.push("dropped stale batch (closed, rows=$row_count, $context)")
+                },
+            },
+        }
+        return
+    }
+
+    let last: u64 = dests.len() - 1u64
+    let delivered: u64 = 0u64
+    let queued: u64 = 0u64
+    let dropped: u64 = 0u64
+    let di: u64 = 0u64
+    while di < last {
+        let copy: bs_core.TypedMetricBatch = stamped.clone_batch()
+        copy.freeze()
+        match dests[di].sink.try_send(move copy) {
+            .Ok(()) => {
+                delivered += 1u64
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    if pool.enqueue_dest_stale_retry(di, move item) {
+                        queued += 1u64
+                    } else {
+                        dropped += 1u64
+                        pm.record_dest_dropped(dests[di].name, row_count)
+                        pm.record_dropped(row_count)
+                    }
+                },
+                .Closed { .. } => {
+                    dropped += 1u64
+                    pm.record_dest_dropped(dests[di].name, row_count)
+                    pm.record_dropped(row_count)
+                },
+            },
+        }
+        di += 1u64
+    }
+    match dests[last].sink.try_send(move stamped) {
+        .Ok(()) => {
+            delivered += 1u64
+        },
+        .Err(err) => match move err {
+            .Full { item } => {
+                if pool.enqueue_dest_stale_retry(last, move item) {
+                    queued += 1u64
+                } else {
+                    dropped += 1u64
+                    pm.record_dest_dropped(dests[last].name, row_count)
+                    pm.record_dropped(row_count)
+                }
+            },
+            .Closed { .. } => {
+                dropped += 1u64
+                pm.record_dest_dropped(dests[last].name, row_count)
+                pm.record_dropped(row_count)
+            },
+        },
+    }
+    if delivered > 0u64 {
+        pm.record_request(200u16, row_count)
+    } else if dropped > 0u64 {
+        pm.record_request(503u16, 0u64)
+    }
+    if queued > 0u64 {
+        warnings.push("queued stale batch for retry on $queued destination(s) (queue_full, rows=$row_count, $context)")
+    }
+    if dropped > 0u64 {
+        warnings.push("dropped stale batch on $dropped destination(s) (rows=$row_count, $context)")
+    }
+}
+
 priv fn submit_stale_batch(
     job_name: str,
     move batch: bs_core.TypedMetricBatch,
@@ -2016,51 +2666,12 @@ priv fn submit_stale_batch(
         return
     }
     let stamped: bs_core.TypedMetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
-    let row_count: u64 = stamped.total_rows()
-    if dests.len() == 1u64 {
-        stamped.freeze()
-        match dests[0u64].sink.try_send(move stamped) {
-            .Ok(()) => {
-                pm.inc_queue_size()
-                pm.record_request(200u16, row_count)
-            },
-            .Err(err) => match move err {
-                .Full { item } => {
-                    if pool.enqueue_stale_retry(move item) {
-                        std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: queued stale batch for retry (queue_full, rows=$row_count, job=$job_name)",
-                        )
-                    } else {
-                        pm.record_dest_dropped(dests[0u64].name, row_count)
-                        pm.record_dropped(row_count)
-                        pm.record_request(503u16, 0u64)
-                        std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: dropped stale batch (retry_queue_full, rows=$row_count, job=$job_name)",
-                        )
-                    }
-                },
-                .Closed { .. } => {
-                    pm.record_dest_dropped(dests[0u64].name, row_count)
-                    pm.record_dropped(row_count)
-                    pm.record_request(503u16, 0u64)
-                    std.sys.Stdio.eprintln(
-                        "bloodstream-scraper: dropped stale batch (closed, rows=$row_count, job=$job_name)",
-                    )
-                },
-            },
-        }
-        return
-    }
-    let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move stamped, pm)
-    if res.delivered_dests > 0u64 {
-        pm.record_request(200u16, res.rows)
-    } else {
-        pm.record_request(503u16, 0u64)
-    }
-    if res.dropped_dests > 0u64 {
-        std.sys.Stdio.eprintln(
-            "bloodstream-scraper: dropped stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows}, job=$job_name)",
-        )
+    let warnings: Vec<str> = []
+    fanout_stale_batch_with_retry("job=$job_name", move stamped, pool, dests, pm, mut warnings)
+    let wi: u64 = 0u64
+    while wi < warnings.len() {
+        std.sys.Stdio.eprintln("bloodstream-scraper: ${warnings[wi]}")
+        wi += 1u64
     }
 }
 
@@ -2075,7 +2686,7 @@ priv fn drain_pending_stale_retries(
     while true {
         let next_opt: Option<bs_core.TypedMetricBatch> = pool.pop_stale_retry()
         let .Some(batch) = next_opt else {
-            return
+            break
         }
         let row_count: u64 = batch.total_rows()
         if row_count == 0u64 {
@@ -2091,7 +2702,7 @@ priv fn drain_pending_stale_retries(
                 .Err(err) => match move err {
                     .Full { item } => {
                         let _ = pool.enqueue_stale_retry(move item)
-                        return
+                        break
                     },
                     .Closed { .. } => {
                         pm.record_dest_dropped(dests[0u64].name, row_count)
@@ -2100,24 +2711,94 @@ priv fn drain_pending_stale_retries(
                         std.sys.Stdio.eprintln(
                             "bloodstream-scraper: dropped queued stale batch (closed, rows=$row_count)",
                         )
-                        return
+                        break
                     },
                 },
             }
         } else {
-            let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move batch, pm)
-            if res.delivered_dests > 0u64 {
-                pm.record_request(200u16, res.rows)
-            } else {
-                pm.record_request(503u16, 0u64)
-            }
-            if res.dropped_dests > 0u64 {
-                std.sys.Stdio.eprintln(
-                    "bloodstream-scraper: dropped queued stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows})",
-                )
+            let warnings: Vec<str> = []
+            fanout_stale_batch_with_retry("retry", move batch, pool, dests, pm, mut warnings)
+            let wi: u64 = 0u64
+            while wi < warnings.len() {
+                std.sys.Stdio.eprintln("bloodstream-scraper: ${warnings[wi]}")
+                wi += 1u64
             }
         }
     }
+
+    let pending: Vec<PendingDestStale> = pool.take_dest_stale_retries()
+    if pending.is_empty() {
+        return
+    }
+    let blocked: Vec<bool> = Vec.with_capacity(dests.len())
+    let bi: u64 = 0u64
+    while bi < dests.len() {
+        blocked.push(false)
+        bi += 1u64
+    }
+    let fifo: Vec<PendingDestStale> = Vec.with_capacity(pending.len())
+    while !pending.is_empty() {
+        let next_rev: Result<PendingDestStale, NotFound> = try { pending.pop()? }
+        match move next_rev {
+            .Ok(entry) => fifo.push(move entry),
+            .Err(_) => break,
+        }
+    }
+    let still_pending: Vec<PendingDestStale> = []
+    while !fifo.is_empty() {
+        let next_entry: Result<PendingDestStale, NotFound> = try { fifo.pop()? }
+        let .Ok(entry) = move next_entry else {
+            break
+        }
+        let PendingDestStale { dest_idx, batch } = move entry
+        if dest_idx >= dests.len() {
+            continue
+        }
+        let row_count: u64 = batch.total_rows()
+        if row_count == 0u64 {
+            continue
+        }
+        if blocked[dest_idx] {
+            still_pending.push(PendingDestStale { dest_idx, batch: move batch })
+            continue
+        }
+        batch.freeze()
+        match dests[dest_idx].sink.try_send(move batch) {
+            .Ok(()) => {
+                if dests.len() == 1u64 {
+                    pm.inc_queue_size()
+                }
+                pm.record_request(200u16, row_count)
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    blocked[dest_idx] = true
+                    still_pending.push(PendingDestStale { dest_idx, batch: move item })
+                },
+                .Closed { .. } => {
+                    pm.record_dest_dropped(dests[dest_idx].name, row_count)
+                    pm.record_dropped(row_count)
+                    pm.record_request(503u16, 0u64)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: dropped queued stale batch on sink=${dests[dest_idx].name} (closed, rows=$row_count)",
+                    )
+                },
+            },
+        }
+    }
+    let overflow: Vec<PendingDestStale> = pool.restore_dest_stale_retries(move still_pending)
+    std.Vec.drain_with<PendingDestStale>(
+        move overflow,
+        |move entry| {
+            let PendingDestStale { dest_idx, batch } = move entry
+            if dest_idx < dests.len() {
+                let row_count: u64 = batch.total_rows()
+                pm.record_dest_dropped(dests[dest_idx].name, row_count)
+                pm.record_dropped(row_count)
+                pm.record_request(503u16, 0u64)
+            }
+        },
+    )
 }
 
 priv fn run_scrape_worker(
@@ -2587,53 +3268,14 @@ priv fn apply_source_groups_at(
     if rec.stale_batch.total_rows() > 0u64 && !dests.is_empty() {
         let stamped_stale: bs_core.TypedMetricBatch =
             bs_scrape.apply_external_labels_to_batch(move rec.stale_batch, sharding)
-        let stale_rows: u64 = stamped_stale.total_rows()
-        if dests.len() == 1u64 {
-            stamped_stale.freeze()
-            match dests[0u64].sink.try_send(move stamped_stale) {
-                .Ok(()) => {
-                    pm.inc_queue_size()
-                    pm.record_request(200u16, stale_rows)
-                },
-                .Err(err) => match move err {
-                    .Full { item } => {
-                        if pool.enqueue_stale_retry(move item) {
-                            errs.push(
-                                "queued stale batch for retry (queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
-                            )
-                        } else {
-                            pm.record_dest_dropped(dests[0u64].name, stale_rows)
-                            pm.record_dropped(stale_rows)
-                            pm.record_request(503u16, 0u64)
-                            errs.push(
-                                "dropped stale batch (retry_queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
-                            )
-                        }
-                    },
-                    .Closed { .. } => {
-                        pm.record_dest_dropped(dests[0u64].name, stale_rows)
-                        pm.record_dropped(stale_rows)
-                        pm.record_request(503u16, 0u64)
-                        errs.push(
-                            "dropped stale batch (closed, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
-                        )
-                    },
-                },
-            }
-        } else {
-            let res: bs_pipeline.FanOutResult =
-                bs_pipeline.fanout_metric_batch(dests, move stamped_stale, pm)
-            if res.delivered_dests > 0u64 {
-                pm.record_request(200u16, res.rows)
-            } else {
-                pm.record_request(503u16, 0u64)
-            }
-            if res.dropped_dests > 0u64 {
-                errs.push(
-                    "dropped stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows}, job=${job.job_name}, source=$source_key)",
-                )
-            }
-        }
+        fanout_stale_batch_with_retry(
+            "job=${job.job_name}, source=$source_key",
+            move stamped_stale,
+            pool,
+            dests,
+            pm,
+            mut errs,
+        )
     }
     true
 }
@@ -3818,6 +4460,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
                     )
                 } else {
                     let r_idx: u64 = if has_primary { idx - 1u64 } else { idx }
+                    let is_only_dest: bool = !has_primary && rw_count == 1u64
                     run_remote_write_destination(
                         dest_names_view[idx],
                         rw_view[r_idx],
@@ -3827,6 +4470,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
                         d_pm,
                         d_stop,
                         d_deadline,
+                        is_only_dest,
                     )
                 }
                 std.sync.Shared.release_atomic<u64>(move d_deadline)
@@ -3986,6 +4630,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move dt)
             },
         )
+        drain_pending_stale_retries(pool, dest_sinks.view_of(), pm)
         close_dest_sinks_borrow(dest_sinks.view_of())
 
         // H8: Start drain deadline AFTER discovery tasks and scrape workers stop so

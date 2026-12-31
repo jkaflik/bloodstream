@@ -20,6 +20,21 @@ pub struct RemoteWriteOutcome {
     pub retries: u64
 }
 
+/// Failure returned by `PreparedRemoteWrite.send_compressed_cancellable`, carrying
+/// the underlying `SinkError` and the number of retries performed before failing.
+@derive(Eq, Show)
+pub struct RemoteWriteError {
+    pub err: bs_core.SinkError
+    pub retries: u64
+}
+
+const PRWE_SLEEP_SLICE_NS: u64 = 100_000_000u64
+
+priv struct PrweAttemptErr {
+    err: bs_core.SinkError
+    retry_after_ms: Option<u64>
+}
+
 /// Pre-validated Prometheus Remote Write 2.0 HTTP exporter caching normalized
 /// destination metadata and retry backoff schedule.
 pub struct PreparedRemoteWrite {
@@ -150,7 +165,7 @@ pub fn PreparedRemoteWrite.new(
         && !std.text.eq_ignore_ascii_case(parsed.host, cfg.tls_config.server_name)
     {
         fail ConfigError {
-            msg: "remote_write `$eff_name`: tls_config.server_name override (`${cfg.tls_config.server_name}`) is not supported by Blood 0.0.25 http.ClientRequest",
+            msg: "remote_write `$eff_name`: tls_config.server_name override (`${cfg.tls_config.server_name}`) is not supported by Blood 0.0.28 http.ClientRequest",
         }
     }
 
@@ -225,8 +240,16 @@ priv fn prwe_request_error_is_retryable(kind: http.RequestError) -> bool {
         | http.RequestError.Downgrade { .. }
         | http.RequestError.BadRedirect { .. }
         | http.RequestError.TooManyRedirects { .. }
-        | http.RequestError.Tls { .. }
         | http.RequestError.Cancelled => false,
+        http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+            http.TlsErrorKind.Handshake | http.TlsErrorKind.Closed => true,
+            http.TlsErrorKind.Disabled
+            | http.TlsErrorKind.BadCert
+            | http.TlsErrorKind.UnknownCa
+            | http.TlsErrorKind.HostnameMismatch
+            | http.TlsErrorKind.Expired
+            | http.TlsErrorKind.Protocol => false,
+        },
         _ => true,
     }
 }
@@ -242,7 +265,16 @@ priv fn prwe_classify_request_error_msg(redacted: str, kind: http.RequestError) 
         http.RequestError.TooManyRedirects { .. } => "remote_write `$redacted`: too many redirects",
         http.RequestError.Connect { .. } => "remote_write `$redacted`: TCP connection failed",
         http.RequestError.Dns { .. } => "remote_write `$redacted`: DNS lookup failed",
-        http.RequestError.Tls { .. } => "remote_write `$redacted`: TLS handshake failed",
+        http.RequestError.Tls { kind: tls_kind, .. } => match tls_kind {
+            http.TlsErrorKind.Handshake => "remote_write `$redacted`: TLS handshake failed",
+            http.TlsErrorKind.Closed => "remote_write `$redacted`: TLS connection closed",
+            http.TlsErrorKind.Disabled => "remote_write `$redacted`: TLS support disabled",
+            http.TlsErrorKind.BadCert => "remote_write `$redacted`: TLS certificate invalid",
+            http.TlsErrorKind.UnknownCa => "remote_write `$redacted`: TLS certificate signed by unknown CA",
+            http.TlsErrorKind.HostnameMismatch => "remote_write `$redacted`: TLS certificate hostname mismatch",
+            http.TlsErrorKind.Expired => "remote_write `$redacted`: TLS certificate expired",
+            http.TlsErrorKind.Protocol => "remote_write `$redacted`: TLS protocol error",
+        },
         http.RequestError.Timeout { .. } => "remote_write `$redacted`: HTTP request timed out",
         http.RequestError.Cancelled => "remote_write `$redacted`: HTTP request cancelled",
         http.RequestError.Transport { .. } => "remote_write `$redacted`: HTTP transport error",
@@ -250,28 +282,68 @@ priv fn prwe_classify_request_error_msg(redacted: str, kind: http.RequestError) 
     }
 }
 
-priv fn prwe_classify_client_error(redacted: str, err: http.ClientError) -> bs_core.SinkError {
+priv fn prwe_parse_retry_after_ms(headers: http.ClientHeaders, max_ms: u64) -> Option<u64> {
+    let .Some(raw) = headers.get("Retry-After") else { return .None }
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let secs_opt: Option<u64> = try std.text.parse_u64(trimmed)
+    let .Some(secs) = secs_opt else { return .None }
+    if secs == 0u64 {
+        return .None
+    }
+    let ms: u64 = std.u64.saturating_mul(secs, 1_000u64)
+    if max_ms > 0u64 && ms > max_ms {
+        .Some(max_ms)
+    } else {
+        .Some(ms)
+    }
+}
+
+priv fn prwe_has_written_header(headers: http.ClientHeaders) -> bool {
+    headers.contains("X-Prometheus-Remote-Write-Samples-Written")
+        || headers.contains("X-Prometheus-Remote-Write-Histograms-Written")
+        || headers.contains("X-Prometheus-Remote-Write-Exemplars-Written")
+}
+
+priv fn prwe_classify_client_error(redacted: str, err: http.ClientError, retry_max_ms: u64) -> PrweAttemptErr {
     match err {
         http.ClientError.Request { kind, .. } => {
             let desc: str = prwe_classify_request_error_msg(redacted, kind)
-            if prwe_request_error_is_retryable(kind) {
+            let sink_err: bs_core.SinkError = if prwe_request_error_is_retryable(kind) {
                 bs_core.SinkError.retryable(0u16, desc)
             } else {
                 bs_core.SinkError.permanent(0u16, desc)
             }
+            PrweAttemptErr { err: sink_err, retry_after_ms: .None }
         },
-        http.ClientError.Response { status, body, kind, .. } => {
+        http.ClientError.Response { status, headers, body, kind, .. } => {
             let preview: str = prwe_body_preview(body.view_of())
             let msg: str = prwe_format_status_error(redacted, status, preview)
             match kind {
                 http.ResponseError.Status => {
                     if prwe_is_retryable_status(status) {
-                        bs_core.SinkError.retryable(status, msg)
+                        let ra: Option<u64> = if status == 429u16 || status == 503u16 {
+                            prwe_parse_retry_after_ms(headers, retry_max_ms)
+                        } else {
+                            .None
+                        }
+                        PrweAttemptErr {
+                            err: bs_core.SinkError.retryable(status, msg),
+                            retry_after_ms: ra,
+                        }
                     } else {
-                        bs_core.SinkError.permanent(status, msg)
+                        PrweAttemptErr {
+                            err: bs_core.SinkError.permanent(status, msg),
+                            retry_after_ms: .None,
+                        }
                     }
                 },
-                _ => bs_core.SinkError.permanent(status, msg),
+                _ => PrweAttemptErr {
+                    err: bs_core.SinkError.permanent(status, msg),
+                    retry_after_ms: .None,
+                },
             }
         },
     }
@@ -429,16 +501,29 @@ priv fn prwe_build_request(
 priv fn prwe_attempt_send(
     req: http.ClientRequest,
     redacted: str,
-) -> Result<(), bs_core.SinkError> needs { http.Client } {
+    retry_max_ms: u64,
+) -> Result<(), PrweAttemptErr> needs { http.Client } {
     let opened: http.OpenedResponse = try {
         http.Client.open(req)?
     } catch {
-        err => return Result.Err { error: prwe_classify_client_error(redacted, err) },
+        err => return Result.Err { error: prwe_classify_client_error(redacted, err, retry_max_ms) },
     }
-    let (status, _headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
         http.OpenedResponse.into_parts(move opened)
 
     if status >= 200u16 && status <= 299u16 {
+        if status != 202u16 && !prwe_has_written_header(headers) {
+            prwe_close_body_quiet(move handle)
+            return Result.Err {
+                error: PrweAttemptErr {
+                    err: bs_core.SinkError.permanent(
+                        415u16,
+                        "remote_write endpoint returned HTTP $status without PRW 2.0 X-Prometheus-Remote-Write-*-Written headers (likely PRW 1.0 receiver)",
+                    ),
+                    retry_after_ms: .None,
+                },
+            }
+        }
         prwe_close_body_quiet(move handle)
         return Result.Ok { value: () }
     }
@@ -448,21 +533,120 @@ priv fn prwe_attempt_send(
     let preview: str = prwe_body_preview(preview_bytes.view_of())
     let msg: str = prwe_format_status_error(redacted, status, preview)
     if prwe_is_retryable_status(status) {
-        Result.Err { error: bs_core.SinkError.retryable(status, msg) }
+        let ra: Option<u64> = if status == 429u16 || status == 503u16 {
+            prwe_parse_retry_after_ms(headers, retry_max_ms)
+        } else {
+            .None
+        }
+        Result.Err {
+            error: PrweAttemptErr {
+                err: bs_core.SinkError.retryable(status, msg),
+                retry_after_ms: ra,
+            },
+        }
     } else {
-        Result.Err { error: bs_core.SinkError.permanent(status, msg) }
+        Result.Err {
+            error: PrweAttemptErr {
+                err: bs_core.SinkError.permanent(status, msg),
+                retry_after_ms: .None,
+            },
+        }
     }
 }
 
-/// Sends a pre-compressed Snappy PRW 2.0 request payload using bounded
-/// exponential-backoff retries, fresh credential loading, and secret zeroization.
-pub fn PreparedRemoteWrite.send_compressed(
+priv fn prwe_release_bool_flag(move opt: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match move opt {
+        .Some(flag) => std.sync.Shared.release_atomic(move flag),
+        .None => {},
+    }
+}
+
+priv fn prwe_release_u64_flag(move opt: Option<std.sync.Shared<std.sync.Atomic<u64>>>) {
+    match move opt {
+        .Some(dl) => std.sync.Shared.release_atomic(move dl),
+        .None => {},
+    }
+}
+
+priv fn prwe_is_stopping(stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> bool {
+    match stop_flag {
+        .Some(flag) => std.sync.Shared.with(flag, |a| a.load(std.sync.Ordering.Acquire)),
+        .None => false,
+    }
+}
+
+priv fn prwe_drain_deadline(drain_deadline_ns: Option<std.sync.Shared<std.sync.Atomic<u64>>>) -> u64 {
+    match drain_deadline_ns {
+        .Some(dl) => std.sync.Shared.with(dl, |a| a.load(std.sync.Ordering.Acquire)),
+        .None => 0u64,
+    }
+}
+
+priv fn prwe_remaining_drain_ms(
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    drain_deadline_ns: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> Option<u64> needs { std.sys.Clock } {
+    if !prwe_is_stopping(stop_flag) {
+        return .None
+    }
+    let deadline: u64 = prwe_drain_deadline(drain_deadline_ns)
+    if deadline == 0u64 {
+        return .None
+    }
+    let now: u64 = std.sys.Clock.now()
+    if now >= deadline {
+        return .Some(0u64)
+    }
+    .Some((deadline - now) / 1_000_000u64)
+}
+
+priv fn prwe_sleep_interruptible(
+    wait_ns: u64,
+    stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    drain_deadline_ns: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> bool needs { std.sys.Clock } {
+    let slept: u64 = 0u64
+    while slept < wait_ns {
+        let slice: u64 = std.num.min<u64>(wait_ns - slept, PRWE_SLEEP_SLICE_NS)
+        if prwe_is_stopping(stop_flag) {
+            let deadline: u64 = prwe_drain_deadline(drain_deadline_ns)
+            if deadline > 0u64 {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline || (deadline - now) < 1_000_000u64 {
+                    return false
+                }
+                let rem: u64 = deadline - now
+                if slice > rem {
+                    slice = rem
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(slice))
+        slept = std.u64.saturating_add(slept, slice)
+        if prwe_is_stopping(stop_flag) {
+            let deadline: u64 = prwe_drain_deadline(drain_deadline_ns)
+            if deadline > 0u64 {
+                let now: u64 = std.sys.Clock.now()
+                if now >= deadline || (deadline - now) < 1_000_000u64 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn prwe_send_compressed_inner(
     p: PreparedRemoteWrite,
     rows: u64,
     payload: [u8],
     timeout_override_ms: u64,
     max_attempts_override: u64,
-) -> RemoteWriteOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { bs_core.SinkError } {
+    move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move drain_deadline_ns: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> RemoteWriteOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { RemoteWriteError } {
+    defer prwe_release_bool_flag(move stop_flag)
+    defer prwe_release_u64_flag(move drain_deadline_ns)
     if rows == 0u64 || payload.len() == 0u64 {
         return RemoteWriteOutcome {
             samples: 0u64
@@ -487,31 +671,114 @@ pub fn PreparedRemoteWrite.send_compressed(
         p.sched
     }
     let redacted: str = redact_url_for_display(p.cfg.url)
-    let req: http.ClientRequest = prwe_build_request(p, payload, effective_timeout)?
     let jitter_seed: u64 = std.sys.Clock.now() ^ std.u64.wrapping_mul(rows, 0x9e37_79b9_7f4a_7c15u64) ^ payload_len
-    let outcome: Result<u64, bs_core.SinkError> = schedule.retry_with(
-        sched,
-        jitter_seed,
-        |attempt: u64| -> Result<u64, bs_core.SinkError> {
-            match prwe_attempt_send(req, redacted) {
-                .Ok(()) => Result.Ok { value: attempt },
-                .Err(err) => Result.Err { error: err },
+    let driver: schedule.Driver = sched.start_at(std.sys.Clock.now())
+
+    let built_timeout: u64 = 0u64
+    let req_opt: Option<http.ClientRequest> = .None
+    let attempt_idx: u64 = 0u64
+
+    while true {
+        let attempt_timeout: u64 = effective_timeout
+        match prwe_remaining_drain_ms(stop_flag, drain_deadline_ns) {
+            .Some(rem_ms) => {
+                if rem_ms == 0u64 {
+                    fail RemoteWriteError {
+                        err: bs_core.SinkError.permanent(503u16, "shutdown drain deadline reached"),
+                        retries: attempt_idx,
+                    }
+                }
+                attempt_timeout = std.num.min<u64>(effective_timeout, rem_ms)
+            },
+            .None => {},
+        }
+
+        if req_opt is .None || attempt_timeout != built_timeout {
+            let built: http.ClientRequest = prwe_build_request(p, payload, attempt_timeout) catch {
+                err => fail RemoteWriteError { err: err, retries: attempt_idx },
             }
-        },
-        |err: bs_core.SinkError| -> bool {
-            err.kind == bs_core.SinkErrorKind.Retryable
-        },
-        |_err: bs_core.SinkError| -> Option<u64> {
-            Option.None
-        },
-    )
-    match outcome {
-        .Ok(attempt_idx) => RemoteWriteOutcome {
-            samples: rows
-            bytes_sent: payload_len
-            retries: attempt_idx
-        },
-        .Err(err) => fail err,
+            req_opt = .Some(built)
+            built_timeout = attempt_timeout
+        }
+
+        let .Some(req) = req_opt else {
+            fail RemoteWriteError {
+                err: bs_core.SinkError.permanent(0u16, "remote_write internal error: missing request"),
+                retries: attempt_idx,
+            }
+        }
+
+        match prwe_attempt_send(req, redacted, p.cfg.retry_max_ms) {
+            .Ok(()) => {
+                return RemoteWriteOutcome {
+                    samples: rows
+                    bytes_sent: payload_len
+                    retries: attempt_idx
+                }
+            },
+            .Err(aerr) => {
+                if aerr.err.kind != bs_core.SinkErrorKind.Retryable {
+                    fail RemoteWriteError { err: aerr.err, retries: attempt_idx }
+                }
+                let step: schedule.Step = driver.step(std.sys.Clock.now(), jitter_seed, .None)
+                match step {
+                    schedule.Step.Done => {
+                        fail RemoteWriteError { err: aerr.err, retries: attempt_idx }
+                    },
+                    schedule.Step.Continue { delay_ns, .. } => {
+                        let wait_ns: u64 = match aerr.retry_after_ms {
+                            .Some(ms) => std.u64.saturating_mul(ms, 1_000_000u64),
+                            .None => delay_ns,
+                        }
+                        if !prwe_sleep_interruptible(wait_ns, stop_flag, drain_deadline_ns) {
+                            fail RemoteWriteError {
+                                err: bs_core.SinkError.permanent(503u16, "shutdown drain deadline reached"),
+                                retries: attempt_idx,
+                            }
+                        }
+                        attempt_idx += 1u64
+                    },
+                }
+            },
+        }
+    }
+    fail RemoteWriteError {
+        err: bs_core.SinkError.permanent(0u16, "remote_write internal error: unreachable loop exit"),
+        retries: attempt_idx,
+    }
+}
+
+/// Sends a pre-compressed Snappy PRW 2.0 request payload using bounded, shutdown-cancellable
+/// exponential-backoff retries, fresh credential loading, and secret zeroization.
+pub fn PreparedRemoteWrite.send_compressed_cancellable(
+    p: PreparedRemoteWrite,
+    rows: u64,
+    payload: [u8],
+    move stop_flag: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    move drain_deadline_ns: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> RemoteWriteOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { RemoteWriteError } {
+    prwe_send_compressed_inner(p, rows, payload, 0u64, 0u64, move stop_flag, move drain_deadline_ns)?
+}
+
+/// Sends a pre-compressed Snappy PRW 2.0 request payload using bounded
+/// exponential-backoff retries, fresh credential loading, and secret zeroization.
+pub fn PreparedRemoteWrite.send_compressed(
+    p: PreparedRemoteWrite,
+    rows: u64,
+    payload: [u8],
+    timeout_override_ms: u64,
+    max_attempts_override: u64,
+) -> RemoteWriteOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { bs_core.SinkError } {
+    prwe_send_compressed_inner(
+        p,
+        rows,
+        payload,
+        timeout_override_ms,
+        max_attempts_override,
+        .None,
+        .None,
+    ) catch {
+        RemoteWriteError { err, .. } => fail err,
     }
 }
 
