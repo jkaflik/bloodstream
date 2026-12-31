@@ -853,6 +853,13 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
     dst.exemplars_count += src.exemplars_count
 }
 
+/// Returns an owned deep clone of `b` for multi-destination fan-out.
+pub fn MetricBatch.clone_batch(b: MetricBatch) -> MetricBatch {
+    let dst: MetricBatch = MetricBatch.new()
+    dst.append_from(b)
+    dst
+}
+
 /// Converts a legacy gauge-only `SampleBatch` into a `MetricBatch` (populating `gauges`).
 pub fn MetricBatch.from_sample_batch(src: SampleBatch) -> MetricBatch {
     let out: MetricBatch = MetricBatch.new()

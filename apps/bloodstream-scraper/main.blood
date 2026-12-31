@@ -8,6 +8,7 @@ namespace bloodstream_scraper
 pub enum SinkKind {
     ClickHouse
     Noop
+    None
 }
 
 /// Parsed CLI options for `bloodstream-scraper`.
@@ -37,6 +38,13 @@ pub struct EncodedTypedBatch {
     pub approx_bytes: u64
     pub encode_ns: u64
     pub compression: bs_clickhouse.Compression
+    pub payload: Vec<u8>
+}
+
+/// Pre-encoded, Snappy-compressed PRW 2.0 batch passed from a Remote Write destination
+/// batcher to its HTTP flush worker pool.
+pub struct EncodedRwBatch {
+    pub rows: u64
     pub payload: Vec<u8>
 }
 
@@ -160,8 +168,10 @@ priv fn parse_sink_kind(raw: str) -> SinkKind fails { bs_scrape.ConfigError } {
         SinkKind.ClickHouse
     } else if std.text.eq_ignore_ascii_case(raw, "noop") {
         SinkKind.Noop
+    } else if std.text.eq_ignore_ascii_case(raw, "none") {
+        SinkKind.None
     } else {
-        fail bs_scrape.ConfigError { msg: "invalid sink `$raw` (expected clickhouse or noop)" }
+        fail bs_scrape.ConfigError { msg: "invalid sink `$raw` (expected clickhouse, noop, or none)" }
     }
 }
 
@@ -432,6 +442,11 @@ pub fn validate_runtime_config(cfg: bs_scrape.ScraperConfig) fails { bs_scrape.C
             fail bs_scrape.ConfigError { msg: "clickhouse.url targets localhost while allow_private_ips is false; set clickhouse.allow_private_ips=true for local ClickHouse or configure a remote HTTPS endpoint" }
         }
     }
+    let rwi: u64 = 0u64
+    while rwi < cfg.remote_write.len() {
+        let _ = bs_scrape.PreparedRemoteWrite.new(cfg.remote_write[rwi], rwi)?
+        rwi += 1u64
+    }
 }
 
 /// Converts `bs_scrape.ScraperConfig` into `bs_pipeline.PipelineConfig`.
@@ -440,6 +455,7 @@ pub fn to_pipeline_config(cfg: bs_scrape.ScraperConfig) -> bs_pipeline.PipelineC
     let sink_name: str = match sink_kind {
         SinkKind.ClickHouse => "clickhouse",
         SinkKind.Noop => "noop",
+        SinkKind.None => "none",
     }
     bs_pipeline.PipelineConfig {
         sink_name: sink_name
@@ -589,11 +605,16 @@ pub fn preload_ca_bundles(targets: [bs_scrape.ScrapeTarget]) -> Vec<CaBundleEntr
     entries
 }
 
-/// Pre-loads unique PEM CA bundles referenced by jobs, `http_sd_configs`, and
-/// `kubernetes_sd_configs` (plus the in-cluster serviceaccount CA when used and present).
+/// Pre-loads unique PEM CA bundles referenced by sharding, `remote_write[]`, jobs,
+/// `http_sd_configs`, and `kubernetes_sd_configs` (plus the in-cluster serviceaccount CA when used and present).
 pub fn preload_ca_bundles_for_config(cfg: bs_scrape.ScraperConfig) -> Vec<CaBundleEntry> needs { std.sys.Fs } fails { bs_scrape.ConfigError } {
     let entries: Vec<CaBundleEntry> = []
     preload_single_ca_bundle(mut entries, cfg.sharding.tls_config.ca_file)?
+    let rwi: u64 = 0u64
+    while rwi < cfg.remote_write.len() {
+        preload_single_ca_bundle(mut entries, cfg.remote_write[rwi].tls_config.ca_file)?
+        rwi += 1u64
+    }
     let ji: u64 = 0u64
     while ji < cfg.scrape_configs.len() {
         let job: bs_scrape.ScrapeJobConfig = cfg.scrape_configs[ji]
@@ -851,7 +872,7 @@ pub fn encode_metric_table_item(
     let rows: u64 = batch.table_rows(kind)
     let approx: u64 = table_approx_bytes(batch, kind)
     match sink_kind {
-        SinkKind.Noop => EncodedTypedBatch {
+        SinkKind.Noop | SinkKind.None => EncodedTypedBatch {
             kind: kind
             rows: rows
             approx_bytes: approx
@@ -890,7 +911,7 @@ priv fn emit_table_kind(
     let item: EncodedTypedBatch = encode_metric_table_item(sink_kind, ch_cfg, kind, batch, mut scratch)
     let enc_ns: u64 = match sink_kind {
         SinkKind.ClickHouse => std.u64.saturating_sub(std.sys.Clock.now(), t_enc0),
-        SinkKind.Noop => 0u64,
+        SinkKind.Noop | SinkKind.None => 0u64,
     }
     let EncodedTypedBatch { kind: item_kind, rows, approx_bytes, compression, payload, .. } = move item
     let timed_item: EncodedTypedBatch = EncodedTypedBatch {
@@ -982,7 +1003,9 @@ pub fn run_encoded_batcher(
     let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
     let running: bool = true
     let last_trim_ns: u64 = std.sys.Clock.now()
-    pm.set_queue_size(ingest_ch.len().to_i64())
+    let init_q: i64 = ingest_ch.len().to_i64()
+    pm.set_queue_size(init_q)
+    pm.set_dest_queue_size(cfg.sink_name, init_q)
     while running {
         let now: u64 = std.sys.Clock.now()
         if acc.should_flush(now) {
@@ -1016,13 +1039,17 @@ pub fn run_encoded_batcher(
                 emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
-            pm.set_queue_size(ingest_ch.len().to_i64())
+            let cur_q: i64 = ingest_ch.len().to_i64()
+            pm.set_queue_size(cur_q)
+            pm.set_dest_queue_size(cfg.sink_name, cur_q)
         } else {
             let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
             if wait_ms == 0u64 {
                 emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(now, mut last_trim_ns)
-                pm.set_queue_size(ingest_ch.len().to_i64())
+                let cur_q: i64 = ingest_ch.len().to_i64()
+                pm.set_queue_size(cur_q)
+                pm.set_dest_queue_size(cfg.sink_name, cur_q)
             } else {
                 let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
                 let ready: bool = {
@@ -1052,7 +1079,9 @@ pub fn run_encoded_batcher(
                     emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                     maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
-                pm.set_queue_size(ingest_ch.len().to_i64())
+                let cur_q: i64 = ingest_ch.len().to_i64()
+                pm.set_queue_size(cur_q)
+                pm.set_dest_queue_size(cfg.sink_name, cur_q)
             }
         }
     }
@@ -1061,6 +1090,7 @@ pub fn run_encoded_batcher(
     }
     let _ = std.mem.trim_heap()
     pm.set_queue_size(0i64)
+    pm.set_dest_queue_size(cfg.sink_name, 0i64)
     flush_sink.close()
 }
 
@@ -1112,7 +1142,7 @@ pub fn run_flush_worker(
             .Ok(p) => Option.Some(p),
             .Err(_) => Option.None,
         },
-        SinkKind.Noop => Option.None,
+        SinkKind.Noop | SinkKind.None => Option.None,
     }
     while true {
         let next_batch: Result<EncodedTypedBatch, std.sync.ChannelClosed> = try {
@@ -1151,7 +1181,7 @@ pub fn run_flush_worker(
                 pm.inc_in_flight()
                 let t0: u64 = std.sys.Clock.now()
                 let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
-                    SinkKind.Noop => Result.Ok {
+                    SinkKind.Noop | SinkKind.None => Result.Ok {
                         value: bs_core.WriteStats {
                             samples: rows
                             bytes_sent: approx_bytes
@@ -1211,6 +1241,581 @@ priv fn build_ch_reactor_config(cfg: bs_scrape.ScraperConfig) -> http.ClientReac
         .with_max_idle_per_host(pool_cap)
         .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
         .with_max_conns_per_host(pool_cap)
+}
+
+priv fn build_rw_reactor_config(rw: bs_scrape.RemoteWriteDestConfig) -> http.ClientReactorConfig {
+    let allow_http: bool = rw.url.starts_with("http://")
+    let pool_cap: u64 = std.num.max<u64>(std.u64.saturating_mul(rw.workers, 2u64), 4u64)
+    http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(rw.allow_private_ips)
+        .with_max_idle_per_host(pool_cap)
+        .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
+        .with_max_conns_per_host(pool_cap)
+}
+
+priv fn clone_remote_write_config(rw: bs_scrape.RemoteWriteDestConfig) -> bs_scrape.RemoteWriteDestConfig {
+    let basic_auth: Option<bs_scrape.BasicAuthConfig> = match rw.basic_auth {
+        .Some(ba) => .Some(bs_scrape.BasicAuthConfig {
+            username: ba.username.clone()
+            password: ba.password.clone()
+            password_file: ba.password_file.clone()
+        }),
+        .None => .None,
+    }
+    let headers: Vec<(str, str)> = Vec.with_capacity(rw.headers.len())
+    let hi: u64 = 0u64
+    while hi < rw.headers.len() {
+        let (k, v): (str, str) = rw.headers[hi]
+        headers.push((k.clone(), v.clone()))
+        hi += 1u64
+    }
+    bs_scrape.RemoteWriteDestConfig {
+        name: rw.name.clone()
+        url: rw.url.clone()
+        timeout_ms: rw.timeout_ms
+        bearer_token: rw.bearer_token.clone()
+        bearer_token_file: rw.bearer_token_file.clone()
+        basic_auth: basic_auth
+        tls_config: bs_scrape.TlsClientConfig {
+            ca_file: rw.tls_config.ca_file.clone()
+            cert_file: rw.tls_config.cert_file.clone()
+            key_file: rw.tls_config.key_file.clone()
+            server_name: rw.tls_config.server_name.clone()
+            insecure_skip_verify: rw.tls_config.insecure_skip_verify
+        }
+        allow_private_ips: rw.allow_private_ips
+        headers: headers
+        queue_size: rw.queue_size
+        workers: rw.workers
+        batch_max_rows: rw.batch_max_rows
+        batch_max_bytes: rw.batch_max_bytes
+        batch_flush_ms: rw.batch_flush_ms
+        retry_max_attempts: rw.retry_max_attempts
+        retry_initial_ms: rw.retry_initial_ms
+        retry_max_ms: rw.retry_max_ms
+    }
+}
+
+priv fn share_dest_sinks(dests: [bs_pipeline.DestSink]) -> Vec<bs_pipeline.DestSink> {
+    let out: Vec<bs_pipeline.DestSink> = Vec.with_capacity(dests.len())
+    let i: u64 = 0u64
+    while i < dests.len() {
+        out.push(dests[i].share())
+        i += 1u64
+    }
+    out
+}
+
+priv fn release_dest_sinks(move dests: Vec<bs_pipeline.DestSink>) {
+    std.Vec.drain_with<bs_pipeline.DestSink>(
+        move dests,
+        |move d| {
+            let bs_pipeline.DestSink { name: _, sink } = move d
+            sink.release()
+        },
+    )
+}
+
+priv fn close_dest_sinks_borrow(dests: [bs_pipeline.DestSink]) {
+    let i: u64 = 0u64
+    while i < dests.len() {
+        dests[i].sink.close()
+        i += 1u64
+    }
+}
+
+priv fn close_dest_sinks(move dests: Vec<bs_pipeline.DestSink>) {
+    std.Vec.drain_with<bs_pipeline.DestSink>(
+        move dests,
+        |move d| {
+            d.close()
+        },
+    )
+}
+
+priv fn emit_rw_pending(
+    dest_name: str,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) {
+    let batch: bs_core.MetricBatch = acc.take()
+    if batch.is_empty() {
+        return
+    }
+    let rows: u64 = batch.total_rows()
+    let (payload, _stats): (Vec<u8>, bs_prw.PrwEncodeStats) = bs_prw.encode_snappy_v2(batch)
+    if payload.is_empty() {
+        pm.record_dest_dropped(dest_name, rows)
+        pm.record_dropped(rows)
+        return
+    }
+    let item: EncodedRwBatch = EncodedRwBatch {
+        rows: rows
+        payload: move payload
+    }
+    match flush_sink.send(move item) {
+        .Ok(_) => (),
+        .Err(err) => match move err {
+            .Full { item: back } | .Closed { item: back } => {
+                pm.record_dest_dropped(dest_name, back.rows)
+                pm.record_dropped(back.rows)
+            },
+        },
+    }
+}
+
+priv fn append_rw_received_batch(
+    dest_name: str,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    incoming: bs_core.MetricBatch,
+    received_at: u64,
+    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    mut last_trim_ns: u64,
+) -> bool {
+    if acc.would_exceed(incoming) {
+        emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+        maybe_periodic_trim(received_at, mut last_trim_ns)
+    }
+    acc.push(incoming, received_at)
+    acc.should_flush(received_at)
+}
+
+/// Drains one Remote Write destination's ingest channel, accumulates typed metric batches,
+/// encodes them as Snappy-compressed PRW 2.0 payloads, and forwards them to its flush pool.
+pub fn run_rw_encoded_batcher(
+    dest_name: str,
+    batch_max_rows: u64,
+    batch_max_bytes: u64,
+    batch_flush_ms: u64,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.tasks.Tasks, std.sys.Clock } {
+    let _ = std.tasks.Tasks.width()
+    let acc: bs_pipeline.MetricBatchAccumulator = bs_pipeline.MetricBatchAccumulator.new(
+        batch_max_rows,
+        batch_max_bytes,
+        batch_flush_ms,
+    )
+    let running: bool = true
+    let last_trim_ns: u64 = std.sys.Clock.now()
+    pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+    while running {
+        let now: u64 = std.sys.Clock.now()
+        if acc.should_flush(now) {
+            emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+            maybe_periodic_trim(now, mut last_trim_ns)
+        }
+        if acc.is_empty() {
+            let ready: bool = {
+                match (try ingest_ch.recv()) {
+                    .Ok(batch) => {
+                        let received_at: u64 = std.sys.Clock.now()
+                        append_rw_received_batch(
+                            dest_name,
+                            mut acc,
+                            batch,
+                            received_at,
+                            flush_sink,
+                            pm,
+                            mut last_trim_ns,
+                        )
+                    },
+                    .Err(_) => {
+                        running = false
+                        false
+                    },
+                }
+            }
+            if ready {
+                emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
+            }
+            pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+        } else {
+            let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
+            if wait_ms == 0u64 {
+                emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                maybe_periodic_trim(now, mut last_trim_ns)
+                pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+            } else {
+                let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+                let ready: bool = {
+                    match ingest_ch.recv_timeout(wait_ns) {
+                        .Ok(batch) => {
+                            let received_at: u64 = std.sys.Clock.now()
+                            append_rw_received_batch(
+                                dest_name,
+                                mut acc,
+                                batch,
+                                received_at,
+                                flush_sink,
+                                pm,
+                                mut last_trim_ns,
+                            )
+                        },
+                        .Err(std.sync.RecvTimeoutError.Timeout) => false,
+                        .Err(std.sync.RecvTimeoutError.Closed) => {
+                            running = false
+                            false
+                        },
+                    }
+                }
+                if ready {
+                    emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+                    maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
+                }
+                pm.set_dest_queue_size(dest_name, ingest_ch.len().to_i64())
+            }
+        }
+    }
+    if !acc.is_empty() {
+        emit_rw_pending(dest_name, mut acc, flush_sink, pm)
+    }
+    let _ = std.mem.trim_heap()
+    pm.set_dest_queue_size(dest_name, 0i64)
+    flush_sink.close()
+}
+
+/// Worker loop draining Snappy-compressed PRW 2.0 batches to one Remote Write 2.0 destination.
+///
+/// When `stop_flag` is set during graceful shutdown, retries are disabled and per-request
+/// timeouts are capped to the remaining `drain_deadline_ns` budget.
+pub fn run_rw_flush_worker(
+    dest_name: str,
+    rw_cfg: bs_scrape.RemoteWriteDestConfig,
+    dest_idx: u64,
+    flush_ch: std.sync.Channel<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let prepared: bs_scrape.PreparedRemoteWrite = match (try bs_scrape.PreparedRemoteWrite.new(rw_cfg, dest_idx)) {
+        .Ok(p) => p,
+        .Err(bs_scrape.ConfigError { msg }) => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: remote_write `$dest_name` init failed: $msg")
+            return
+        },
+    }
+    while true {
+        let next_batch: Result<EncodedRwBatch, std.sync.ChannelClosed> = try {
+            flush_ch.recv()?
+        }
+        match move next_batch {
+            .Err(_) => return,
+            .Ok(EncodedRwBatch { rows, payload }) => {
+                if rows == 0u64 || payload.is_empty() {
+                    continue
+                }
+                let raw_deadline: u64 = load_deadline_ns(drain_deadline_ns)
+                let stopping: bool = is_stopped(stop_flag) && raw_deadline > 0u64
+                let timeout_override_ms: u64 = 0u64
+                let max_attempts_override: u64 = 0u64
+                if stopping {
+                    let now_ns: u64 = std.sys.Clock.now()
+                    if now_ns >= raw_deadline {
+                        pm.record_dest_dropped(dest_name, rows)
+                        pm.record_dropped(rows)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$dest_name drain deadline reached; dropping remaining batch (rows=$rows)",
+                        )
+                        continue
+                    }
+                    let left_ms: u64 = (raw_deadline - now_ns) / 1_000_000u64
+                    if left_ms == 0u64 {
+                        pm.record_dest_dropped(dest_name, rows)
+                        pm.record_dropped(rows)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$dest_name drain deadline reached; dropping remaining batch (rows=$rows)",
+                        )
+                        continue
+                    }
+                    timeout_override_ms = std.num.min<u64>(rw_cfg.timeout_ms, left_ms)
+                    max_attempts_override = 1u64
+                }
+                pm.inc_in_flight()
+                let t0: u64 = std.sys.Clock.now()
+                let outcome: Result<bs_scrape.RemoteWriteOutcome, bs_core.SinkError> = try {
+                    prepared.send_compressed(
+                        rows,
+                        payload.view_of(),
+                        timeout_override_ms,
+                        max_attempts_override,
+                    )?
+                }
+                let elapsed_sec: f64 =
+                    std.u64.saturating_sub(std.sys.Clock.now(), t0).to_f64() / 1_000_000_000.0
+                pm.dec_in_flight()
+                match move outcome {
+                    .Ok(out) => {
+                        pm.record_dest_retry(dest_name, out.retries)
+                        pm.record_flush_ok(dest_name, out.samples, out.bytes_sent, elapsed_sec)
+                    },
+                    .Err(bs_core.SinkError { kind, status_code, msg }) => {
+                        pm.record_flush_err(dest_name, rows, elapsed_sec)
+                        let kind_str: str = match kind {
+                            .Retryable => "retryable",
+                            .Permanent => "permanent",
+                            .QueueFull => "queue_full",
+                            .Closed => "closed",
+                        }
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$dest_name flush failed ($kind_str, status=$status_code, rows=$rows): $msg",
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn run_primary_dest_with_client(
+    pipe_cfg: bs_pipeline.PipelineConfig,
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    flush_ch: std.sync.Channel<EncodedTypedBatch>,
+    flush_sink: std.sync.Sink<EncodedTypedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let worker_count: u64 = std.num.max<u64>(pipe_cfg.workers, 1u64)
+    let sink_name: str = pipe_cfg.sink_name.clone()
+    let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+        sink_name: pipe_cfg.sink_name.clone()
+        ..pipe_cfg
+    }
+    let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+
+    scope {
+        let batcher_task = fork {
+            run_encoded_batcher(batcher_cfg, sink_kind, ch_cfg, ingest_ch, flush_sink, batcher_pm)
+        }
+
+        let flush_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.with_capacity(worker_count)
+        let fw: u64 = 0u64
+        while fw < worker_count {
+            let t = fork {
+                let w_name: str = sink_name.clone()
+                let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                let w_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
+                    std.sync.Shared.share(drain_deadline_ns)
+                run_flush_worker(sink_kind, w_name, ch_cfg, flush_ch, w_pm, w_stop, w_deadline)
+                std.sync.Shared.release_atomic<u64>(move w_deadline)
+                std.sync.Shared.release_atomic<bool>(move w_stop)
+                w_pm.close()
+            }
+            flush_workers.push(move t)
+            fw += 1u64
+        }
+
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move flush_workers,
+            |move wt| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+            },
+        )
+    }
+
+    batcher_pm.close()
+}
+
+priv fn run_primary_destination(
+    pipe_cfg: bs_pipeline.PipelineConfig,
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    ch_reactor_cfg: http.ClientReactorConfig,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs {
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let flush_cap: u64 = std.num.max<u64>(pipe_cfg.queue_size, 1u64)
+    let flush_ch: std.sync.Channel<EncodedTypedBatch> =
+        std.sync.Channel.new<EncodedTypedBatch>(flush_cap)
+    let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(ch_reactor_cfg),
+    } {
+        run_primary_dest_with_client(
+            pipe_cfg,
+            sink_kind,
+            ch_cfg,
+            ingest_ch,
+            flush_ch,
+            flush_sink,
+            pm,
+            stop_flag,
+            drain_deadline_ns,
+        )
+    }
+
+    flush_sink.release()
+    std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+}
+
+priv fn run_rw_dest_with_client(
+    dest_name: str,
+    rw_cfg: bs_scrape.RemoteWriteDestConfig,
+    dest_idx: u64,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    flush_ch: std.sync.Channel<EncodedRwBatch>,
+    flush_sink: std.sync.Sink<EncodedRwBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let worker_count: u64 = std.num.max<u64>(rw_cfg.workers, 1u64)
+    let rw_holder: Vec<bs_scrape.RemoteWriteDestConfig> = [clone_remote_write_config(rw_cfg)]
+    let rw_view: [bs_scrape.RemoteWriteDestConfig] = rw_holder.view_of()
+    let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+    let b_name: str = dest_name.clone()
+    let b_max_rows: u64 = rw_cfg.batch_max_rows
+    let b_max_bytes: u64 = rw_cfg.batch_max_bytes
+    let b_flush_ms: u64 = rw_cfg.batch_flush_ms
+
+    scope {
+        let batcher_task = fork {
+            run_rw_encoded_batcher(
+                b_name,
+                b_max_rows,
+                b_max_bytes,
+                b_flush_ms,
+                ingest_ch,
+                flush_sink,
+                batcher_pm,
+            )
+        }
+
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(worker_count)
+        let wi: u64 = 0u64
+        while wi < worker_count {
+            let wt = fork {
+                let w_name: str = dest_name.clone()
+                let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                let w_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
+                    std.sync.Shared.share(drain_deadline_ns)
+                run_rw_flush_worker(w_name, rw_view[0u64], dest_idx, flush_ch, w_pm, w_stop, w_deadline)
+                std.sync.Shared.release_atomic<u64>(move w_deadline)
+                std.sync.Shared.release_atomic<bool>(move w_stop)
+                w_pm.close()
+            }
+            workers.push(move wt)
+            wi += 1u64
+        }
+
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move workers,
+            |move wt| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+            },
+        )
+    }
+
+    batcher_pm.close()
+}
+
+priv fn run_remote_write_destination(
+    dest_name: str,
+    rw_cfg: bs_scrape.RemoteWriteDestConfig,
+    dest_idx: u64,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ca_bundles: [CaBundleEntry],
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let flush_cap: u64 = std.num.max<u64>(std.u64.saturating_mul(rw_cfg.workers, 2u64), 1u64)
+    let flush_ch: std.sync.Channel<EncodedRwBatch> =
+        std.sync.Channel.new<EncodedRwBatch>(flush_cap)
+    let flush_sink: std.sync.Sink<EncodedRwBatch> = flush_ch.sink()
+    let rw_rc: http.ClientReactorConfig = build_rw_reactor_config(rw_cfg)
+
+    if !rw_cfg.tls_config.ca_file.is_empty() {
+        match find_ca_bundle(ca_bundles, rw_cfg.tls_config.ca_file) {
+            .Some(ca_pem) => {
+                provide {
+                    bs_scrape.CaFileTlsRoots(ca_pem),
+                    http.DnsLookup,
+                    http.Client.Reactor(rw_rc),
+                } {
+                    run_rw_dest_with_client(
+                        dest_name,
+                        rw_cfg,
+                        dest_idx,
+                        ingest_ch,
+                        flush_ch,
+                        flush_sink,
+                        pm,
+                        stop_flag,
+                        drain_deadline_ns,
+                    )
+                }
+            },
+            .None => {
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: remote_write `$dest_name` missing preloaded CA bundle `${rw_cfg.tls_config.ca_file}`",
+                )
+                flush_sink.close()
+            },
+        }
+    } else {
+        provide {
+            http.DnsLookup,
+            http.Client.Reactor(rw_rc),
+        } {
+            run_rw_dest_with_client(
+                dest_name,
+                rw_cfg,
+                dest_idx,
+                ingest_ch,
+                flush_ch,
+                flush_sink,
+                pm,
+                stop_flag,
+                drain_deadline_ns,
+            )
+        }
+    }
+
+    flush_sink.release()
+    std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
 }
 
 priv fn build_scrape_reactor_config(allow_private_ips: bool, pool_cap: u64) -> http.ClientReactorConfig {
@@ -1368,36 +1973,25 @@ priv fn submit_scraped_batch(
     target: bs_scrape.ScrapeTarget,
     move batch: bs_core.MetricBatch,
     sharding: bs_scrape.ShardingConfig,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     pm: bs_pipeline.PipelineMetrics,
 ) -> bool needs { std.sys.Stdio } {
     if batch.total_rows() == 0u64 {
         return true
     }
     let stamped: bs_core.MetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
-    let row_count: u64 = stamped.total_rows()
-    let submitted: Result<(), bs_core.SinkError> = try {
-        bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move stamped, pm)?
+    let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move stamped, pm)
+    if res.delivered_dests > 0u64 {
+        pm.record_request(200u16, res.rows)
+    } else {
+        pm.record_request(503u16, 0u64)
     }
-    match move submitted {
-        .Ok(()) => {
-            pm.record_request(200u16, row_count)
-            true
-        },
-        .Err(bs_core.SinkError { kind, status_code, msg }) => {
-            pm.record_request(status_code, 0u64)
-            let kind_str: str = match kind {
-                .QueueFull => "queue_full",
-                .Closed => "closed",
-                .Retryable => "retryable",
-                .Permanent => "permanent",
-            }
-            std.sys.Stdio.eprintln(
-                "bloodstream-scraper: dropped batch ($kind_str, rows=$row_count, job=${target.job_name}, instance=${target.instance}): $msg",
-            )
-            false
-        },
+    if res.dropped_dests > 0u64 {
+        std.sys.Stdio.eprintln(
+            "bloodstream-scraper: dropped batch on ${res.dropped_dests} destination(s) (rows=${res.rows}, job=${target.job_name}, instance=${target.instance})",
+        )
     }
+    res.delivered_dests > 0u64
 }
 
 priv fn submit_stale_batch(
@@ -1405,7 +1999,7 @@ priv fn submit_stale_batch(
     move batch: bs_core.MetricBatch,
     sharding: bs_scrape.ShardingConfig,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
     stale_markers: u64,
@@ -1413,47 +2007,66 @@ priv fn submit_stale_batch(
     if stale_markers > 0u64 {
         sm.record_stale_markers(job_name, stale_markers)
     }
-    if batch.total_rows() == 0u64 {
+    if batch.total_rows() == 0u64 || dests.is_empty() {
         return
     }
     let stamped: bs_core.MetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
     let row_count: u64 = stamped.total_rows()
-    stamped.freeze()
-    match ingest_sink.try_send(move stamped) {
-        .Ok(()) => {
-            pm.inc_queue_size()
-            pm.record_request(200u16, row_count)
-        },
-        .Err(err) => match move err {
-            .Full { item } => {
-                if pool.enqueue_stale_retry(move item) {
-                    std.sys.Stdio.eprintln(
-                        "bloodstream-scraper: queued stale batch for retry (queue_full, rows=$row_count, job=$job_name)",
-                    )
-                } else {
+    if dests.len() == 1u64 {
+        stamped.freeze()
+        match dests[0u64].sink.try_send(move stamped) {
+            .Ok(()) => {
+                pm.inc_queue_size()
+                pm.record_request(200u16, row_count)
+            },
+            .Err(err) => match move err {
+                .Full { item } => {
+                    if pool.enqueue_stale_retry(move item) {
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: queued stale batch for retry (queue_full, rows=$row_count, job=$job_name)",
+                        )
+                    } else {
+                        pm.record_dest_dropped(dests[0u64].name, row_count)
+                        pm.record_dropped(row_count)
+                        pm.record_request(503u16, 0u64)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: dropped stale batch (retry_queue_full, rows=$row_count, job=$job_name)",
+                        )
+                    }
+                },
+                .Closed { .. } => {
+                    pm.record_dest_dropped(dests[0u64].name, row_count)
                     pm.record_dropped(row_count)
                     pm.record_request(503u16, 0u64)
                     std.sys.Stdio.eprintln(
-                        "bloodstream-scraper: dropped stale batch (retry_queue_full, rows=$row_count, job=$job_name)",
+                        "bloodstream-scraper: dropped stale batch (closed, rows=$row_count, job=$job_name)",
                     )
-                }
+                },
             },
-            .Closed { .. } => {
-                pm.record_dropped(row_count)
-                pm.record_request(503u16, 0u64)
-                std.sys.Stdio.eprintln(
-                    "bloodstream-scraper: dropped stale batch (closed, rows=$row_count, job=$job_name)",
-                )
-            },
-        },
+        }
+        return
+    }
+    let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move stamped, pm)
+    if res.delivered_dests > 0u64 {
+        pm.record_request(200u16, res.rows)
+    } else {
+        pm.record_request(503u16, 0u64)
+    }
+    if res.dropped_dests > 0u64 {
+        std.sys.Stdio.eprintln(
+            "bloodstream-scraper: dropped stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows}, job=$job_name)",
+        )
     }
 }
 
 priv fn drain_pending_stale_retries(
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.sys.Stdio } {
+    if dests.is_empty() {
+        return
+    }
     while true {
         let next_opt: Option<bs_core.MetricBatch> = pool.pop_stale_retry()
         let .Some(batch) = next_opt else {
@@ -1463,26 +2076,41 @@ priv fn drain_pending_stale_retries(
         if row_count == 0u64 {
             continue
         }
-        batch.freeze()
-        match ingest_sink.try_send(move batch) {
-            .Ok(()) => {
-                pm.inc_queue_size()
-                pm.record_request(200u16, row_count)
-            },
-            .Err(err) => match move err {
-                .Full { item } => {
-                    let _ = pool.enqueue_stale_retry(move item)
-                    return
+        if dests.len() == 1u64 {
+            batch.freeze()
+            match dests[0u64].sink.try_send(move batch) {
+                .Ok(()) => {
+                    pm.inc_queue_size()
+                    pm.record_request(200u16, row_count)
                 },
-                .Closed { .. } => {
-                    pm.record_dropped(row_count)
-                    pm.record_request(503u16, 0u64)
-                    std.sys.Stdio.eprintln(
-                        "bloodstream-scraper: dropped queued stale batch (closed, rows=$row_count)",
-                    )
-                    return
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        let _ = pool.enqueue_stale_retry(move item)
+                        return
+                    },
+                    .Closed { .. } => {
+                        pm.record_dest_dropped(dests[0u64].name, row_count)
+                        pm.record_dropped(row_count)
+                        pm.record_request(503u16, 0u64)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: dropped queued stale batch (closed, rows=$row_count)",
+                        )
+                        return
+                    },
                 },
-            },
+            }
+        } else {
+            let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move batch, pm)
+            if res.delivered_dests > 0u64 {
+                pm.record_request(200u16, res.rows)
+            } else {
+                pm.record_request(503u16, 0u64)
+            }
+            if res.dropped_dests > 0u64 {
+                std.sys.Stdio.eprintln(
+                    "bloodstream-scraper: dropped queued stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows})",
+                )
+            }
         }
     }
 }
@@ -1495,7 +2123,7 @@ priv fn run_scrape_worker(
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     job_ch: std.sync.Channel<bs_scrape.DispatchedScrape>,
     done_sink: std.sync.Sink<u64>,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     pool: SharedPool,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
@@ -1540,7 +2168,7 @@ priv fn run_scrape_worker(
                     )
                     if removed_stale is .Some(stale_batch) {
                         let stale_rows: u64 = stale_batch.total_rows()
-                        submit_stale_batch(target.job_name, move stale_batch, sharding, pool, ingest_sink, sm, pm, stale_rows)
+                        submit_stale_batch(target.job_name, move stale_batch, sharding, pool, dests, sm, pm, stale_rows)
                     }
                     let _ = done_sink.try_send(target_id)
                     continue
@@ -1582,7 +2210,7 @@ priv fn run_scrape_worker(
                     msg
                 }
 
-                let submitted_ok: bool = submit_scraped_batch(target, move outcome.batch, sharding, ingest_sink, pm)
+                let submitted_ok: bool = submit_scraped_batch(target, move outcome.batch, sharding, dests, pm)
                 if !submitted_ok {
                     state.rearm_last_stale()
                 }
@@ -1600,7 +2228,7 @@ priv fn run_scrape_worker(
                 )
                 if removed_stale is .Some(stale_batch) {
                     let stale_rows: u64 = stale_batch.total_rows()
-                    submit_stale_batch(target.job_name, move stale_batch, sharding, pool, ingest_sink, sm, pm, stale_rows)
+                    submit_stale_batch(target.job_name, move stale_batch, sharding, pool, dests, sm, pm, stale_rows)
                 }
                 let _ = done_sink.try_send(target_id)
             },
@@ -1635,7 +2263,7 @@ priv fn return_unsent_scrape(
     move item: bs_scrape.DispatchedScrape,
     sharding: bs_scrape.ShardingConfig,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
     reason: str,
@@ -1653,7 +2281,7 @@ priv fn return_unsent_scrape(
     )
     if removed_stale is .Some(stale_batch) {
         let stale_rows: u64 = stale_batch.total_rows()
-        submit_stale_batch(target.job_name, move stale_batch, sharding, pool, ingest_sink, sm, pm, stale_rows)
+        submit_stale_batch(target.job_name, move stale_batch, sharding, pool, dests, sm, pm, stale_rows)
     }
 }
 
@@ -1663,7 +2291,7 @@ priv fn run_scheduler(
     sharding: bs_scrape.ShardingConfig,
     max_concurrent: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     pool: SharedPool,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
@@ -1715,7 +2343,7 @@ priv fn run_scheduler(
                 let t = fork {
                     let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
                     let w_done_sink: std.sync.Sink<u64> = done_sink.share()
-                    let w_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
+                    let w_dests: Vec<bs_pipeline.DestSink> = share_dest_sinks(dests)
                     let w_pool: SharedPool = pool.share()
                     let w_sm: bs_scrape.ScraperMetrics = sm.share()
                     let w_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -1727,14 +2355,14 @@ priv fn run_scheduler(
                         w_stop,
                         job_ch,
                         w_done_sink,
-                        w_ingest_sink,
+                        w_dests.view_of(),
                         w_pool,
                         w_sm,
                         w_pm,
                     )
                     std.sync.Shared.release_atomic<bool>(move w_stop)
                     w_done_sink.release()
-                    w_ingest_sink.release()
+                    release_dest_sinks(move w_dests)
                     w_pool.close()
                     w_sm.close()
                     w_pm.close()
@@ -1751,31 +2379,34 @@ priv fn run_scheduler(
                     break
                 }
                 // H5: Retry any dropped removal staleness batches before dispatching new scrapes.
-                drain_pending_stale_retries(pool, ingest_sink, pm)
+                drain_pending_stale_retries(pool, dests, pm)
                 let now_ns: u64 = std.sys.Clock.now()
                 let due: Vec<bs_scrape.DispatchedScrape> = pool.dispatch_due(now_ns)
                 let closed_early: bool = false
-                std.Vec.drain_with<bs_scrape.DispatchedScrape>(
-                    move due,
-                    |move item| {
-                        if closed_early {
-                            return_unsent_scrape(move item, sharding, pool, ingest_sink, sm, pm, "scheduler shutting down")
-                            return
-                        }
-                        match job_sink.send(move item) {
-                            .Ok(_) => (),
-                            .Err(err) => match move err {
-                                .Full { item: back } => {
-                                    return_unsent_scrape(move back, sharding, pool, ingest_sink, sm, pm, "worker channel full")
-                                },
-                                .Closed { item: back } => {
-                                    return_unsent_scrape(move back, sharding, pool, ingest_sink, sm, pm, "worker channel closed")
-                                    closed_early = true
-                                },
-                            },
-                        }
-                    },
-                )
+                while !due.is_empty() {
+                    let next_due: Result<bs_scrape.DispatchedScrape, NotFound> = try { due.pop()? }
+                    match move next_due {
+                        .Err(_) => break,
+                        .Ok(item) => {
+                            if closed_early {
+                                return_unsent_scrape(move item, sharding, pool, dests, sm, pm, "scheduler shutting down")
+                            } else {
+                                match job_sink.send(move item) {
+                                    .Ok(_) => (),
+                                    .Err(err) => match move err {
+                                        .Full { item: back } => {
+                                            return_unsent_scrape(move back, sharding, pool, dests, sm, pm, "worker channel full")
+                                        },
+                                        .Closed { item: back } => {
+                                            return_unsent_scrape(move back, sharding, pool, dests, sm, pm, "worker channel closed")
+                                            closed_early = true
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    }
+                }
                 if closed_early {
                     break
                 }
@@ -1806,7 +2437,7 @@ priv fn run_scheduler(
                     let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
                 },
             )
-            drain_pending_stale_retries(pool, ingest_sink, pm)
+            drain_pending_stale_retries(pool, dests, pm)
         }
 
         job_sink.release()
@@ -1906,7 +2537,7 @@ priv fn apply_source_groups_at(
     sharding: bs_scrape.ShardingConfig,
     now_ns: u64,
     wall_ns: i64,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
     mut errs: Vec<str>,
@@ -1946,38 +2577,55 @@ priv fn apply_source_groups_at(
     if rec.stale_markers > 0u64 {
         sm.record_stale_markers(job.job_name, rec.stale_markers)
     }
-    if rec.stale_batch.total_rows() > 0u64 {
+    if rec.stale_batch.total_rows() > 0u64 && !dests.is_empty() {
         let stamped_stale: bs_core.MetricBatch =
             bs_scrape.apply_external_labels_to_batch(move rec.stale_batch, sharding)
         let stale_rows: u64 = stamped_stale.total_rows()
-        stamped_stale.freeze()
-        match ingest_sink.try_send(move stamped_stale) {
-            .Ok(()) => {
-                pm.inc_queue_size()
-                pm.record_request(200u16, stale_rows)
-            },
-            .Err(err) => match move err {
-                .Full { item } => {
-                    if pool.enqueue_stale_retry(move item) {
-                        errs.push(
-                            "queued stale batch for retry (queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
-                        )
-                    } else {
+        if dests.len() == 1u64 {
+            stamped_stale.freeze()
+            match dests[0u64].sink.try_send(move stamped_stale) {
+                .Ok(()) => {
+                    pm.inc_queue_size()
+                    pm.record_request(200u16, stale_rows)
+                },
+                .Err(err) => match move err {
+                    .Full { item } => {
+                        if pool.enqueue_stale_retry(move item) {
+                            errs.push(
+                                "queued stale batch for retry (queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                            )
+                        } else {
+                            pm.record_dest_dropped(dests[0u64].name, stale_rows)
+                            pm.record_dropped(stale_rows)
+                            pm.record_request(503u16, 0u64)
+                            errs.push(
+                                "dropped stale batch (retry_queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                            )
+                        }
+                    },
+                    .Closed { .. } => {
+                        pm.record_dest_dropped(dests[0u64].name, stale_rows)
                         pm.record_dropped(stale_rows)
                         pm.record_request(503u16, 0u64)
                         errs.push(
-                            "dropped stale batch (retry_queue_full, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
+                            "dropped stale batch (closed, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
                         )
-                    }
+                    },
                 },
-                .Closed { .. } => {
-                    pm.record_dropped(stale_rows)
-                    pm.record_request(503u16, 0u64)
-                    errs.push(
-                        "dropped stale batch (closed, rows=$stale_rows, job=${job.job_name}, source=$source_key)",
-                    )
-                },
-            },
+            }
+        } else {
+            let res: bs_pipeline.FanOutResult =
+                bs_pipeline.fanout_metric_batch(dests, move stamped_stale, pm)
+            if res.delivered_dests > 0u64 {
+                pm.record_request(200u16, res.rows)
+            } else {
+                pm.record_request(503u16, 0u64)
+            }
+            if res.dropped_dests > 0u64 {
+                errs.push(
+                    "dropped stale batch on ${res.dropped_dests} destination(s) (rows=${res.rows}, job=${job.job_name}, source=$source_key)",
+                )
+            }
         }
     }
     true
@@ -1991,7 +2639,7 @@ priv fn apply_discovery_update(
     groups: [bs_scrape.DiscoveredGroup],
     relabel_set: bs_scrape.CompiledRelabelSet,
     sharding: bs_scrape.ShardingConfig,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) -> bool needs { std.sys.Clock, std.sys.Stdio } {
@@ -2008,7 +2656,7 @@ priv fn apply_discovery_update(
         sharding,
         now_ns,
         wall_ns,
-        ingest_sink,
+        dests,
         sm,
         pm,
         mut errs,
@@ -2038,7 +2686,7 @@ priv fn run_file_sd_loop(
     move initial_caches: Vec<bs_scrape.FileSdCache>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -2094,7 +2742,7 @@ priv fn run_file_sd_loop(
                         res.groups.view_of(),
                         target_relabels[st.job_idx],
                         sharding,
-                        ingest_sink,
+                        dests,
                         sm,
                         pm,
                     )
@@ -2207,7 +2855,7 @@ priv fn run_http_sd_task(
     ca_bundles: [CaBundleEntry],
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs {
@@ -2273,7 +2921,7 @@ priv fn run_http_sd_task(
                         res.groups.view_of(),
                         relabel_set,
                         sharding,
-                        ingest_sink,
+                        dests,
                         sm,
                         pm,
                     )
@@ -2428,7 +3076,7 @@ priv fn run_target_allocator_task(
     ca_bundles: [CaBundleEntry],
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs {
@@ -2482,7 +3130,7 @@ priv fn run_target_allocator_task(
                         res.groups.view_of(),
                         relabel_set,
                         sharding,
-                        ingest_sink,
+                        dests,
                         sm,
                         pm,
                     )
@@ -2517,7 +3165,7 @@ priv fn run_k8s_list_watch_inner(
     sharding: bs_scrape.ShardingConfig,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
@@ -2580,7 +3228,7 @@ priv fn run_k8s_list_watch_inner(
                     snap.view_of(),
                     relabel_set,
                     sharding,
-                    ingest_sink,
+                    dests,
                     sm,
                     pm,
                 )
@@ -2627,7 +3275,7 @@ priv fn run_k8s_list_watch_inner(
                             sharding,
                             cb_now_ns,
                             cb_wall_ns,
-                            ingest_sink,
+                            dests,
                             sm,
                             pm,
                             mut pending_errs,
@@ -2696,7 +3344,7 @@ priv fn run_k8s_sd_task(
     ca_bundles: [CaBundleEntry],
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pool: SharedPool,
-    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    dests: [bs_pipeline.DestSink],
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
 ) needs {
@@ -2767,7 +3415,7 @@ priv fn run_k8s_sd_task(
                             sharding,
                             stop_flag,
                             pool,
-                            ingest_sink,
+                            dests,
                             sm,
                             pm,
                         )
@@ -2798,7 +3446,7 @@ priv fn run_k8s_sd_task(
                 sharding,
                 stop_flag,
                 pool,
-                ingest_sink,
+                dests,
                 sm,
                 pm,
             )
@@ -2866,15 +3514,6 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         },
     }
 
-    let ch_cfg: bs_clickhouse.ClickHouseConfig = try {
-        to_clickhouse_config(cfg)?
-    } catch {
-        bs_scrape.ConfigError { msg } => {
-            std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
-            return 2u8
-        },
-    }
-
     let sink_kind: SinkKind = try {
         parse_sink_kind(cfg.sink)?
     } catch {
@@ -2882,6 +3521,19 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
             std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
             return 2u8
         },
+    }
+
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = if sink_kind == SinkKind.ClickHouse {
+        try {
+            to_clickhouse_config(cfg)?
+        } catch {
+            bs_scrape.ConfigError { msg } => {
+                std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
+                return 2u8
+            },
+        }
+    } else {
+        bs_clickhouse.ClickHouseConfig.default()
     }
 
     let start_now_ns: u64 = std.sys.Clock.now()
@@ -3047,280 +3699,319 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
 
     let ch_reactor_cfg: http.ClientReactorConfig = build_ch_reactor_config(cfg)
     let target_count: u64 = mgr.active_target_count()
+    let has_primary: bool = sink_kind != SinkKind.None
+    let rw_count: u64 = cfg.remote_write.len()
+    let dest_count: u64 = (if has_primary { 1u64 } else { 0u64 }) + rw_count
+    let primary_q_cap: u64 = if has_primary {
+        pipe_cfg.queue_size
+    } else if rw_count > 0u64 {
+        cfg.remote_write[0u64].queue_size
+    } else {
+        1u64
+    }
 
     let handler_sharding: ShardingSummary = ShardingSummary.from_config(cfg.sharding)
     std.sys.Stdio.eprintln(
-        "bloodstream-scraper: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} sharding=${cfg.sharding.mode.as_str()} shard=${cfg.sharding.shard_id}/${cfg.sharding.total_shards} targets=$target_count scrape_workers=$worker_count flush_workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size}",
+        "bloodstream-scraper: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} remote_write=$rw_count dests=$dest_count sharding=${cfg.sharding.mode.as_str()} shard=${cfg.sharding.shard_id}/${cfg.sharding.total_shards} targets=$target_count scrape_workers=$worker_count flush_workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size}",
     )
 
     let exit_code: u8 = 0u8
-    provide {
-        http.DnsLookup,
-        http.Client.Reactor(ch_reactor_cfg),
-    } {
-        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> =
-            std.sync.Channel.new<bs_core.MetricBatch>(pipe_cfg.queue_size)
-        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+    let dest_chs: Vec<std.sync.Channel<bs_core.MetricBatch>> = Vec.with_capacity(dest_count)
+    let dest_names: Vec<str> = Vec.with_capacity(dest_count)
+    if has_primary {
+        dest_chs.push(std.sync.Channel.new<bs_core.MetricBatch>(pipe_cfg.queue_size))
+        dest_names.push(pipe_cfg.sink_name.clone())
+    }
+    let rwi: u64 = 0u64
+    while rwi < rw_count {
+        let rw: bs_scrape.RemoteWriteDestConfig = cfg.remote_write[rwi]
+        dest_chs.push(std.sync.Channel.new<bs_core.MetricBatch>(rw.queue_size))
+        dest_names.push(rw.effective_name(rwi))
+        rwi += 1u64
+    }
 
-        let flush_ch: std.sync.Channel<EncodedTypedBatch> =
-            std.sync.Channel.new<EncodedTypedBatch>(pipe_cfg.queue_size)
-        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+    let dest_sinks: Vec<bs_pipeline.DestSink> = Vec.with_capacity(dest_count)
+    let dsi: u64 = 0u64
+    while dsi < dest_count {
+        dest_sinks.push(bs_pipeline.DestSink {
+            name: dest_names[dsi].clone()
+            sink: dest_chs[dsi].sink()
+        })
+        dsi += 1u64
+    }
 
-        let file_sd_caches_ch: std.sync.Channel<Vec<bs_scrape.FileSdCache>> =
-            std.sync.Channel.new<Vec<bs_scrape.FileSdCache>>(1u64)
-        let file_sd_caches_sink: std.sync.Sink<Vec<bs_scrape.FileSdCache>> =
-            file_sd_caches_ch.sink()
-        let _ = file_sd_caches_sink.try_send(move file_sd_caches)
-        file_sd_caches_sink.close()
+    let file_sd_caches_ch: std.sync.Channel<Vec<bs_scrape.FileSdCache>> =
+        std.sync.Channel.new<Vec<bs_scrape.FileSdCache>>(1u64)
+    let file_sd_caches_sink: std.sync.Sink<Vec<bs_scrape.FileSdCache>> =
+        file_sd_caches_ch.sink()
+    let _ = file_sd_caches_sink.try_send(move file_sd_caches)
+    file_sd_caches_sink.close()
 
-        let pool: SharedPool = SharedPool.new(move mgr)
-        let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
-        sm.set_targets_active(target_count)
-        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(pipe_cfg.queue_size)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    sm.set_targets_active(target_count)
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(primary_q_cap)
 
-        let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
-        let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
-        let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
 
-        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
-        let handler_pool: SharedPool = pool.share()
-        let handler_sm: bs_scrape.ScraperMetrics = sm.share()
-        let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
-        let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
+    let handler_pool: SharedPool = pool.share()
+    let handler_sm: bs_scrape.ScraperMetrics = sm.share()
+    let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
+    let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
 
-        let sched_pool: SharedPool = pool.share()
-        let sched_sm: bs_scrape.ScraperMetrics = sm.share()
-        let sched_pm: bs_pipeline.PipelineMetrics = pm.share()
-        let sched_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
-        let sched_stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+    let sched_pool: SharedPool = pool.share()
+    let sched_sm: bs_scrape.ScraperMetrics = sm.share()
+    let sched_pm: bs_pipeline.PipelineMetrics = pm.share()
+    let sched_dests: Vec<bs_pipeline.DestSink> = share_dest_sinks(dest_sinks.view_of())
+    let sched_stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
 
-        let jobs_view: [bs_scrape.ScrapeJobConfig] = cfg.scrape_configs.view_of()
-        let ca_view: [CaBundleEntry] = ca_bundles.view_of()
-        let sharding_holder: Vec<bs_scrape.ShardingConfig> = [clone_sharding_config(cfg.sharding)]
-        let sharding_view: [bs_scrape.ShardingConfig] = sharding_holder.view_of()
+    let jobs_view: [bs_scrape.ScrapeJobConfig] = cfg.scrape_configs.view_of()
+    let rw_view: [bs_scrape.RemoteWriteDestConfig] = cfg.remote_write.view_of()
+    let dest_ch_view: [std.sync.Channel<bs_core.MetricBatch>] = dest_chs.view_of()
+    let dest_names_view: [str] = dest_names.view_of()
+    let ca_view: [CaBundleEntry] = ca_bundles.view_of()
+    let sharding_holder: Vec<bs_scrape.ShardingConfig> = [clone_sharding_config(cfg.sharding)]
+    let sharding_view: [bs_scrape.ShardingConfig] = sharding_holder.view_of()
+    let primary_pipe_holder: Vec<bs_pipeline.PipelineConfig> = [pipe_cfg]
+    let primary_pipe_view: [bs_pipeline.PipelineConfig] = primary_pipe_holder.view_of()
 
-        let sink_name: str = pipe_cfg.sink_name.clone()
-        let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
-            sink_name: pipe_cfg.sink_name.clone()
-            ..pipe_cfg
+    scope {
+        let dest_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.with_capacity(dest_count)
+        let di: u64 = 0u64
+        while di < dest_count {
+            let idx: u64 = di
+            let dt = fork {
+                let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                let d_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
+                    std.sync.Shared.share(drain_deadline_ns)
+                if has_primary && idx == 0u64 {
+                    run_primary_destination(
+                        primary_pipe_view[0u64],
+                        sink_kind,
+                        ch_cfg,
+                        ch_reactor_cfg,
+                        dest_ch_view[idx],
+                        d_pm,
+                        d_stop,
+                        d_deadline,
+                    )
+                } else {
+                    let r_idx: u64 = if has_primary { idx - 1u64 } else { idx }
+                    run_remote_write_destination(
+                        dest_names_view[idx],
+                        rw_view[r_idx],
+                        r_idx,
+                        dest_ch_view[idx],
+                        ca_view,
+                        d_pm,
+                        d_stop,
+                        d_deadline,
+                    )
+                }
+                std.sync.Shared.release_atomic<u64>(move d_deadline)
+                std.sync.Shared.release_atomic<bool>(move d_stop)
+                d_pm.close()
+            }
+            dest_tasks.push(move dt)
+            di += 1u64
         }
 
-        scope {
-            let batcher_task = fork {
-                run_encoded_batcher(batcher_cfg, sink_kind, ch_cfg, ingest_ch, flush_sink, batcher_pm)
-            }
+        let sched_task = fork {
+            run_scheduler(
+                jobs_view,
+                ca_view,
+                sharding_view[0u64],
+                cfg.max_concurrent_scrapes,
+                sched_stop_flag,
+                sched_dests.view_of(),
+                sched_pool,
+                sched_sm,
+                sched_pm,
+            )
+        }
 
-            let flush_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
-                Vec.with_capacity(pipe_cfg.workers)
-            let fw: u64 = 0u64
-            while fw < pipe_cfg.workers {
-                let t = fork {
-                    let w_pm: bs_pipeline.PipelineMetrics = pm.share()
-                    let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
-                    let w_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
-                        std.sync.Shared.share(drain_deadline_ns)
-                    run_flush_worker(sink_kind, sink_name, ch_cfg, flush_ch, w_pm, w_stop, w_deadline)
-                    std.sync.Shared.release_atomic<u64>(move w_deadline)
-                    std.sync.Shared.release_atomic<bool>(move w_stop)
-                    w_pm.close()
+        let discovery_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        if !file_sd_states.is_empty() {
+            let dt = fork {
+                let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                let d_pool: SharedPool = pool.share()
+                let fsd_dests: Vec<bs_pipeline.DestSink> = share_dest_sinks(dest_sinks.view_of())
+                let d_sm: bs_scrape.ScraperMetrics = sm.share()
+                let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                let initial_caches: Vec<bs_scrape.FileSdCache> = match (try file_sd_caches_ch.recv()) {
+                    .Ok(c) => move c,
+                    .Err(_) => [],
                 }
-                flush_workers.push(move t)
-                fw += 1u64
-            }
-
-            let sched_task = fork {
-                run_scheduler(
+                run_file_sd_loop(
                     jobs_view,
-                    ca_view,
                     sharding_view[0u64],
-                    cfg.max_concurrent_scrapes,
-                    sched_stop_flag,
-                    sched_ingest_sink,
-                    sched_pool,
-                    sched_sm,
-                    sched_pm,
+                    file_sd_states.view_of(),
+                    move initial_caches,
+                    d_stop,
+                    d_pool,
+                    fsd_dests.view_of(),
+                    d_sm,
+                    d_pm,
                 )
+                std.sync.Shared.release_atomic<bool>(move d_stop)
+                d_pool.close()
+                release_dest_sinks(move fsd_dests)
+                d_sm.close()
+                d_pm.close()
             }
+            discovery_tasks.push(move dt)
+        }
 
-            let discovery_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            if !file_sd_states.is_empty() {
-                let dt = fork {
-                    let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
-                    let d_pool: SharedPool = pool.share()
-                    let d_ingest: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
-                    let d_sm: bs_scrape.ScraperMetrics = sm.share()
-                    let d_pm: bs_pipeline.PipelineMetrics = pm.share()
-                    let initial_caches: Vec<bs_scrape.FileSdCache> = match (try file_sd_caches_ch.recv()) {
-                        .Ok(c) => move c,
-                        .Err(_) => [],
-                    }
-                    run_file_sd_loop(
-                        jobs_view,
+        // M10 + M4: Spawn one independent task per HTTP SD endpoint, K8s watch, or Target Allocator job.
+        let http_states_view: [HttpSdPollState] = http_sd_states.view_of()
+        let k8s_specs_view: [K8sSdTaskSpec] = k8s_sd_specs.view_of()
+        let http_count: u64 = http_states_view.len()
+        let k8s_count: u64 = k8s_specs_view.len()
+        let ta_count: u64 = if use_target_allocator { jobs_view.len() } else { 0u64 }
+        let total_disp: u64 = http_count + k8s_count + ta_count
+        let disp_i: u64 = 0u64
+        while disp_i < total_disp {
+            let idx: u64 = disp_i
+            let dt = fork {
+                let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                let d_pool: SharedPool = pool.share()
+                let d_dests: Vec<bs_pipeline.DestSink> = share_dest_sinks(dest_sinks.view_of())
+                let d_sm: bs_scrape.ScraperMetrics = sm.share()
+                let d_pm: bs_pipeline.PipelineMetrics = pm.share()
+                if idx < http_count {
+                    let st: HttpSdPollState = http_states_view[idx]
+                    let job: bs_scrape.ScrapeJobConfig = jobs_view[st.job_idx]
+                    run_http_sd_task(
+                        st,
+                        job,
                         sharding_view[0u64],
-                        file_sd_states.view_of(),
-                        move initial_caches,
+                        ca_view,
                         d_stop,
                         d_pool,
-                        d_ingest,
+                        d_dests.view_of(),
                         d_sm,
                         d_pm,
                     )
-                    std.sync.Shared.release_atomic<bool>(move d_stop)
-                    d_pool.close()
-                    d_ingest.release()
-                    d_sm.close()
-                    d_pm.close()
+                } else if idx < http_count + k8s_count {
+                    let spec: K8sSdTaskSpec = k8s_specs_view[idx - http_count]
+                    let job: bs_scrape.ScrapeJobConfig = jobs_view[spec.job_idx]
+                    run_k8s_sd_task(
+                        spec,
+                        job,
+                        sharding_view[0u64],
+                        ca_view,
+                        d_stop,
+                        d_pool,
+                        d_dests.view_of(),
+                        d_sm,
+                        d_pm,
+                    )
+                } else {
+                    let ta_job_idx: u64 = idx - http_count - k8s_count
+                    let job: bs_scrape.ScrapeJobConfig = jobs_view[ta_job_idx]
+                    run_target_allocator_task(
+                        ta_job_idx,
+                        job,
+                        sharding_view[0u64],
+                        ca_view,
+                        d_stop,
+                        d_pool,
+                        d_dests.view_of(),
+                        d_sm,
+                        d_pm,
+                    )
                 }
-                discovery_tasks.push(move dt)
+                std.sync.Shared.release_atomic<bool>(move d_stop)
+                d_pool.close()
+                release_dest_sinks(move d_dests)
+                d_sm.close()
+                d_pm.close()
             }
-
-            // M10 + M4: Spawn one independent task per HTTP SD endpoint, K8s watch, or Target Allocator job.
-            let http_states_view: [HttpSdPollState] = http_sd_states.view_of()
-            let k8s_specs_view: [K8sSdTaskSpec] = k8s_sd_specs.view_of()
-            let http_count: u64 = http_states_view.len()
-            let k8s_count: u64 = k8s_specs_view.len()
-            let ta_count: u64 = if use_target_allocator { jobs_view.len() } else { 0u64 }
-            let total_disp: u64 = http_count + k8s_count + ta_count
-            let disp_i: u64 = 0u64
-            while disp_i < total_disp {
-                let idx: u64 = disp_i
-                let dt = fork {
-                    let d_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
-                    let d_pool: SharedPool = pool.share()
-                    let d_ingest: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
-                    let d_sm: bs_scrape.ScraperMetrics = sm.share()
-                    let d_pm: bs_pipeline.PipelineMetrics = pm.share()
-                    if idx < http_count {
-                        let st: HttpSdPollState = http_states_view[idx]
-                        let job: bs_scrape.ScrapeJobConfig = jobs_view[st.job_idx]
-                        run_http_sd_task(
-                            st,
-                            job,
-                            sharding_view[0u64],
-                            ca_view,
-                            d_stop,
-                            d_pool,
-                            d_ingest,
-                            d_sm,
-                            d_pm,
-                        )
-                    } else if idx < http_count + k8s_count {
-                        let spec: K8sSdTaskSpec = k8s_specs_view[idx - http_count]
-                        let job: bs_scrape.ScrapeJobConfig = jobs_view[spec.job_idx]
-                        run_k8s_sd_task(
-                            spec,
-                            job,
-                            sharding_view[0u64],
-                            ca_view,
-                            d_stop,
-                            d_pool,
-                            d_ingest,
-                            d_sm,
-                            d_pm,
-                        )
-                    } else {
-                        let ta_job_idx: u64 = idx - http_count - k8s_count
-                        let job: bs_scrape.ScrapeJobConfig = jobs_view[ta_job_idx]
-                        run_target_allocator_task(
-                            ta_job_idx,
-                            job,
-                            sharding_view[0u64],
-                            ca_view,
-                            d_stop,
-                            d_pool,
-                            d_ingest,
-                            d_sm,
-                            d_pm,
-                        )
-                    }
-                    std.sync.Shared.release_atomic<bool>(move d_stop)
-                    d_pool.close()
-                    d_ingest.release()
-                    d_sm.close()
-                    d_pm.close()
-                }
-                discovery_tasks.push(move dt)
-                disp_i += 1u64
-            }
-
-            let handler: ScraperHttpHandler = ScraperHttpHandler.new(
-                move handler_pool,
-                move handler_sm,
-                move handler_pm,
-                move handler_ready_flag,
-                move handler_sharding,
-            )
-
-            let serve_opts: http.ServeOptions = http.ServeOptions {
-                addr: listen_ip
-                drain_ms: cfg.drain_ms
-                ..http.ServeOptions {}
-            }
-
-            let served: Result<(), std.sys.IoError> = try {
-                http.serve_on_signals_handler_plain(listener, mut handler, signals, serve_opts)?
-            }
-            if served is .Err(err) {
-                std.sys.Stdio.eprintln("bloodstream-scraper: http server stopped with error: ${err.kind}")
-                exit_code = 1u8
-            }
-
-            std.sys.Stdio.eprintln("bloodstream-scraper: shutting down, draining scrapers and pipeline...")
-            handler.set_ready(false)
-            std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
-            handler.close()
-
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
-            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
-                move discovery_tasks,
-                |move dt| {
-                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move dt)
-                },
-            )
-            ingest_sink.close()
-
-            // H8: Start drain deadline AFTER discovery tasks and scrape workers stop so
-            // flush workers receive the full `cfg.drain_ms` budget to flush remaining batches.
-            let drain_start_ns: u64 = std.sys.Clock.now()
-            let deadline_ns: u64 = std.num.max<u64>(
-                std.u64.saturating_add(
-                    drain_start_ns,
-                    std.u64.saturating_mul(cfg.drain_ms, 1_000_000u64),
-                ),
-                1u64,
-            )
-            std.sync.Shared.with(drain_deadline_ns, |a| { a.store(deadline_ns, std.sync.Ordering.Release) })
-
-            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
-
-            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
-                move flush_workers,
-                |move wt| {
-                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
-                },
-            )
+            discovery_tasks.push(move dt)
+            disp_i += 1u64
         }
 
-        sched_pool.close()
-        sched_sm.close()
-        sched_pm.close()
-        sched_ingest_sink.release()
-        std.sync.Shared.release_atomic<bool>(move sched_stop_flag)
+        let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+            move handler_pool,
+            move handler_sm,
+            move handler_pm,
+            move handler_ready_flag,
+            move handler_sharding,
+        )
 
-        batcher_pm.close()
-        ingest_sink.release()
-        flush_sink.release()
-        file_sd_caches_sink.release()
-        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
-        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
-        std.sync.Channel.release<Vec<bs_scrape.FileSdCache>>(move file_sd_caches_ch)
-        std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
-        std.sync.Shared.release_atomic<bool>(move stop_flag)
-        std.sync.Shared.release_atomic<bool>(move ready_flag)
-        pool.close()
-        sm.close()
-        pm.close()
+        let serve_opts: http.ServeOptions = http.ServeOptions {
+            addr: listen_ip
+            drain_ms: cfg.drain_ms
+            ..http.ServeOptions {}
+        }
+
+        let served: Result<(), std.sys.IoError> = try {
+            http.serve_on_signals_handler_plain(listener, mut handler, signals, serve_opts)?
+        }
+        if served is .Err(err) {
+            std.sys.Stdio.eprintln("bloodstream-scraper: http server stopped with error: ${err.kind}")
+            exit_code = 1u8
+        }
+
+        std.sys.Stdio.eprintln("bloodstream-scraper: shutting down, draining scrapers and pipeline...")
+        handler.set_ready(false)
+        std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
+        handler.close()
+
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move discovery_tasks,
+            |move dt| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move dt)
+            },
+        )
+        close_dest_sinks_borrow(dest_sinks.view_of())
+
+        // H8: Start drain deadline AFTER discovery tasks and scrape workers stop so
+        // flush workers receive the full `cfg.drain_ms` budget to flush remaining batches.
+        let drain_start_ns: u64 = std.sys.Clock.now()
+        let deadline_ns: u64 = std.num.max<u64>(
+            std.u64.saturating_add(
+                drain_start_ns,
+                std.u64.saturating_mul(cfg.drain_ms, 1_000_000u64),
+            ),
+            1u64,
+        )
+        std.sync.Shared.with(drain_deadline_ns, |a| { a.store(deadline_ns, std.sync.Ordering.Release) })
+
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move dest_tasks,
+            |move dt| {
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move dt)
+            },
+        )
     }
+
+    sched_pool.close()
+    sched_sm.close()
+    sched_pm.close()
+    release_dest_sinks(move sched_dests)
+    release_dest_sinks(move dest_sinks)
+    std.sync.Shared.release_atomic<bool>(move sched_stop_flag)
+
+    file_sd_caches_sink.release()
+    std.Vec.drain_with<std.sync.Channel<bs_core.MetricBatch>>(
+        move dest_chs,
+        |move ch| {
+            std.sync.Channel.release<bs_core.MetricBatch>(move ch)
+        },
+    )
+    std.sync.Channel.release<Vec<bs_scrape.FileSdCache>>(move file_sd_caches_ch)
+    std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+    std.sync.Shared.release_atomic<bool>(move ready_flag)
+    pool.close()
+    sm.close()
+    pm.close()
 
     if (try std.sys.Signals.close(move signals)) is .Err(err) {
         std.sys.Stdio.eprintln("bloodstream-scraper: signal watcher close warning: ${err.kind}")

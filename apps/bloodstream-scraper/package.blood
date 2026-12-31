@@ -5,6 +5,7 @@ Package {
     src: "."
     deps: [
         Dep { name: "bs_core" }
+        Dep { name: "bs_prw" }
         Dep { name: "bs_scrape", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bs_pipeline", caps: [.Clock, .Random, .Scheduler] }
         Dep { name: "bs_clickhouse", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

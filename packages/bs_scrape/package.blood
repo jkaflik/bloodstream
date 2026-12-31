@@ -5,16 +5,17 @@ Package {
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "bs_core" }
+        Dep { name: "bs_prw" }
         Dep { name: "bs_pipeline", caps: [.Clock, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "metrics", source: .Blood }
         Dep { name: "regex", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
         Dep { name: "toml", source: .Blood }
         Dep { name: "yaml", source: .Blood }
     ]
     test_deps: [
-        Dep { name: "bs_prw" }
         Dep { name: "proto", source: .Blood }
         Dep { name: "snappy", source: .Blood }
     ]

@@ -1,0 +1,500 @@
+namespace bs_prw
+
+priv fn ep_test_hdr(
+    mut pool: bs_core.StringPool,
+    name: str,
+    svc: str,
+    inst: str,
+    desc: str,
+    unit: str,
+    start_ns: i64,
+    time_ns: i64,
+    flags: u32,
+) -> bs_core.RowHeaderIds {
+    bs_core.RowHeaderIds {
+        metric_name_id: pool.intern(name)
+        service_name_id: pool.intern(svc)
+        instance_id: pool.intern(inst)
+        description_id: pool.intern(desc)
+        unit_id: pool.intern(unit)
+        start_time_ns: start_ns
+        time_ns: time_ns
+        flags: flags
+    }
+}
+
+priv fn ep_test_has_attr(
+    pool: bs_core.StringPool,
+    common: bs_core.CommonMetricCols,
+    row: u64,
+    key: str,
+    val: str,
+) -> bool {
+    let (a_start, a_end): (u64, u64) = common.attr_range(row)
+    let i: u64 = a_start
+    while i < a_end {
+        if pool.get_str(common.attr_key_ids[i]) == key
+            && pool.get_str(common.attr_val_ids[i]) == val
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ep_test_find_hist_row(
+    pool: bs_core.StringPool,
+    h: bs_core.HistogramRows,
+    name: str,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < h.common.rows {
+        if pool.get_str(h.common.metric_name_ids[i]) == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "PRW 2.0 export full 5-table round-trip via encode_snappy_v2 and decode_snappy_v2_typed" {
+    let batch = bs_core.MetricBatch.new()
+    let ts_ns: i64 = 1_700_000_010_000_000_000i64
+    let start_ns: i64 = 1_700_000_001_000_000_000i64
+
+    let ak_env: u32 = batch.strings.intern("env")
+    let av_prod: u32 = batch.strings.intern("prod")
+    let ak_route: u32 = batch.strings.intern("route")
+    let av_api: u32 = batch.strings.intern("/api")
+
+    // 1. Gauge
+    let g_hdr = ep_test_hdr(
+        mut batch.strings,
+        "mem_bytes",
+        "api",
+        "api-1:8080",
+        "Memory used",
+        "By",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_gauge_ids(g_hdr, 512.5f64, [ak_env], [av_prod], [], [], 0u64)
+
+    // 2. Counter (with start_time_ns)
+    let c_hdr = ep_test_hdr(
+        mut batch.strings,
+        "http_requests_total",
+        "api",
+        "api-1:8080",
+        "Total requests",
+        "1",
+        start_ns,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_sum_ids(
+        c_hdr,
+        42.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [ak_route, ak_env],
+        [av_api, av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // 3a. Classic Histogram (CUMULATIVE)
+    let h_hdr = ep_test_hdr(
+        mut batch.strings,
+        "http_latency_seconds",
+        "api",
+        "api-1:8080",
+        "Request latency",
+        "s",
+        start_ns,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_histogram_ids(
+        h_hdr,
+        10u64,
+        2.75f64,
+        [2u64, 5u64, 3u64],
+        [0.1f64, 0.5f64],
+        0.0f64,
+        0.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [ak_env],
+        [av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // 3b. GaugeHistogram (TEMPORALITY_UNSPECIFIED)
+    let gh_hdr = ep_test_hdr(
+        mut batch.strings,
+        "queue_depth_hist",
+        "worker",
+        "w-1:9090",
+        "Queue depth distribution",
+        "1",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_histogram_ids(
+        gh_hdr,
+        6u64,
+        15.0f64,
+        [1u64, 3u64, 2u64],
+        [1.0f64, 10.0f64],
+        0.0f64,
+        0.0f64,
+        bs_core.TEMPORALITY_UNSPECIFIED,
+        [ak_env],
+        [av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // 4. Exponential / Native Histogram
+    let eh_hdr = ep_test_hdr(
+        mut batch.strings,
+        "native_req_duration",
+        "api",
+        "api-1:8080",
+        "Native latency",
+        "s",
+        start_ns,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_exp_histogram_ids(
+        eh_hdr,
+        15u64,
+        12.5f64,
+        3i32,
+        2u64,
+        -1i32,
+        [4u64, 0u64, 0u64, 6u64],
+        0i32,
+        [1u64, 2u64],
+        0.0f64,
+        0.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [ak_env],
+        [av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // 5. Summary
+    let s_hdr = ep_test_hdr(
+        mut batch.strings,
+        "rpc_duration",
+        "rpc",
+        "rpc-1:7070",
+        "RPC duration summary",
+        "s",
+        start_ns,
+        ts_ns,
+        bs_core.FLAG_NONE,
+    )
+    batch.push_summary_ids(
+        s_hdr,
+        50u64,
+        1.5f64,
+        [0.5f64, 0.99f64],
+        [0.01f64, 0.09f64],
+        [ak_route],
+        [av_api],
+        [],
+        [],
+        0u64,
+    )
+
+    let (compressed, stats): (Vec<u8>, PrwEncodeStats) = encode_snappy_v2(batch)
+    assert !compressed.is_empty()
+    assert stats.wire_bytes > 0u64
+    // 1 gauge + 1 sum + 5 classic hist + 5 gauge hist + 1 native hist + 4 summary = 17 series
+    assert stats.series == 17u64
+    assert stats.samples == 16u64
+    assert stats.histograms == 1u64
+
+    let decoded = decode_snappy_v2_typed(compressed.view_of(), DecodeOptions.default())?
+    let out = decoded.batch
+    let p = out.strings
+
+    // Verify Gauge
+    assert out.gauges.common.rows == 1u64
+    assert p.get_str(out.gauges.common.metric_name_ids[0]) == "mem_bytes"
+    assert p.get_str(out.gauges.common.service_name_ids[0]) == "api"
+    assert p.get_str(out.gauges.common.instance_ids[0]) == "api-1:8080"
+    assert p.get_str(out.gauges.common.description_ids[0]) == "Memory used"
+    assert p.get_str(out.gauges.common.unit_ids[0]) == "By"
+    assert out.gauges.common.start_time_ns[0] == 0i64
+    assert out.gauges.common.time_ns[0] == ts_ns
+    assert out.gauges.common.flags[0] == bs_core.FLAG_NONE
+    assert out.gauges.values[0] == 512.5f64
+    assert ep_test_has_attr(p, out.gauges.common, 0u64, "env", "prod")
+
+    // Verify Counter
+    assert out.sums.common.rows == 1u64
+    assert p.get_str(out.sums.common.metric_name_ids[0]) == "http_requests_total"
+    assert p.get_str(out.sums.common.service_name_ids[0]) == "api"
+    assert p.get_str(out.sums.common.instance_ids[0]) == "api-1:8080"
+    assert p.get_str(out.sums.common.description_ids[0]) == "Total requests"
+    assert p.get_str(out.sums.common.unit_ids[0]) == "1"
+    assert out.sums.common.start_time_ns[0] == start_ns
+    assert out.sums.common.time_ns[0] == ts_ns
+    assert out.sums.common.flags[0] == bs_core.FLAG_NONE
+    assert out.sums.values[0] == 42.0f64
+    assert out.sums.is_monotonic[0]
+    assert out.sums.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert ep_test_has_attr(p, out.sums.common, 0u64, "env", "prod")
+    assert ep_test_has_attr(p, out.sums.common, 0u64, "route", "/api")
+
+    // Verify Classic Histogram & GaugeHistogram
+    assert out.histograms.common.rows == 2u64
+    let .Some(hi) = ep_test_find_hist_row(p, out.histograms, "http_latency_seconds") else {
+        assert false
+        return
+    }
+    assert p.get_str(out.histograms.common.service_name_ids[hi]) == "api"
+    assert p.get_str(out.histograms.common.instance_ids[hi]) == "api-1:8080"
+    assert p.get_str(out.histograms.common.description_ids[hi]) == "Request latency"
+    assert p.get_str(out.histograms.common.unit_ids[hi]) == "s"
+    assert out.histograms.common.start_time_ns[hi] == start_ns
+    assert out.histograms.common.time_ns[hi] == ts_ns
+    assert out.histograms.common.flags[hi] == bs_core.FLAG_NONE
+    assert out.histograms.counts[hi] == 10u64
+    assert out.histograms.sums[hi] == 2.75f64
+    assert out.histograms.aggregation_temporality[hi] == bs_core.TEMPORALITY_CUMULATIVE
+    let (hb_s, hb_e): (u64, u64) = out.histograms.bucket_range(hi)
+    assert (hb_e - hb_s) == 3u64
+    assert out.histograms.bucket_counts[hb_s] == 2u64
+    assert out.histograms.bucket_counts[hb_s + 1u64] == 5u64
+    assert out.histograms.bucket_counts[hb_s + 2u64] == 3u64
+    let (he_s, he_e): (u64, u64) = out.histograms.bounds_range(hi)
+    assert (he_e - he_s) == 2u64
+    assert out.histograms.explicit_bounds[he_s] == 0.1f64
+    assert out.histograms.explicit_bounds[he_s + 1u64] == 0.5f64
+    assert ep_test_has_attr(p, out.histograms.common, hi, "env", "prod")
+
+    let .Some(gi) = ep_test_find_hist_row(p, out.histograms, "queue_depth_hist") else {
+        assert false
+        return
+    }
+    assert p.get_str(out.histograms.common.service_name_ids[gi]) == "worker"
+    assert p.get_str(out.histograms.common.instance_ids[gi]) == "w-1:9090"
+    assert p.get_str(out.histograms.common.description_ids[gi]) == "Queue depth distribution"
+    assert p.get_str(out.histograms.common.unit_ids[gi]) == "1"
+    assert out.histograms.common.time_ns[gi] == ts_ns
+    assert out.histograms.counts[gi] == 6u64
+    assert out.histograms.sums[gi] == 15.0f64
+    assert out.histograms.aggregation_temporality[gi] == bs_core.TEMPORALITY_UNSPECIFIED
+    let (gb_s, gb_e): (u64, u64) = out.histograms.bucket_range(gi)
+    assert (gb_e - gb_s) == 3u64
+    assert out.histograms.bucket_counts[gb_s] == 1u64
+    assert out.histograms.bucket_counts[gb_s + 1u64] == 3u64
+    assert out.histograms.bucket_counts[gb_s + 2u64] == 2u64
+    let (ge_s, ge_e): (u64, u64) = out.histograms.bounds_range(gi)
+    assert (ge_e - ge_s) == 2u64
+    assert out.histograms.explicit_bounds[ge_s] == 1.0f64
+    assert out.histograms.explicit_bounds[ge_s + 1u64] == 10.0f64
+    assert ep_test_has_attr(p, out.histograms.common, gi, "env", "prod")
+
+    // Verify Exponential / Native Histogram
+    assert out.exp_histograms.common.rows == 1u64
+    assert p.get_str(out.exp_histograms.common.metric_name_ids[0]) == "native_req_duration"
+    assert p.get_str(out.exp_histograms.common.service_name_ids[0]) == "api"
+    assert p.get_str(out.exp_histograms.common.instance_ids[0]) == "api-1:8080"
+    assert p.get_str(out.exp_histograms.common.description_ids[0]) == "Native latency"
+    assert p.get_str(out.exp_histograms.common.unit_ids[0]) == "s"
+    assert out.exp_histograms.common.start_time_ns[0] == start_ns
+    assert out.exp_histograms.common.time_ns[0] == ts_ns
+    assert out.exp_histograms.common.flags[0] == bs_core.FLAG_NONE
+    assert out.exp_histograms.counts[0] == 15u64
+    assert out.exp_histograms.sums[0] == 12.5f64
+    assert out.exp_histograms.scales[0] == 3i32
+    assert out.exp_histograms.zero_counts[0] == 2u64
+    assert out.exp_histograms.positive_offsets[0] == -1i32
+    let (ps, pe): (u64, u64) = out.exp_histograms.pos_range(0u64)
+    assert (pe - ps) == 4u64
+    assert out.exp_histograms.pos_bucket_counts[ps] == 4u64
+    assert out.exp_histograms.pos_bucket_counts[ps + 1u64] == 0u64
+    assert out.exp_histograms.pos_bucket_counts[ps + 2u64] == 0u64
+    assert out.exp_histograms.pos_bucket_counts[ps + 3u64] == 6u64
+    assert out.exp_histograms.negative_offsets[0] == 0i32
+    let (ns, ne): (u64, u64) = out.exp_histograms.neg_range(0u64)
+    assert (ne - ns) == 2u64
+    assert out.exp_histograms.neg_bucket_counts[ns] == 1u64
+    assert out.exp_histograms.neg_bucket_counts[ns + 1u64] == 2u64
+    assert out.exp_histograms.aggregation_temporality[0] == bs_core.TEMPORALITY_CUMULATIVE
+    assert ep_test_has_attr(p, out.exp_histograms.common, 0u64, "env", "prod")
+
+    // Verify Summary
+    assert out.summaries.common.rows == 1u64
+    assert p.get_str(out.summaries.common.metric_name_ids[0]) == "rpc_duration"
+    assert p.get_str(out.summaries.common.service_name_ids[0]) == "rpc"
+    assert p.get_str(out.summaries.common.instance_ids[0]) == "rpc-1:7070"
+    assert p.get_str(out.summaries.common.description_ids[0]) == "RPC duration summary"
+    assert p.get_str(out.summaries.common.unit_ids[0]) == "s"
+    assert out.summaries.common.start_time_ns[0] == start_ns
+    assert out.summaries.common.time_ns[0] == ts_ns
+    assert out.summaries.common.flags[0] == bs_core.FLAG_NONE
+    assert out.summaries.counts[0] == 50u64
+    assert out.summaries.sums[0] == 1.5f64
+    let (qs, qe): (u64, u64) = out.summaries.quantile_range(0u64)
+    assert (qe - qs) == 2u64
+    assert out.summaries.quantiles[qs] == 0.5f64
+    assert out.summaries.quantile_values[qs] == 0.01f64
+    assert out.summaries.quantiles[qs + 1u64] == 0.99f64
+    assert out.summaries.quantile_values[qs + 1u64] == 0.09f64
+    assert ep_test_has_attr(p, out.summaries.common, 0u64, "route", "/api")
+}
+
+test "PRW 2.0 export preserves StaleNaN and FLAG_NO_RECORDED_VALUE on gauge and counter" {
+    let batch = bs_core.MetricBatch.new()
+    let ts_ns: i64 = 1_700_000_060_000_000_000i64
+
+    let g_hdr = ep_test_hdr(
+        mut batch.strings,
+        "stale_gauge",
+        "svc",
+        "i-1",
+        "Stale gauge",
+        "",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NO_RECORDED_VALUE,
+    )
+    batch.push_gauge_ids(g_hdr, bs_core.stale_nan(), [], [], [], [], 0u64)
+
+    let c_hdr = ep_test_hdr(
+        mut batch.strings,
+        "stale_counter",
+        "svc",
+        "i-1",
+        "Stale counter",
+        "",
+        0i64,
+        ts_ns,
+        bs_core.FLAG_NO_RECORDED_VALUE,
+    )
+    batch.push_sum_ids(
+        c_hdr,
+        bs_core.stale_nan(),
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [],
+        [],
+        [],
+        [],
+        0u64,
+    )
+
+    let (compressed, stats): (Vec<u8>, PrwEncodeStats) = encode_snappy_v2(batch)
+    assert !compressed.is_empty()
+    assert stats.series == 2u64
+    assert stats.samples == 2u64
+    assert stats.histograms == 0u64
+
+    let res = decode_snappy_v2_typed(compressed.view_of(), DecodeOptions.default())?
+    assert res.batch.gauges.common.rows == 1u64
+    assert res.batch.gauges.common.flags[0] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(res.batch.gauges.values[0])
+    assert res.batch.sums.common.rows == 1u64
+    assert res.batch.sums.common.flags[0] == bs_core.FLAG_NO_RECORDED_VALUE
+    assert bs_core.is_stale_nan(res.batch.sums.values[0])
+}
+
+test "PRW 2.0 export handles empty batch and deduplicates sorted symbol table" {
+    let empty = bs_core.MetricBatch.new()
+    let (ew, es): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(empty)
+    assert ew.is_empty()
+    assert es.series == 0u64
+    assert es.samples == 0u64
+    assert es.histograms == 0u64
+    assert es.wire_bytes == 0u64
+
+    let (ec, ecs): (Vec<u8>, PrwEncodeStats) = encode_snappy_v2(empty)
+    assert ec.is_empty()
+    assert ecs.series == 0u64
+    assert ecs.wire_bytes == 0u64
+
+    // Build two rows sharing labels/svc/inst and include a duplicate __name__ attr to verify dedup & sorting.
+    let batch = bs_core.MetricBatch.new()
+    let ts_ns: i64 = 1_700_000_070_000_000_000i64
+    let ak_z: u32 = batch.strings.intern("zone")
+    let av_z: u32 = batch.strings.intern("eu-1")
+    let ak_a: u32 = batch.strings.intern("app")
+    let av_a: u32 = batch.strings.intern("web")
+    let ak_dup_name: u32 = batch.strings.intern("__name__")
+    let av_wrong: u32 = batch.strings.intern("should_be_ignored")
+
+    let h1 = ep_test_hdr(mut batch.strings, "m_one", "api", "", "", "", 0i64, ts_ns, bs_core.FLAG_NONE)
+    batch.push_gauge_ids(h1, 1.0f64, [ak_z, ak_a, ak_dup_name], [av_z, av_a, av_wrong], [], [], 0u64)
+
+    let h2 = ep_test_hdr(mut batch.strings, "m_two", "api", "", "", "", 0i64, ts_ns, bs_core.FLAG_NONE)
+    batch.push_gauge_ids(h2, 2.0f64, [ak_z, ak_a], [av_z, av_a], [], [], 0u64)
+
+    let (wire, stats): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(batch)
+    assert !wire.is_empty()
+    assert stats.series == 2u64
+    assert stats.wire_bytes == wire.len()
+
+    let ropts = proto.Options {
+        max_message_bytes: 1_048_576u64
+        max_fields: 1_048_576u64
+        discard_unknown: true
+    }
+    let r = proto.Reader.new(wire.view_of(), ropts)?
+    let syms: Vec<str> = []
+    let seen: Map<str, bool> = Map.new<str, bool>()
+    let first_labels: Vec<u32> = []
+    while true {
+        let next = r.next(wire.view_of())?
+        let .Some(f) = next else { break }
+        if f.number() == 4u32 {
+            let s: str = std.text.from_utf8_lossy(r.bytes_view(wire.view_of(), f)?)
+            assert !seen.contains(s)
+            seen.insert(s.clone(), true)
+            syms.push(s)
+        } else if f.number() == 5u32 && first_labels.is_empty() {
+            let tr = r.child(wire.view_of(), f)?
+            while true {
+                let tn = tr.next(wire.view_of())?
+                let .Some(tf) = tn else { break }
+                if tf.number() == 1u32 {
+                    let payload: [u8] = tr.bytes_view(wire.view_of(), tf)?
+                    let pos: u64 = 0u64
+                    while pos < payload.len {
+                        let ref_id: u64 = tp_read_varint_u64(payload, mut pos)?
+                        first_labels.push(ref_id.to_u32())
+                    }
+                }
+            }
+        }
+    }
+
+    assert syms.len() > 0u64
+    assert syms[0] == ""
+    assert !seen.contains("should_be_ignored")
+    assert !seen.contains("instance")
+    assert first_labels.len() == 8u64
+    assert syms[first_labels[0].to_u64()] == "__name__"
+    assert syms[first_labels[1].to_u64()] == "m_one"
+    assert syms[first_labels[2].to_u64()] == "app"
+    assert syms[first_labels[3].to_u64()] == "web"
+    assert syms[first_labels[4].to_u64()] == "job"
+    assert syms[first_labels[5].to_u64()] == "api"
+    assert syms[first_labels[6].to_u64()] == "zone"
+    assert syms[first_labels[7].to_u64()] == "eu-1"
+}

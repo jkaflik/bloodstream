@@ -744,7 +744,9 @@ test "apply_source_groups_at shards deterministically by hash independently of r
         let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
         let ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
-        let sink: std.sync.Sink<bs_core.MetricBatch> = ch.sink()
+        let dests: Vec<bs_pipeline.DestSink> = [
+            bs_pipeline.DestSink { name: "noop", sink: ch.sink() },
+        ]
         let errs: Vec<str> = []
 
         let ok: bool = apply_source_groups_at(
@@ -757,7 +759,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
             sharding,
             1_000_000_000u64,
             1_700_000_000_000_000_000i64,
-            sink,
+            dests.view_of(),
             sm,
             pm,
             mut errs,
@@ -768,8 +770,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
         if s == 0u64 {
             shard0_json_a = pool.render_targets_json()
         }
-        sink.close()
-        sink.release()
+        close_dest_sinks(move dests)
         std.sync.Channel.release<bs_core.MetricBatch>(move ch)
         sm.close()
         pm.close()
@@ -791,7 +792,9 @@ test "apply_source_groups_at shards deterministically by hash independently of r
     let sm_b: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
     let pm_b: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
     let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
-    let sink_b: std.sync.Sink<bs_core.MetricBatch> = ch_b.sink()
+    let dests_b: Vec<bs_pipeline.DestSink> = [
+        bs_pipeline.DestSink { name: "noop", sink: ch_b.sink() },
+    ]
     let errs_b: Vec<str> = []
 
     let ok_b: bool = apply_source_groups_at(
@@ -804,7 +807,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
         sharding_b,
         1_000_000_000u64,
         1_700_000_000_000_000_000i64,
-        sink_b,
+        dests_b.view_of(),
         sm_b,
         pm_b,
         mut errs_b,
@@ -813,8 +816,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
     shard0_json_b = pool_b.render_targets_json()
     assert shard0_json_a == shard0_json_b
 
-    sink_b.close()
-    sink_b.release()
+    close_dest_sinks(move dests_b)
     std.sync.Channel.release<bs_core.MetricBatch>(move ch_b)
     sm_b.close()
     pm_b.close()
@@ -852,4 +854,94 @@ test "ScraperHttpHandler /targets includes sharding metadata cleanly" {
     assert body.contains("\"sharding\":{\"mode\":\"hash\",\"shardId\":2,\"totalShards\":4,\"replicaId\":\"rep-b\",\"collectorId\":\"rep-b\",\"cluster\":\"prod-eu\"}")
 
     handler.close()
+}
+
+test "validate_runtime_config supports sink none, fan-out, and rejects invalid remote_write" {
+    let rw_only_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    queue_size: 32\n    workers: 2\n    headers:\n      X-Scope-OrgID: \"tenant-a\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let fanout_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  allow_private_ips: false\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    queue_size: 16\n    workers: 1\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_rw_tls_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"https://mimir.example.com/api/v1/push\"\n    tls_config:\n      server_name: \"other.example.com\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    let bad_rw_url_yaml: str = "global:\n  sink: none\nremote_write:\n  - name: \"mimir\"\n    url: \"ftp://mimir.example.com/api/v1/push\"\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/rw_only.yaml", std.bytes.of_str(rw_only_yaml))?
+        let r1: RuntimeConfig = load_runtime_config(["--config", "/rw_only.yaml"])?
+        assert r1.cfg.sink == "none"
+        assert r1.cfg.remote_write.len() == 1u64
+        assert r1.cfg.remote_write[0u64].effective_name(0u64) == "mimir"
+        assert (to_pipeline_config(r1.cfg)?).sink_name == "none"
+
+        std.sys.Fs.write("/fanout.yaml", std.bytes.of_str(fanout_yaml))?
+        let r2: RuntimeConfig = load_runtime_config(["--config", "/fanout.yaml"])?
+        assert r2.cfg.sink == "clickhouse"
+        assert r2.cfg.remote_write.len() == 1u64
+
+        std.sys.Fs.write("/bad_rw_tls.yaml", std.bytes.of_str(bad_rw_tls_yaml))?
+        let msg_tls: str = load_error(["--config", "/bad_rw_tls.yaml"])
+        assert msg_tls.contains("server_name")
+
+        std.sys.Fs.write("/bad_rw_url.yaml", std.bytes.of_str(bad_rw_url_yaml))?
+        let msg_url: str = load_error(["--config", "/bad_rw_url.yaml"])
+        assert msg_url.contains("http:// or https://")
+    }
+}
+
+test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 batch" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.tasks.PoolTasks, http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.on_post("/api/v1/push", 204u16, "")
+
+        let rw_cfg: bs_scrape.RemoteWriteDestConfig = bs_scrape.RemoteWriteDestConfig {
+            name: "mimir"
+            url: "https://mimir.example.com/api/v1/push"
+            headers: [("X-Scope-OrgID", "tenant-1")]
+            queue_size: 8u64
+            workers: 1u64
+            batch_max_rows: 100u64
+            batch_max_bytes: 1_048_576u64
+            batch_flush_ms: 1_000u64
+            retry_max_attempts: 2u64
+            retry_initial_ms: 10u64
+            retry_max_ms: 50u64
+        }
+
+        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedRwBatch> = std.sync.Channel.new<EncodedRwBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedRwBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+        let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+        let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+
+        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        assert batch.total_rows() == 5u64
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_rw_encoded_batcher("mimir", rw_cfg.batch_max_rows, rw_cfg.batch_max_bytes, rw_cfg.batch_flush_ms, ingest_ch, flush_sink, pm)
+        run_rw_flush_worker("mimir", rw_cfg, 0u64, flush_ch, pm, stop_flag, drain_deadline_ns)
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Content-Type") == .Some(bs_scrape.PRW2_CONTENT_TYPE)
+        assert reqs[0u64].headers.get("Content-Encoding") == .Some("snappy")
+        assert reqs[0u64].headers.get("X-Prometheus-Remote-Write-Version") == .Some(bs_scrape.PRW2_VERSION_HEADER)
+        assert reqs[0u64].headers.get("X-Scope-OrgID") == .Some("tenant-1")
+
+        let prom_text: str = pm.export_prometheus()
+        assert prom_text.contains("bloodstream_written_samples_total{sink=\"mimir\"}")
+        assert prom_text.contains("bloodstream_bytes_sent_total{sink=\"mimir\"}")
+        assert !prom_text.contains("bloodstream_failed_samples_total{sink=\"mimir\"}")
+
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
+        std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        pm.close()
+    }
 }

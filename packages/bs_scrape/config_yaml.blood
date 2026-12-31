@@ -782,6 +782,79 @@ priv fn yaml_apply_scrape_configs(doc: yaml.Doc, root: yaml.NodeId, mut cfg: Scr
     }
 }
 
+priv fn yaml_parse_remote_write_dest(
+    doc: yaml.Doc,
+    t: yaml.NodeId,
+    section: str,
+) -> RemoteWriteDestConfig fails { ConfigError } {
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        section,
+        [
+            "name",
+            "url",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "headers",
+            "queue_size",
+            "workers",
+            "batch_max_rows",
+            "batch_max_bytes",
+            "batch_flush_interval",
+            "retry_max_attempts",
+            "retry_initial",
+            "retry_max",
+        ],
+    )?
+    let rw: RemoteWriteDestConfig = RemoteWriteDestConfig.default()
+    if yaml_str(doc, t, "name")? is .Some(v) { rw.name = v }
+    if yaml_str(doc, t, "url")? is .Some(v) { rw.url = v }
+    if yaml_duration_ms(doc, t, "timeout")? is .Some(v) { rw.timeout_ms = v }
+    if yaml_str(doc, t, "bearer_token")? is .Some(v) { rw.bearer_token = v }
+    if yaml_str(doc, t, "bearer_token_file")? is .Some(v) { rw.bearer_token_file = v }
+    if yaml_opt_map(doc, t, "basic_auth")? is .Some(ba_id) {
+        rw.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "$section.basic_auth")?)
+    }
+    if yaml_opt_map(doc, t, "tls_config")? is .Some(tls_id) {
+        rw.tls_config = yaml_parse_tls_config(doc, tls_id, "$section.tls_config")?
+    }
+    if yaml_bool(doc, t, "allow_private_ips")? is .Some(v) { rw.allow_private_ips = v }
+    if yaml_opt_map(doc, t, "headers")? is .Some(hdr_id) {
+        rw.headers = yaml_parse_labels(doc, hdr_id)?
+    }
+    if yaml_u64(doc, t, "queue_size")? is .Some(v) { rw.queue_size = v }
+    if yaml_u64(doc, t, "workers")? is .Some(v) { rw.workers = v }
+    if yaml_u64(doc, t, "batch_max_rows")? is .Some(v) { rw.batch_max_rows = v }
+    if yaml_size_bytes(doc, t, "batch_max_bytes")? is .Some(v) { rw.batch_max_bytes = v }
+    if yaml_duration_ms(doc, t, "batch_flush_interval")? is .Some(v) { rw.batch_flush_ms = v }
+    if yaml_u64(doc, t, "retry_max_attempts")? is .Some(v) { rw.retry_max_attempts = v }
+    if yaml_duration_ms(doc, t, "retry_initial")? is .Some(v) { rw.retry_initial_ms = v }
+    if yaml_duration_ms(doc, t, "retry_max")? is .Some(v) { rw.retry_max_ms = v }
+    rw
+}
+
+priv fn yaml_apply_remote_write(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(seq_id) = yaml_opt_seq(doc, root, "remote_write")? else { return }
+    let cur_opt: Option<yaml.NodeId> = doc.first_child(seq_id)
+    let i: u64 = 0u64
+    while cur_opt is .Some(elem_raw) {
+        let next_opt: Option<yaml.NodeId> = doc.next_child(seq_id, elem_raw)
+        let section: str = "remote_write[$i]"
+        let elem_id: yaml.NodeId = yaml_resolve(doc, elem_raw, section)?
+        if doc.kind(elem_id) != .Map {
+            fail ConfigError { msg: "YAML option `$section` must be a mapping" }
+        }
+        cfg.remote_write.push(yaml_parse_remote_write_dest(doc, elem_id, section)?)
+        i += 1u64
+        cur_opt = next_opt
+    }
+}
+
 /// Parses a Prometheus-style YAML configuration document into a validated `ScraperConfig`.
 pub fn parse_config_yaml(input: str) -> ScraperConfig fails { ConfigError } {
     let doc: yaml.Doc = try { yaml.parse(input)? } catch {
@@ -796,9 +869,10 @@ pub fn parse_config_yaml(input: str) -> ScraperConfig fails { ConfigError } {
             if doc.kind(root) != .Map {
                 fail ConfigError { msg: "YAML config root must be a mapping" }
             }
-            yaml_check_allowed_keys(doc, root, "root", ["global", "clickhouse", "sharding", "scrape_configs"])?
+            yaml_check_allowed_keys(doc, root, "root", ["global", "clickhouse", "remote_write", "sharding", "scrape_configs"])?
             yaml_apply_global(doc, root, mut cfg)?
             yaml_apply_clickhouse(doc, root, mut cfg)?
+            yaml_apply_remote_write(doc, root, mut cfg)?
             yaml_apply_sharding(doc, root, mut cfg)?
             yaml_apply_scrape_configs(doc, root, mut cfg)?
         }

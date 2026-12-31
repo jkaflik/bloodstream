@@ -40,6 +40,9 @@ pub struct PipelineMetrics {
     priv batch_samples: metrics.Histogram,
     priv incompatible_native_histograms_total: metrics.Counter,
     priv incomplete_families_total: metrics.Counter,
+    priv dest_dropped_samples_total: metrics.CounterVec,
+    priv dest_queue_size: metrics.GaugeVec,
+    priv dest_retries_total: metrics.CounterVec,
 }
 
 priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { metrics.Error } {
@@ -132,6 +135,27 @@ priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { m
     )?
     errdefer incomplete_families_total.close()
 
+    let dest_dropped_samples_total: metrics.CounterVec = registry.counter_vec(
+        "dest_dropped_samples_total",
+        "Total samples dropped per destination due to bounded queue overflow or shutdown",
+        ["sink"],
+    )?
+    errdefer dest_dropped_samples_total.close()
+
+    let dest_queue_size: metrics.GaugeVec = registry.gauge_vec(
+        "dest_queue_size",
+        "Current number of batches queued per destination",
+        ["sink"],
+    )?
+    errdefer dest_queue_size.close()
+
+    let dest_retries_total: metrics.CounterVec = registry.counter_vec(
+        "dest_retries_total",
+        "Total retry attempts per destination",
+        ["sink"],
+    )?
+    errdefer dest_retries_total.close()
+
     PipelineMetrics {
         registry,
         received_requests_total,
@@ -147,6 +171,9 @@ priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { m
         batch_samples: batch_samples_hist,
         incompatible_native_histograms_total,
         incomplete_families_total,
+        dest_dropped_samples_total,
+        dest_queue_size,
+        dest_retries_total,
     }
 }
 
@@ -179,6 +206,9 @@ pub fn PipelineMetrics.share(m: PipelineMetrics) -> PipelineMetrics {
         batch_samples: m.batch_samples.share(),
         incompatible_native_histograms_total: m.incompatible_native_histograms_total.share(),
         incomplete_families_total: m.incomplete_families_total.share(),
+        dest_dropped_samples_total: m.dest_dropped_samples_total.share(),
+        dest_queue_size: m.dest_queue_size.share(),
+        dest_retries_total: m.dest_retries_total.share(),
     }
 }
 
@@ -199,6 +229,9 @@ pub fn PipelineMetrics.close(move m: PipelineMetrics) {
         batch_samples,
         incompatible_native_histograms_total,
         incomplete_families_total,
+        dest_dropped_samples_total,
+        dest_queue_size,
+        dest_retries_total,
     } = move m
     received_requests_total.close()
     received_samples_total.close()
@@ -213,6 +246,9 @@ pub fn PipelineMetrics.close(move m: PipelineMetrics) {
     batch_samples.close()
     incompatible_native_histograms_total.close()
     incomplete_families_total.close()
+    dest_dropped_samples_total.close()
+    dest_queue_size.close()
+    dest_retries_total.close()
     registry.close()
 }
 
@@ -249,6 +285,25 @@ pub fn PipelineMetrics.record_incompatible_native_histograms(m: PipelineMetrics,
 pub fn PipelineMetrics.record_incomplete_families(m: PipelineMetrics, count: u64) {
     if count > 0u64 {
         m.incomplete_families_total.add(count)
+    }
+}
+
+/// Records samples dropped on one specific destination due to bounded queue overflow or shutdown.
+pub fn PipelineMetrics.record_dest_dropped(m: PipelineMetrics, sink: str, samples: u64) {
+    if samples > 0u64 {
+        let _ = m.dest_dropped_samples_total.add([sink.clone()], samples) ?? ()
+    }
+}
+
+/// Sets the current ingest queue depth gauge for one destination.
+pub fn PipelineMetrics.set_dest_queue_size(m: PipelineMetrics, sink: str, n: i64) {
+    let _ = m.dest_queue_size.set([sink.clone()], n) ?? ()
+}
+
+/// Records retry attempts performed for one destination.
+pub fn PipelineMetrics.record_dest_retry(m: PipelineMetrics, sink: str, retries: u64) {
+    if retries > 0u64 {
+        let _ = m.dest_retries_total.add([sink.clone()], retries) ?? ()
     }
 }
 

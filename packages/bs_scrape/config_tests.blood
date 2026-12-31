@@ -989,3 +989,239 @@ test "M4 sharding validation rejects invalid configurations in YAML and TOML" {
         "[sharding]\nmode = \"target_allocator\"\ntarget_allocator_url = \"https://ta.example.com\"\ncollector_id = \"c1\"\n[sharding.tls_config]\ninsecure_skip_verify = true\n",
     ).msg.contains("insecure_skip_verify")
 }
+
+test "M5 remote_write fan-out YAML and TOML full parity" {
+    let y: str = ""
+    y.push("global:\n")
+    y.push("  sink: clickhouse\n")
+    y.push("remote_write:\n")
+    y.push("  - name: rw-primary\n")
+    y.push("    url: https://rw1.example.com/api/v1/write\n")
+    y.push("    timeout: 20s\n")
+    y.push("    basic_auth:\n")
+    y.push("      username: rw-user\n")
+    y.push("      password_file: /run/secrets/rw-pass\n")
+    y.push("    tls_config:\n")
+    y.push("      ca_file: /etc/ssl/rw-ca.pem\n")
+    y.push("      server_name: rw1.example.com\n")
+    y.push("    allow_private_ips: false\n")
+    y.push("    headers:\n")
+    y.push("      X-Scope-OrgID: tenant-a\n")
+    y.push("      X-Custom-B: two\n")
+    y.push("      X-Custom-A: one\n")
+    y.push("    queue_size: 128\n")
+    y.push("    workers: 4\n")
+    y.push("    batch_max_rows: 5000\n")
+    y.push("    batch_max_bytes: 8MiB\n")
+    y.push("    batch_flush_interval: 3s\n")
+    y.push("    retry_max_attempts: 7\n")
+    y.push("    retry_initial: 500ms\n")
+    y.push("    retry_max: 10s\n")
+    y.push("  - name: rw-secondary\n")
+    y.push("    url: http://127.0.0.1:9009/api/v1/write\n")
+    y.push("    timeout: 12000\n")
+    y.push("    bearer_token: rw-tok-2\n")
+    y.push("    allow_private_ips: true\n")
+    y.push("    headers:\n")
+    y.push("      Z-Header: last\n")
+    y.push("      A-Header: first\n")
+    y.push("    queue_size: 32\n")
+    y.push("    workers: 1\n")
+    y.push("    batch_max_rows: 2500\n")
+    y.push("    batch_max_bytes: 2097152\n")
+    y.push("    batch_flush_interval: 1500\n")
+    y.push("    retry_max_attempts: 3\n")
+    y.push("    retry_initial: 250\n")
+    y.push("    retry_max: 5000\n")
+
+    let t: str = ""
+    t.push("[global]\n")
+    t.push("sink = \"clickhouse\"\n")
+    t.push("[[remote_write]]\n")
+    t.push("name = \"rw-primary\"\n")
+    t.push("url = \"https://rw1.example.com/api/v1/write\"\n")
+    t.push("timeout = \"20s\"\n")
+    t.push("allow_private_ips = false\n")
+    t.push("queue_size = 128\n")
+    t.push("workers = 4\n")
+    t.push("batch_max_rows = 5000\n")
+    t.push("batch_max_bytes = \"8MiB\"\n")
+    t.push("batch_flush_interval = \"3s\"\n")
+    t.push("retry_max_attempts = 7\n")
+    t.push("retry_initial = \"500ms\"\n")
+    t.push("retry_max = \"10s\"\n")
+    t.push("[remote_write.basic_auth]\n")
+    t.push("username = \"rw-user\"\n")
+    t.push("password_file = \"/run/secrets/rw-pass\"\n")
+    t.push("[remote_write.tls_config]\n")
+    t.push("ca_file = \"/etc/ssl/rw-ca.pem\"\n")
+    t.push("server_name = \"rw1.example.com\"\n")
+    t.push("[remote_write.headers]\n")
+    t.push("X-Scope-OrgID = \"tenant-a\"\n")
+    t.push("X-Custom-B = \"two\"\n")
+    t.push("X-Custom-A = \"one\"\n")
+    t.push("[[remote_write]]\n")
+    t.push("name = \"rw-secondary\"\n")
+    t.push("url = \"http://127.0.0.1:9009/api/v1/write\"\n")
+    t.push("timeout = 12000\n")
+    t.push("bearer_token = \"rw-tok-2\"\n")
+    t.push("allow_private_ips = true\n")
+    t.push("queue_size = 32\n")
+    t.push("workers = 1\n")
+    t.push("batch_max_rows = 2500\n")
+    t.push("batch_max_bytes = 2097152\n")
+    t.push("batch_flush_interval = 1500\n")
+    t.push("retry_max_attempts = 3\n")
+    t.push("retry_initial = 250\n")
+    t.push("retry_max = 5000\n")
+    t.push("[remote_write.headers]\n")
+    t.push("Z-Header = \"last\"\n")
+    t.push("A-Header = \"first\"\n")
+
+    let yaml_cfg: ScraperConfig = parse_config_yaml(y)?
+    let toml_cfg: ScraperConfig = parse_config_toml(t)?
+    assert yaml_cfg == toml_cfg
+    assert yaml_cfg.sink == "clickhouse"
+    assert yaml_cfg.remote_write.len() == 2u64
+
+    let rw0: RemoteWriteDestConfig = yaml_cfg.remote_write[0u64]
+    assert rw0.name == "rw-primary"
+    assert rw0.url == "https://rw1.example.com/api/v1/write"
+    assert rw0.timeout_ms == 20_000u64
+    assert rw0.basic_auth == .Some(BasicAuthConfig {
+        username: "rw-user",
+        password: "",
+        password_file: "/run/secrets/rw-pass",
+    })
+    assert rw0.tls_config.ca_file == "/etc/ssl/rw-ca.pem"
+    assert rw0.tls_config.server_name == "rw1.example.com"
+    assert !rw0.allow_private_ips
+    assert rw0.headers == [("X-Custom-A", "one"), ("X-Custom-B", "two"), ("X-Scope-OrgID", "tenant-a")]
+    assert rw0.queue_size == 128u64
+    assert rw0.workers == 4u64
+    assert rw0.batch_max_rows == 5_000u64
+    assert rw0.batch_max_bytes == 8_388_608u64
+    assert rw0.batch_flush_ms == 3_000u64
+    assert rw0.retry_max_attempts == 7u64
+    assert rw0.retry_initial_ms == 500u64
+    assert rw0.retry_max_ms == 10_000u64
+
+    let rw1: RemoteWriteDestConfig = yaml_cfg.remote_write[1u64]
+    assert rw1.name == "rw-secondary"
+    assert rw1.url == "http://127.0.0.1:9009/api/v1/write"
+    assert rw1.timeout_ms == 12_000u64
+    assert rw1.bearer_token == "rw-tok-2"
+    assert rw1.allow_private_ips
+    assert rw1.headers == [("A-Header", "first"), ("Z-Header", "last")]
+    assert rw1.queue_size == 32u64
+    assert rw1.workers == 1u64
+    assert rw1.batch_max_rows == 2_500u64
+    assert rw1.batch_max_bytes == 2_097_152u64
+    assert rw1.batch_flush_ms == 1_500u64
+    assert rw1.retry_max_attempts == 3u64
+    assert rw1.retry_initial_ms == 250u64
+    assert rw1.retry_max_ms == 5_000u64
+}
+
+test "M5 remote_write-only (sink none) YAML and TOML parity" {
+    let y: str = ""
+    y.push("global:\n")
+    y.push("  sink: none\n")
+    y.push("remote_write:\n")
+    y.push("  - name: rw-only\n")
+    y.push("    url: https://prom.example.com/api/v1/write\n")
+    y.push("    bearer_token_file: /run/secrets/rw-token\n")
+    y.push("    headers:\n")
+    y.push("      X-Env: prod\n")
+    y.push("      X-App: scraper\n")
+
+    let t: str = ""
+    t.push("[global]\n")
+    t.push("sink = \"none\"\n")
+    t.push("[[remote_write]]\n")
+    t.push("name = \"rw-only\"\n")
+    t.push("url = \"https://prom.example.com/api/v1/write\"\n")
+    t.push("bearer_token_file = \"/run/secrets/rw-token\"\n")
+    t.push("[remote_write.headers]\n")
+    t.push("X-Env = \"prod\"\n")
+    t.push("X-App = \"scraper\"\n")
+
+    let yaml_cfg: ScraperConfig = parse_config_yaml(y)?
+    let toml_cfg: ScraperConfig = parse_config_toml(t)?
+    assert yaml_cfg == toml_cfg
+    assert yaml_cfg.sink == "none"
+    assert yaml_cfg.remote_write.len() == 1u64
+    assert yaml_cfg.remote_write[0u64].bearer_token_file == "/run/secrets/rw-token"
+    assert yaml_cfg.remote_write[0u64].headers == [("X-App", "scraper"), ("X-Env", "prod")]
+}
+
+test "M5 remote_write rejects unknown keys in YAML and TOML" {
+    assert expect_yaml_err(
+        "remote_write:\n  - name: rw1\n    url: https://rw.example.com/write\n    bogus_rw: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[remote_write]]\nname = \"rw1\"\nurl = \"https://rw.example.com/write\"\nbogus_rw = 1\n",
+    ).msg.contains("unknown config key")
+}
+
+test "M5 remote_write validation rejects invalid configurations in YAML and TOML" {
+    // sink: none with empty remote_write
+    assert expect_yaml_err(
+        "global:\n  sink: none\n",
+    ).msg.contains("requires at least one remote_write destination")
+    assert expect_toml_err(
+        "[global]\nsink = \"none\"\n",
+    ).msg.contains("requires at least one remote_write destination")
+
+    // duplicate remote_write destination names
+    assert expect_yaml_err(
+        "remote_write:\n  - name: dup\n    url: https://a.example.com/w\n  - name: dup\n    url: https://b.example.com/w\n",
+    ).msg.contains("duplicate destination name")
+    assert expect_toml_err(
+        "[[remote_write]]\nname = \"dup\"\nurl = \"https://a.example.com/w\"\n[[remote_write]]\nname = \"dup\"\nurl = \"https://b.example.com/w\"\n",
+    ).msg.contains("duplicate destination name")
+
+    // remote_write destination name colliding with "clickhouse"
+    assert expect_yaml_err(
+        "global:\n  sink: clickhouse\nremote_write:\n  - name: clickhouse\n    url: https://a.example.com/w\n",
+    ).msg.contains("duplicate destination name")
+    assert expect_toml_err(
+        "[global]\nsink = \"clickhouse\"\n[[remote_write]]\nname = \"clickhouse\"\nurl = \"https://a.example.com/w\"\n",
+    ).msg.contains("duplicate destination name")
+
+    // embedded credentials in remote_write[].url (must not leak password)
+    let e_cred_y: ConfigError = expect_yaml_err(
+        "remote_write:\n  - name: cred\n    url: https://user:rwsecretpw@rw.example.com/w\n",
+    )
+    assert e_cred_y.msg.contains("embedded credentials")
+    assert !e_cred_y.msg.contains("rwsecretpw")
+    let e_cred_t: ConfigError = expect_toml_err(
+        "[[remote_write]]\nname = \"cred\"\nurl = \"https://user:rwsecretpw@rw.example.com/w\"\n",
+    )
+    assert e_cred_t.msg.contains("embedded credentials")
+    assert !e_cred_t.msg.contains("rwsecretpw")
+
+    // insecure_skip_verify: true in remote_write[].tls_config
+    assert expect_yaml_err(
+        "remote_write:\n  - name: tls\n    url: https://rw.example.com/w\n    tls_config:\n      insecure_skip_verify: true\n",
+    ).msg.contains("insecure_skip_verify")
+    assert expect_toml_err(
+        "[[remote_write]]\nname = \"tls\"\nurl = \"https://rw.example.com/w\"\n[remote_write.tls_config]\ninsecure_skip_verify = true\n",
+    ).msg.contains("insecure_skip_verify")
+
+    // queue_size: 0
+    assert expect_yaml_err(
+        "remote_write:\n  - name: q0\n    url: https://rw.example.com/w\n    queue_size: 0\n",
+    ).msg.contains("queue_size")
+    assert expect_toml_err(
+        "[[remote_write]]\nname = \"q0\"\nurl = \"https://rw.example.com/w\"\nqueue_size = 0\n",
+    ).msg.contains("queue_size")
+
+    // queue_size > MAX_QUEUE_SIZE_LIMIT (4096)
+    assert expect_yaml_err(
+        "remote_write:\n  - name: qbig\n    url: https://rw.example.com/w\n    queue_size: 4097\n",
+    ).msg.contains("queue_size")
+    assert expect_toml_err(
+        "[[remote_write]]\nname = \"qbig\"\nurl = \"https://rw.example.com/w\"\nqueue_size = 4097\n",
+    ).msg.contains("queue_size")
+}

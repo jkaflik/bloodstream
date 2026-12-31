@@ -638,6 +638,73 @@ priv fn toml_apply_scrape_configs(root: toml.Value, mut cfg: ScraperConfig) fail
     }
 }
 
+priv fn toml_parse_remote_write_dest(
+    t: toml.Value,
+    section: str,
+) -> RemoteWriteDestConfig fails { ConfigError } {
+    toml_check_allowed_keys(
+        t,
+        section,
+        [
+            "name",
+            "url",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "headers",
+            "queue_size",
+            "workers",
+            "batch_max_rows",
+            "batch_max_bytes",
+            "batch_flush_interval",
+            "retry_max_attempts",
+            "retry_initial",
+            "retry_max",
+        ],
+    )?
+    let rw: RemoteWriteDestConfig = RemoteWriteDestConfig.default()
+    if toml_str(t, "name")? is .Some(v) { rw.name = v }
+    if toml_str(t, "url")? is .Some(v) { rw.url = v }
+    if toml_duration_ms(t, "timeout")? is .Some(v) { rw.timeout_ms = v }
+    if toml_str(t, "bearer_token")? is .Some(v) { rw.bearer_token = v }
+    if toml_str(t, "bearer_token_file")? is .Some(v) { rw.bearer_token_file = v }
+    if toml_opt_table(t, "basic_auth")? is .Some(ba_tbl) {
+        rw.basic_auth = .Some(toml_parse_basic_auth(ba_tbl, "$section.basic_auth")?)
+    }
+    if toml_opt_table(t, "tls_config")? is .Some(tls_tbl) {
+        rw.tls_config = toml_parse_tls_config(tls_tbl, "$section.tls_config")?
+    }
+    if toml_bool(t, "allow_private_ips")? is .Some(v) { rw.allow_private_ips = v }
+    if toml_opt_table(t, "headers")? is .Some(hdr_tbl) {
+        rw.headers = toml_parse_labels(hdr_tbl)?
+    }
+    if toml_u64(t, "queue_size")? is .Some(v) { rw.queue_size = v }
+    if toml_u64(t, "workers")? is .Some(v) { rw.workers = v }
+    if toml_u64(t, "batch_max_rows")? is .Some(v) { rw.batch_max_rows = v }
+    if toml_size_bytes(t, "batch_max_bytes")? is .Some(v) { rw.batch_max_bytes = v }
+    if toml_duration_ms(t, "batch_flush_interval")? is .Some(v) { rw.batch_flush_ms = v }
+    if toml_u64(t, "retry_max_attempts")? is .Some(v) { rw.retry_max_attempts = v }
+    if toml_duration_ms(t, "retry_initial")? is .Some(v) { rw.retry_initial_ms = v }
+    if toml_duration_ms(t, "retry_max")? is .Some(v) { rw.retry_max_ms = v }
+    rw
+}
+
+priv fn toml_apply_remote_write(root: toml.Value, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(items) = toml_opt_array(root, "remote_write")? else { return }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let section: str = "remote_write[$i]"
+        if !(items[i] is toml.Value.Table { .. }) {
+            fail ConfigError { msg: "TOML option `$section` must be a table" }
+        }
+        cfg.remote_write.push(toml_parse_remote_write_dest(items[i], section)?)
+        i += 1u64
+    }
+}
+
 /// Parses a TOML configuration document into a validated `ScraperConfig`.
 pub fn parse_config_toml(input: str) -> ScraperConfig fails { ConfigError } {
     let root: toml.Value = try { toml.parse(input)? } catch {
@@ -648,10 +715,11 @@ pub fn parse_config_toml(input: str) -> ScraperConfig fails { ConfigError } {
     if !(root is toml.Value.Table { .. }) {
         fail ConfigError { msg: "TOML config root must be a table" }
     }
-    toml_check_allowed_keys(root, "root", ["global", "clickhouse", "sharding", "scrape_configs"])?
+    toml_check_allowed_keys(root, "root", ["global", "clickhouse", "remote_write", "sharding", "scrape_configs"])?
     let cfg: ScraperConfig = ScraperConfig.default()
     toml_apply_global(root, mut cfg)?
     toml_apply_clickhouse(root, mut cfg)?
+    toml_apply_remote_write(root, mut cfg)?
     toml_apply_sharding(root, mut cfg)?
     toml_apply_scrape_configs(root, mut cfg)?
     validate_scraper_config(cfg)?

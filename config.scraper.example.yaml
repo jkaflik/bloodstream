@@ -14,7 +14,7 @@ global:
   batch_max_rows: 10000
   batch_max_bytes: 4MiB
   batch_flush_ms: 2s
-  # Destination sink: "clickhouse" or "noop"
+  # Destination sink: "clickhouse", "noop", or "none" (use "none" for remote_write-only mode)
   sink: "clickhouse"
 
 clickhouse:
@@ -38,6 +38,31 @@ clickhouse:
   retry_max_attempts: 5
   retry_initial_ms: 1000
   retry_max_ms: 15000
+
+# --- Multi-destination Prometheus Remote Write 2.0 fan-out (uncomment to enable) ---
+# Each destination owns an independent bounded queue, batcher, worker pool, retry policy,
+# and TLS/auth configuration. Overflow on one destination never blocks or drops on others.
+# Combine with `global.sink: "clickhouse"` for dual-write fan-out, or set `global.sink: "none"`
+# to run in Remote Write-only mode.
+#
+# remote_write:
+#   - name: "mimir"
+#     url: "https://mimir.example.com/api/v1/push"
+#     timeout: 15s
+#     # bearer_token_file: "/etc/bloodstream/secrets/mimir.token"
+#     # tls_config:
+#     #   ca_file: "/etc/bloodstream/certs/mimir-ca.pem"
+#     allow_private_ips: false
+#     headers:
+#       X-Scope-OrgID: "tenant-a"
+#     queue_size: 64
+#     workers: 2
+#     batch_max_rows: 10000
+#     batch_max_bytes: 4MiB
+#     batch_flush_ms: 2s
+#     retry_max_attempts: 5
+#     retry_initial_ms: 1000
+#     retry_max_ms: 15000
 
 # --- Horizontal scaling, Target Allocator & HA replica identity (uncomment to enable) ---
 # Shard ownership (mode / shard_id / total_shards / target_allocator_url) is strictly

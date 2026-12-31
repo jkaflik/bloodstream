@@ -1,0 +1,362 @@
+/// Offline deterministic tests for `bs_scrape` Prometheus Remote Write 2.0 HTTP export.
+namespace bs_scrape
+
+priv fn prwe_test_hdr(
+    mut pool: bs_core.StringPool,
+    name: str,
+    svc: str,
+    inst: str,
+    desc: str,
+    unit: str,
+    start_ns: i64,
+    time_ns: i64,
+) -> bs_core.RowHeaderIds {
+    bs_core.RowHeaderIds {
+        metric_name_id: pool.intern(name)
+        service_name_id: pool.intern(svc)
+        instance_id: pool.intern(inst)
+        description_id: pool.intern(desc)
+        unit_id: pool.intern(unit)
+        start_time_ns: start_ns
+        time_ns: time_ns
+        flags: bs_core.FLAG_NONE
+    }
+}
+
+priv fn prwe_test_make_batch() -> bs_core.MetricBatch {
+    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let ts_ns: i64 = 1_700_000_010_000_000_000i64
+    let start_ns: i64 = 1_700_000_001_000_000_000i64
+
+    let ak_env: u32 = batch.strings.intern("env")
+    let av_prod: u32 = batch.strings.intern("prod")
+    let ak_route: u32 = batch.strings.intern("route")
+    let av_api: u32 = batch.strings.intern("/api")
+
+    // Gauge
+    let g_hdr: bs_core.RowHeaderIds = prwe_test_hdr(
+        mut batch.strings,
+        "mem_bytes",
+        "api",
+        "api-1:8080",
+        "Memory used",
+        "By",
+        0i64,
+        ts_ns,
+    )
+    batch.push_gauge_ids(g_hdr, 512.5f64, [ak_env], [av_prod], [], [], 0u64)
+
+    // Counter
+    let c_hdr: bs_core.RowHeaderIds = prwe_test_hdr(
+        mut batch.strings,
+        "http_requests_total",
+        "api",
+        "api-1:8080",
+        "Total requests",
+        "1",
+        start_ns,
+        ts_ns,
+    )
+    batch.push_sum_ids(
+        c_hdr,
+        42.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [ak_route, ak_env],
+        [av_api, av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // Classic Histogram
+    let h_hdr: bs_core.RowHeaderIds = prwe_test_hdr(
+        mut batch.strings,
+        "http_latency_seconds",
+        "api",
+        "api-1:8080",
+        "Request latency",
+        "s",
+        start_ns,
+        ts_ns,
+    )
+    batch.push_histogram_ids(
+        h_hdr,
+        10u64,
+        2.75f64,
+        [2u64, 5u64, 3u64],
+        [0.1f64, 0.5f64],
+        0.0f64,
+        0.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [ak_env],
+        [av_prod],
+        [],
+        [],
+        0u64,
+    )
+
+    // Summary
+    let s_hdr: bs_core.RowHeaderIds = prwe_test_hdr(
+        mut batch.strings,
+        "rpc_duration",
+        "rpc",
+        "rpc-1:7070",
+        "RPC duration summary",
+        "s",
+        start_ns,
+        ts_ns,
+    )
+    batch.push_summary_ids(
+        s_hdr,
+        50u64,
+        1.5f64,
+        [0.5f64, 0.99f64],
+        [0.01f64, 0.09f64],
+        [ak_route],
+        [av_api],
+        [],
+        [],
+        0u64,
+    )
+
+    batch
+}
+
+priv fn prwe_test_request_body_bytes(req: http.ClientRequest) -> Vec<u8> {
+    match req.body {
+        http.ClientBody.Bytes { data } => {
+            let out: Vec<u8> = Vec.with_capacity_u8(data.len())
+            out.push_bytes(data.view_of())
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn prwe_test_new_err_msg(cfg: RemoteWriteDestConfig) -> Option<str> {
+    try {
+        let _ = PreparedRemoteWrite.new(cfg, 0u64)?
+        .None
+    } catch {
+        ConfigError { msg } => .Some(msg),
+    }
+}
+
+/// First two `open` calls answer 503; the third attempt answers 204.
+priv layer PrweFlaky503TwiceClient: http.Client needs { http.Client, http.ClientStubCtrl } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let seen_before: u64 = http.ClientStubCtrl.request_count()
+        let resp: http.OpenedResponse = http.Client.open(req)?
+        if seen_before == 1u64 {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_post("/api/v1/write", 204u16, "")
+        }
+        resp
+    }
+    fn read_body(
+        mut handle: http.BodyHandle,
+        max_bytes: u64,
+    ) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(
+        reqs: [http.ClientRequest],
+        max_in_flight: u64,
+    ) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "prw_export sends PRW 2.0 Snappy payload with exact headers, auth, custom headers, and round-trips through bs_prw" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_cfg), std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/secrets")?
+        std.sys.Fs.write("/secrets/rw_token", std.bytes.of_str("  super-secret-rw-token\n"))?
+        http.ClientStubCtrl.on_post("/api/v1/write", 204u16, "")
+
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "primary"
+            url: "https://prom.example.com/api/v1/write"
+            bearer_token_file: "/secrets/rw_token"
+            headers: [("X-Scope-OrgID", "tenant-1")]
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let batch: bs_core.MetricBatch = prwe_test_make_batch()
+        let outcome: RemoteWriteOutcome = sender.send_batch(batch)?
+
+        assert outcome.samples == 4u64
+        assert outcome.bytes_sent > 0u64
+        assert outcome.retries == 0u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0u64]
+        assert req.headers.get("Content-Type") == .Some(PRW2_CONTENT_TYPE)
+        assert req.headers.get("Content-Encoding") == .Some("snappy")
+        assert req.headers.get("X-Prometheus-Remote-Write-Version") == .Some(PRW2_VERSION_HEADER)
+        assert req.headers.get("User-Agent") == .Some("bloodstream-scraper/0.1.0")
+        assert req.headers.get("Authorization") == .Some("Bearer super-secret-rw-token")
+        assert req.headers.get("X-Scope-OrgID") == .Some("tenant-1")
+
+        let captured: Vec<u8> = prwe_test_request_body_bytes(req)
+        assert captured.len() == outcome.bytes_sent
+
+        let decoded: bs_prw.TypedDecodeResult = bs_prw.decode_snappy_v2_typed(
+            captured.view_of(),
+            bs_prw.DecodeOptions.default(),
+        )?
+        let out: bs_core.MetricBatch = decoded.batch
+        let pool: bs_core.StringPool = out.strings
+        assert out.gauges.common.rows == 1u64
+        assert pool.get_str(out.gauges.common.metric_name_ids[0u64]) == "mem_bytes"
+        assert out.gauges.values[0u64] == 512.5f64
+
+        assert out.sums.common.rows == 1u64
+        assert pool.get_str(out.sums.common.metric_name_ids[0u64]) == "http_requests_total"
+        assert out.sums.values[0u64] == 42.0f64
+
+        assert out.histograms.common.rows == 1u64
+        assert pool.get_str(out.histograms.common.metric_name_ids[0u64]) == "http_latency_seconds"
+        assert out.histograms.counts[0u64] == 10u64
+        assert out.histograms.sums[0u64] == 2.75f64
+
+        assert out.summaries.common.rows == 1u64
+        assert pool.get_str(out.summaries.common.metric_name_ids[0u64]) == "rpc_duration"
+        assert out.summaries.counts[0u64] == 50u64
+        assert out.summaries.sums[0u64] == 1.5f64
+    }
+}
+
+test "prw_export retries transient 503 and recovers on attempt 3" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_cfg), std.sys.Clock.Test, PrweFlaky503TwiceClient } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 503u16, "temporarily unavailable")
+
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "flaky"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 4u64
+            retry_initial_ms: 50u64
+            retry_max_ms: 200u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let batch: bs_core.MetricBatch = prwe_test_make_batch()
+        let outcome: RemoteWriteOutcome = sender.send_batch(batch)?
+
+        assert outcome.samples == 4u64
+        assert outcome.bytes_sent > 0u64
+        assert outcome.retries == 2u64
+        assert http.ClientStubCtrl.requests().len() == 3u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        // Equal-jittered 50ms + 100ms backoff sleeps within [75ms, 150ms].
+        let slept_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert slept_ns >= 75_000_000u64 && slept_ns <= 150_000_000u64
+    }
+}
+
+test "prw_export fails fast without retrying permanent 400 and bounds retries on sustained 503 outage" {
+    let stub_400: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_400), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 400u16, "bad protobuf payload")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "perm-fail"
+            url: "https://prom.example.com/api/v1/write?secret=do-not-leak"
+            retry_max_attempts: 5u64
+            retry_initial_ms: 25u64
+            retry_max_ms: 100u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let failed_400: bool = try {
+            let _ = sender.send_batch(prwe_test_make_batch())?
+            false
+        } catch {
+            err => match err {
+                bs_core.SinkError { kind, status_code, msg } => {
+                    assert kind == bs_core.SinkErrorKind.Permanent
+                    assert status_code == 400u16
+                    assert msg.contains("bad protobuf payload")
+                    assert !msg.contains("do-not-leak")
+                    true
+                },
+            }
+        }
+        assert failed_400
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        assert std.sys.Clock.TestControl.reading() == 0u64
+    }
+
+    let stub_503: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move stub_503), std.sys.Clock.Test } {
+        http.ClientStubCtrl.on_post("/api/v1/write", 503u16, "overloaded")
+        let cfg: RemoteWriteDestConfig = RemoteWriteDestConfig {
+            name: "outage"
+            url: "https://prom.example.com/api/v1/write"
+            retry_max_attempts: 3u64
+            retry_initial_ms: 25u64
+            retry_max_ms: 100u64
+        }
+        let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
+        let failed_503: bool = try {
+            let _ = sender.send_batch(prwe_test_make_batch())?
+            false
+        } catch {
+            err => match err {
+                bs_core.SinkError { kind, status_code, msg } => {
+                    assert kind == bs_core.SinkErrorKind.Retryable
+                    assert status_code == 503u16
+                    assert msg.contains("overloaded")
+                    true
+                },
+            }
+        }
+        assert failed_503
+        assert http.ClientStubCtrl.requests().len() == 3u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+        // Equal-jittered 25ms + 50ms backoff sleeps within [37.5ms, 75ms].
+        let slept_ns: u64 = std.sys.Clock.TestControl.reading()
+        assert slept_ns >= 37_500_000u64 && slept_ns <= 75_000_000u64
+    }
+}
+
+test "prw_export validates fail-closed TLS and embedded URL credentials" {
+    let e_insecure: Option<str> = prwe_test_new_err_msg(RemoteWriteDestConfig {
+        name: "tls-insecure"
+        url: "https://prom.example.com/api/v1/write"
+        tls_config: TlsClientConfig { insecure_skip_verify: true }
+    })
+    assert e_insecure is .Some(msg) && msg.contains("insecure_skip_verify")
+
+    let e_mtls: Option<str> = prwe_test_new_err_msg(RemoteWriteDestConfig {
+        name: "tls-mtls"
+        url: "https://prom.example.com/api/v1/write"
+        tls_config: TlsClientConfig { cert_file: "/etc/cert.pem", key_file: "/etc/key.pem" }
+    })
+    assert e_mtls is .Some(msg) && msg.contains("mTLS")
+
+    let e_sni: Option<str> = prwe_test_new_err_msg(RemoteWriteDestConfig {
+        name: "tls-sni"
+        url: "https://prom.example.com/api/v1/write"
+        tls_config: TlsClientConfig { server_name: "other.example.com" }
+    })
+    assert e_sni is .Some(msg) && msg.contains("server_name")
+
+    let e_creds: Option<str> = prwe_test_new_err_msg(RemoteWriteDestConfig {
+        name: "embedded-creds"
+        url: "https://alice:hunter2@prom.example.com/api/v1/write"
+    })
+    assert e_creds is .Some(msg) && msg.contains("embedded credentials") && !msg.contains("hunter2")
+
+    let e_conflict: Option<str> = prwe_test_new_err_msg(RemoteWriteDestConfig {
+        name: "auth-conflict"
+        url: "https://prom.example.com/api/v1/write"
+        bearer_token: "tok"
+        basic_auth: .Some(BasicAuthConfig { username: "u", password: "p" })
+    })
+    assert e_conflict is .Some(msg) && msg.contains("mutually exclusive")
+}

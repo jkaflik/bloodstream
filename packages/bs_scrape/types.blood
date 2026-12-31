@@ -441,6 +441,43 @@ pub fn ShardingConfig.default() -> ShardingConfig {
     ShardingConfig {}
 }
 
+/// Prometheus Remote Write 2.0 destination settings with independent bounded queue,
+/// batching, and retry policy. Omits `Show` so credentials cannot be formatted into logs.
+@derive(Eq)
+pub struct RemoteWriteDestConfig {
+    pub name: str = ""
+    pub url: str = ""
+    pub timeout_ms: u64 = 15_000u64
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = false
+    pub headers: Vec<(str, str)> = []
+    pub queue_size: u64 = 64u64
+    pub workers: u64 = 2u64
+    pub batch_max_rows: u64 = 10_000u64
+    pub batch_max_bytes: u64 = 4_194_304u64
+    pub batch_flush_ms: u64 = 2_000u64
+    pub retry_max_attempts: u64 = 5u64
+    pub retry_initial_ms: u64 = 1_000u64
+    pub retry_max_ms: u64 = 15_000u64
+}
+
+pub fn RemoteWriteDestConfig.default() -> RemoteWriteDestConfig {
+    RemoteWriteDestConfig {}
+}
+
+/// Returns the effective metric-label destination name for `rw` at index `idx`.
+pub fn RemoteWriteDestConfig.effective_name(rw: RemoteWriteDestConfig, idx: u64) -> str {
+    let trimmed: str = rw.name.trim()
+    if !trimmed.is_empty() {
+        trimmed
+    } else {
+        "remote_write_$idx"
+    }
+}
+
 /// Canonical top-level scraper configuration shared by YAML and TOML loaders.
 /// Intentionally omits `Show` so credentials cannot be formatted into logs.
 @derive(Eq)
@@ -458,6 +495,7 @@ pub struct ScraperConfig {
     pub batch_flush_ms: u64 = 2_000u64
     pub sink: str = "clickhouse"
     pub clickhouse: ClickHouseDestConfig = ClickHouseDestConfig {}
+    pub remote_write: Vec<RemoteWriteDestConfig> = []
     pub sharding: ShardingConfig = ShardingConfig {}
     pub scrape_configs: Vec<ScrapeJobConfig> = []
 }
@@ -754,8 +792,15 @@ pub fn validate_scraper_config(cfg: ScraperConfig) fails { ConfigError } {
     if cfg.batch_max_bytes == 0u64 {
         fail ConfigError { msg: "batch_max_bytes must be >= 1" }
     }
-    if !std.text.eq_ignore_ascii_case(cfg.sink, "clickhouse") && !std.text.eq_ignore_ascii_case(cfg.sink, "noop") {
-        fail ConfigError { msg: "invalid sink `${cfg.sink}` (expected clickhouse or noop)" }
+    let is_sink_none: bool = std.text.eq_ignore_ascii_case(cfg.sink, "none")
+    if !std.text.eq_ignore_ascii_case(cfg.sink, "clickhouse")
+        && !std.text.eq_ignore_ascii_case(cfg.sink, "noop")
+        && !is_sink_none
+    {
+        fail ConfigError { msg: "invalid sink `${cfg.sink}` (expected clickhouse, noop, or none)" }
+    }
+    if is_sink_none && cfg.remote_write.is_empty() {
+        fail ConfigError { msg: "sink `none` requires at least one remote_write destination" }
     }
     if cfg.default_scrape_interval_ms == 0u64 {
         fail ConfigError { msg: "global scrape_interval must be > 0" }
@@ -897,6 +942,71 @@ pub fn validate_scraper_config(cfg: ScraperConfig) fails { ConfigError } {
         ji += 1u64
     }
     validate_sharding_config(cfg.sharding)?
+    validate_remote_write_configs(cfg.remote_write.view_of(), cfg.sink)?
+}
+
+/// Validates all configured Remote Write 2.0 destinations, enforcing URL safety,
+/// fail-closed TLS, auth mutual exclusion, bounded queue/worker limits, and unique names.
+pub fn validate_remote_write_configs(dests: [RemoteWriteDestConfig], primary_sink: str) fails { ConfigError } {
+    let seen_names: Vec<str> = []
+    if !std.text.eq_ignore_ascii_case(primary_sink, "none") {
+        seen_names.push(primary_sink.clone())
+    }
+    let i: u64 = 0u64
+    while i < dests.len() {
+        let rw: RemoteWriteDestConfig = dests[i]
+        let eff_name: str = rw.effective_name(i)
+        let si: u64 = 0u64
+        while si < seen_names.len() {
+            if std.text.eq_ignore_ascii_case(seen_names[si], eff_name) {
+                fail ConfigError { msg: "remote_write[$i]: duplicate destination name `$eff_name`" }
+            }
+            si += 1u64
+        }
+        seen_names.push(eff_name.clone())
+
+        if rw.url.trim().is_empty() {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must not be empty" }
+        }
+        if !(rw.url.starts_with("http://") || rw.url.starts_with("https://")) {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must start with http:// or https://" }
+        }
+        let se: u64 = if rw.url.starts_with("https://") { 8u64 } else { 7u64 }
+        if authority_has_userinfo(rw.url, se) {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): url must not contain embedded credentials" }
+        }
+        if rw.timeout_ms == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): timeout must be > 0" }
+        }
+        if rw.queue_size == 0u64 || rw.queue_size > MAX_QUEUE_SIZE_LIMIT {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): queue_size must be between 1 and $MAX_QUEUE_SIZE_LIMIT" }
+        }
+        if rw.workers == 0u64 || rw.workers > MAX_WORKERS_LIMIT {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): workers must be between 1 and $MAX_WORKERS_LIMIT" }
+        }
+        if rw.batch_max_rows == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): batch_max_rows must be >= 1" }
+        }
+        if rw.batch_max_bytes == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): batch_max_bytes must be >= 1" }
+        }
+        if rw.retry_max_attempts == 0u64 {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): retry_max_attempts must be >= 1" }
+        }
+        if !rw.bearer_token.is_empty() && !rw.bearer_token_file.is_empty() {
+            fail ConfigError { msg: "remote_write[$i] (`$eff_name`): bearer_token and bearer_token_file are mutually exclusive" }
+        }
+        if rw.basic_auth is .Some(ba) {
+            if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                fail ConfigError { msg: "remote_write[$i] (`$eff_name`): basic_auth password and password_file are mutually exclusive" }
+            }
+            if !rw.bearer_token.is_empty() || !rw.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "remote_write[$i] (`$eff_name`): basic_auth and bearer_token are mutually exclusive" }
+            }
+        }
+        validate_tls_config(rw.tls_config, "remote_write[$i]")?
+        i += 1u64
+    }
 }
 
 priv fn is_valid_prom_ext_label_name(name: str) -> bool {
