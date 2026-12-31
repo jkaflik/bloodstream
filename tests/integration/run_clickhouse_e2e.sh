@@ -1462,7 +1462,7 @@ EOF
   fi
 
   local up_cnt
-  up_cnt="$(ch_query "SELECT countIf(Value = 1) FROM default.otel_metrics_gauge WHERE MetricName = 'up' AND Attributes['job'] = 'e2e-fixture'")"
+  up_cnt="$(ch_query "SELECT countIf(Value = 1) FROM default.otel_metrics_gauge WHERE MetricName = 'up' AND ServiceName = 'e2e-fixture'")"
   (( up_cnt > 0 )) || die "Scenario 6: expected synthetic up=1 rows in otel_metrics_gauge"
 
   local hist_check
