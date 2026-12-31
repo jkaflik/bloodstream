@@ -618,6 +618,10 @@ priv fn write_native_column_data(
                 i += 1u64
             }
         },
+        .Sparse(sp) => {
+            let dense: bh_types.ColumnData = sp.to_dense()
+            write_native_column_data(dense, dt, mut out)
+        },
     }
 }
 

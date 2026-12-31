@@ -9,7 +9,7 @@ Package {
             name: "bh_types"
             source: .Git {
                 url: "https://github.com/sdairs/bloodhouse.git"
-                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                rev: "cb75e036852055935f3af6e546ca5947dfdb2ed8"
                 path: "packages/bh_types"
             }
         }
@@ -17,13 +17,15 @@ Package {
             name: "bh_codec"
             source: .Git {
                 url: "https://github.com/sdairs/bloodhouse.git"
-                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                rev: "af2dcf22961fd021e1f876f8a68e0c09f3a68996"
                 path: "packages/bh_codec"
             }
         }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "lz4", source: .Blood }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "uint", source: .Blood }
     ]
 }

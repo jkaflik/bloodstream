@@ -1,5 +1,5 @@
 Workspace {
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     members: [
         "packages/bs_core",
         "packages/bs_prw",
@@ -15,7 +15,6 @@ Workspace {
         "tools/bs_chaos",
     ]
     grants: [
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

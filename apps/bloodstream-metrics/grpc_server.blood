@@ -564,7 +564,7 @@ priv fn run_grpc_conn_from_ch(
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: MetricsTelemetry,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let conn_fd: std.os.Fd = match (try conn_ch.recv()) {
         .Ok(fd) => move fd,
         .Err(_) => return,
@@ -579,7 +579,7 @@ priv fn run_grpc_conn(
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: MetricsTelemetry,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let h2_res: Result<http.H2Socket, http.FetchError> = try {
         http.H2Socket.accept(move conn_fd, grpc_h2_config(max_body_bytes))?
     }
@@ -723,7 +723,7 @@ priv fn run_grpc_server_from_ch(
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: MetricsTelemetry,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let listener: std.os.Fd = match (try listener_ch.recv()) {
         .Ok(fd) => move fd,
         .Err(_) => return,
@@ -750,7 +750,7 @@ priv fn run_grpc_server_on_listener(
     queued_bytes: std.sync.Shared<std.sync.Atomic<u64>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     pm: MetricsTelemetry,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     let cap: u64 = if max_conns < 1u64 { 1u64 } else { max_conns }
     let nb_res: Result<(), std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(listener, true)?

@@ -4,7 +4,7 @@
 
 # Bloodstream
 
-Experimental, high-efficiency telemetry ingestion suite for **ClickHouse** implemented in 100% pure [Blood](https://github.com/anomalyco/blood) — zero FFI, zero `unsafe`.
+Experimental, high-efficiency telemetry ingestion suite for **ClickHouse** implemented in [Blood](https://github.com/anomalyco/blood) — zero `unsafe`, with TLS 1.3 backed by statically linked AWS-LC (`tls.awslc`).
 
 Ships three purpose-built binaries targeting OpenTelemetry ClickHouse schemas directly:
 - **`bloodstream-prw`** — Prometheus Remote Write 2.0 metrics writer (`otel_metrics_gauge`)
@@ -15,7 +15,7 @@ ClickHouse wire encoding and block compression framing interoperate with [BloodH
 
 </div>
 
-> **Experimental / Pre-alpha:** Blood and its TLS stack (`pkg/tls`, `pkg/http/tls`) are pre-alpha and unaudited. Use Bloodstream for experiments, benchmarks, and shadow-write evaluation rather than mission-critical production traffic.
+> **Experimental / Pre-alpha:** Blood and its TLS bindings (`pkg/tls`, `pkg/tls/awslc`) are pre-alpha and unaudited. Use Bloodstream for experiments, benchmarks, and shadow-write evaluation rather than mission-critical production traffic.
 
 ---
 
@@ -315,7 +315,7 @@ Default typed OTel table names are configured under `[clickhouse]` in TOML (`ote
 
 ## Building and Running
 
-Requires [Blood `0.0.25`](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and Clang 16+.
+Requires [Blood `0.0.28`](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Clang 16+.
 
 ```sh
 blood pkg lock

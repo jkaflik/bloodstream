@@ -1239,6 +1239,7 @@ test "OTLP/gRPC loopback server exports identity and gzip batches, rejects inval
         std.sys.Dns.Live,
         std.sys.Stdio.Null,
         std.tasks.PoolTasks,
+        tls.Disabled,
         http.DnsLookup,
         http.Client.Stub(move stub_cfg),
     } {

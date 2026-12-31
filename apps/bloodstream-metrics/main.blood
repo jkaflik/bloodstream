@@ -849,6 +849,7 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let listen_ip: u32 = try {
         parse_ipv4_addr(cfg.listen_addr)?
@@ -1108,7 +1109,7 @@ priv fn run_agent(cfg: MetricsAppConfig) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         let cfg: MetricsAppConfig = try {
             load_config(std.os.args().view_of())?
         } catch {

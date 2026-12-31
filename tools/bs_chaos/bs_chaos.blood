@@ -1121,7 +1121,7 @@ priv fn print_report(report: ChaosReport) needs { std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.tasks.PoolTasks, std.sys.Host, http.DnsLookup } {
+    provide { std.tasks.PoolTasks, std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live } {
         let parsed: ParsedCli = read_cli()
         if parsed.help {
             stdout_line(usage_text())

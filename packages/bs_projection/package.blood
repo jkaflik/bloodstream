@@ -9,10 +9,11 @@ Package {
             name: "bh_types"
             source: .Git {
                 url: "https://github.com/sdairs/bloodhouse.git"
-                rev: "256a4fbf5504d21996bbcdf6a0aed2e2fab7330c"
+                rev: "cb75e036852055935f3af6e546ca5947dfdb2ed8"
                 path: "packages/bh_types"
             }
         }
         Dep { name: "toml", source: .Blood }
+        Dep { name: "uint", source: .Blood }
     ]
 }

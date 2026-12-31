@@ -1413,7 +1413,7 @@ priv fn run_k8s_refresher_task(
     k8s_refresh_needed: std.sync.Shared<std.sync.Atomic<bool>>,
     k8s_warm: std.sync.Shared<std.sync.Atomic<bool>>,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks, tls.Tls } {
     if cfg.node_name.is_empty() {
         std.sys.Stdio.eprintln("bloodstream-otel: K8s enrichment disabled because K8S_NODE_NAME / BLOODSTREAM_NODE_NAME is empty")
         std.sync.Shared.with(k8s_warm, |a| { a.store(true, std.sync.Ordering.Release) })
@@ -1480,6 +1480,7 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
     std.sys.Process,
     std.sys.Stdio,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let listen_ip: u32 = try {
         parse_ipv4_addr(cfg.listen_addr)?
@@ -1699,7 +1700,7 @@ priv fn run_agent(cfg: OtelConfig) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         let cfg: OtelConfig = try {
             load_config()?
         } catch {

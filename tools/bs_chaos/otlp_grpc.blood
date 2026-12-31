@@ -164,7 +164,7 @@ priv fn open_otlp_grpc_channel(
     url: str,
     timeout_ms: u64,
 ) -> grpc.Channel
-needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls }
 fails { http.BadUrl, grpc.Status } {
     let parsed: http.Url = http.parse_url(url)?
     let limits: grpc.EnvelopeLimits = grpc.EnvelopeLimits {
@@ -202,7 +202,7 @@ priv fn otlp_grpc_chaos_worker(
     cfg: ChaosConfig,
     next_index: std.sync.Atomic<u64>,
     aggregate: std.sync.Shared<std.sync.Mutex<ChaosReport>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } {
     if cfg.requests == 0u64 {
         return
     }
@@ -252,7 +252,7 @@ priv fn otlp_grpc_chaos_worker(
 
 /// Runs `cfg.requests` generated OTLP/gRPC metrics chaos requests across `cfg.workers` concurrent tasks.
 pub fn run_otlp_grpc_chaos(cfg: ChaosConfig) -> ChaosReport
-needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } {
+needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, tls.Tls } {
     let start_ns: u64 = std.sys.Clock.now()
     let worker_count: u64 = if cfg.workers == 0u64 { 1u64 } else { cfg.workers }
     let next_index: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
