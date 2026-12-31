@@ -1,0 +1,16 @@
+/// `bs_scrape`: Native Prometheus scraping, service discovery, relabeling, and typed metric ingestion.
+Package {
+    name: "bs_scrape"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bs_core" }
+        Dep { name: "bs_pipeline", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

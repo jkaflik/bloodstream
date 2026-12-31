@@ -48,6 +48,7 @@ jobs:
           blood build bloodstream.main --release -o bloodstream-prw
           blood build bloodstream_otel.main --release -o bloodstream-otel
           blood build bloodstream_metrics.main --release -o bloodstream-metrics
+          blood build bloodstream_scraper.main --release -o bloodstream-scraper
           blood build bs_chaos.main --release -o bs_chaos
 
       - name: Upload test binaries
@@ -57,6 +58,7 @@ jobs:
           path: |
             bloodstream-prw
             bloodstream-metrics
+            bloodstream-scraper
             bs_chaos
           retention-days: 1
           if-no-files-found: error
@@ -76,7 +78,7 @@ jobs:
           name: bloodstream-ci-binaries
 
       - name: Make binaries executable
-        run: chmod +x ./bloodstream-prw ./bloodstream-metrics ./bs_chaos
+        run: chmod +x ./bloodstream-prw ./bloodstream-metrics ./bloodstream-scraper ./bs_chaos
 
       - name: Run ClickHouse E2E integration tests
         run: |
@@ -102,6 +104,8 @@ jobs:
           - target: otel
             legacy_alias: "false"
           - target: metrics
+            legacy_alias: "false"
+          - target: scraper
             legacy_alias: "false"
     steps:
       - name: Checkout

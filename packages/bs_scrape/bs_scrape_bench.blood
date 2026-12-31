@@ -1,0 +1,118 @@
+/// Micro-benchmarks for `bs_scrape`: Prometheus 0.0.4 text exposition parsing.
+namespace bs_scrape
+
+priv fn build_bench_prom_text_1k() -> Vec<u8> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131_072u64)
+    let fam: u64 = 0u64
+    while fam < 10u64 {
+        buf.push_str("# HELP app_service_gauge_${fam} Synthetic gauge family ${fam} for parser benchmarking.\n")
+        buf.push_str("# TYPE app_service_gauge_${fam} gauge\n")
+        let s: u64 = 0u64
+        while s < 100u64 {
+            let zone_idx: u64 = s % 3u64
+            let val: f64 = ((fam * 100u64) + s).to_f64() * 0.25f64
+            buf.push_str("app_service_gauge_${fam}{env=\"prod\",cluster=\"eu-west-1\",service=\"api-${fam}\",pod=\"pod-${s}\",zone=\"az-${zone_idx}\"} ${val}\n")
+            s += 1u64
+        }
+        fam += 1u64
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn make_bench_ctx() -> ParseTargetContext {
+    ParseTargetContext {
+        job_name: "bench-api"
+        instance: "10.0.0.10:9090"
+        target_labels: [("job", "bench-api"), ("instance", "10.0.0.10:9090"), ("region", "eu-west-1")]
+        scrape_time_ns: 1_798_420_000_000_000_000i64
+        honor_labels: false
+        honor_timestamps: true
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+    }
+}
+
+priv fn parse_chunked_4k(
+    data: [u8],
+    ctx: ParseTargetContext,
+    mut batch: bs_core.SampleBatch,
+    mut scratch: ScrapeScratch,
+) -> ScrapeStats fails { ScrapeError } {
+    let parser: TextParser = TextParser.new(ctx)
+    let chunk_size: u64 = 4_096u64
+    let pos: u64 = 0u64
+    while pos < data.len {
+        let end: u64 = if pos + chunk_size < data.len { pos + chunk_size } else { data.len }
+        parser.feed(data[pos..end], mut batch, mut scratch)?
+        pos = end
+    }
+    parser.finish(mut batch, mut scratch)?
+}
+
+pub fn bench_parse_prometheus_text_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = build_bench_prom_text_1k()
+    let ctx: ParseTargetContext = make_bench_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Sanity-check fixture before timing.
+    let probe_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+    let probe_stats: ScrapeStats = parse_prometheus_text(
+        payload.view_of(),
+        ctx,
+        mut probe_batch,
+        mut scratch,
+    ) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert probe_stats.samples_scraped == 1_000u64
+    assert probe_stats.samples_emitted == 1_000u64
+    assert probe_batch.len() == 1_000u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scratch.reset()
+        let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+        match (try parse_prometheus_text(payload.view_of(), ctx, mut batch, mut scratch)) {
+            .Ok(_) => acc = std.u64.wrapping_add(acc, batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}
+
+pub fn bench_parse_prometheus_text_chunked_1k(mut b: std.perf.Bencher) -> u64 {
+    let payload: Vec<u8> = build_bench_prom_text_1k()
+    let ctx: ParseTargetContext = make_bench_ctx()
+    let scratch: ScrapeScratch = ScrapeScratch.new()
+
+    // Sanity-check fixture before timing.
+    let probe_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+    let probe_stats: ScrapeStats = parse_chunked_4k(
+        payload.view_of(),
+        ctx,
+        mut probe_batch,
+        mut scratch,
+    ) catch {
+        _ => {
+            assert false
+            ScrapeStats.empty()
+        },
+    }
+    assert probe_stats.samples_scraped == 1_000u64
+    assert probe_stats.samples_emitted == 1_000u64
+    assert probe_batch.len() == 1_000u64
+
+    let acc: u64 = 0u64
+    while b.step() {
+        scratch.reset()
+        let batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(1_000u64)
+        match (try parse_chunked_4k(payload.view_of(), ctx, mut batch, mut scratch)) {
+            .Ok(_) => acc = std.u64.wrapping_add(acc, batch.len()),
+            .Err(_) => (),
+        }
+    }
+    acc
+}

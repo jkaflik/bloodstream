@@ -1,0 +1,729 @@
+/// Offline deterministic tests for `bs_scrape` HTTP scrape fetching, bounded
+/// decompression, authentication, TLS fail-closed checks, and synthetic scrape metrics.
+namespace bs_scrape
+
+priv fn make_http_test_target(url: str) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: "node"
+        instance: "10.0.0.1:9100"
+        url: url.clone()
+        labels: [("job", "node"), ("instance", "10.0.0.1:9100"), ("env", "prod")]
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_500u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: 0u64
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn make_http_stub_route(
+    path: str,
+    status: u16,
+    move headers: http.ClientHeaders,
+    move body: Vec<u8>,
+    chunk_size: u64,
+) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_chunk_size(chunk_size)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: path.clone() },
+            status,
+            move headers,
+            move body,
+        ))
+}
+
+test "plaintext streaming scrape sets expected headers, streams chunks, and counts bytes" {
+    let payload: str = "# TYPE up gauge\nup 1\nnode_load1 0.42\n"
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        7u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let received: Vec<u8> = []
+        let chunk_count: u64 = 0u64
+
+        let (wire_bytes, decoded_bytes): (u64, u64) = fetch_and_stream_scrape(
+            target,
+            mut scratch,
+            |chunk: [u8]| -> Result<(), ScrapeError> {
+                received.push_bytes(chunk)
+                chunk_count += 1u64
+                .Ok(())
+            },
+        )?
+
+        assert wire_bytes == payload.len()
+        assert decoded_bytes == payload.len()
+        assert chunk_count > 1u64
+        assert std.text.from_utf8_slice(received.view_of())? == payload
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Accept") == .Some("text/plain;version=0.0.4;q=1.0,*/*;q=0.1")
+        assert reqs[0u64].headers.get("Accept-Encoding") == .Some("gzip, zstd")
+        assert reqs[0u64].headers.get("User-Agent") == .Some("bloodstream-scraper/0.1.0")
+        assert reqs[0u64].headers.get("X-Prometheus-Scrape-Timeout-Seconds") == .Some("10.5")
+    }
+}
+
+test "gzip-compressed scrape response streams and decompresses accurately" {
+    let payload: str = ""
+    for i in 0u64..120u64 {
+        payload.push("metric_sample{idx=\"$i\"} $i\n")
+    }
+    let compressed: Vec<u8> = std.compress.gzip.compress(payload)
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Encoding", " GZIP ")?
+    let wire_len: u64 = compressed.len()
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/metrics",
+        200u16,
+        move hdrs,
+        move compressed,
+        16u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let received: Vec<u8> = []
+
+        let (wire_bytes, decoded_bytes): (u64, u64) = fetch_and_stream_scrape(
+            target,
+            mut scratch,
+            |chunk: [u8]| -> Result<(), ScrapeError> {
+                received.push_bytes(chunk)
+                .Ok(())
+            },
+        )?
+
+        assert wire_bytes == wire_len
+        assert decoded_bytes == payload.len()
+        assert std.text.from_utf8_slice(received.view_of())? == payload
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "zstd-compressed scrape response streams and decompresses accurately" {
+    let payload: str = ""
+    for i in 0u64..120u64 {
+        payload.push("zstd_metric{idx=\"$i\"} $i\n")
+    }
+    let compressed: Vec<u8> = std.compress.zstd.compress(payload)
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Encoding", "zstd")?
+    let wire_len: u64 = compressed.len()
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/metrics",
+        200u16,
+        move hdrs,
+        move compressed,
+        16u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let received: Vec<u8> = []
+
+        let (wire_bytes, decoded_bytes): (u64, u64) = fetch_and_stream_scrape(
+            target,
+            mut scratch,
+            |chunk: [u8]| -> Result<(), ScrapeError> {
+                received.push_bytes(chunk)
+                .Ok(())
+            },
+        )?
+
+        assert wire_bytes == wire_len
+        assert decoded_bytes == payload.len()
+        assert std.text.from_utf8_slice(received.view_of())? == payload
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "gzip bomb fails with BodyTooLarge before exceeding body_size_limit" {
+    let big: Vec<u8> = Vec.with_capacity_u8(65_536u64)
+    for _ in 0u64..65_536u64 {
+        big.push('a')
+    }
+    let bomb: Vec<u8> = std.compress.gzip.compress(big.view_of())
+    assert bomb.len() < 1_024u64
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Encoding", "gzip")?
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/metrics",
+        200u16,
+        move hdrs,
+        move bomb,
+        64u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        target.body_size_limit = 4_096u64
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let seen_bytes: u64 = 0u64
+
+        let res: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                target,
+                mut scratch,
+                |chunk: [u8]| -> Result<(), ScrapeError> {
+                    seen_bytes += chunk.len()
+                    .Ok(())
+                },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+
+        match res {
+            .Err(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+            .Ok(_) => assert false,
+        }
+        assert seen_bytes <= 4_096u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "uncompressed response exceeding body_size_limit fails with BodyTooLarge" {
+    let body: Vec<u8> = Vec.with_capacity_u8(2_048u64)
+    for _ in 0u64..2_048u64 {
+        body.push('x')
+    }
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        move body,
+        256u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        target.body_size_limit = 1_000u64
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+
+        let res: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                target,
+                mut scratch,
+                |_chunk: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+
+        match res {
+            .Err(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "non-200 HTTP status fails with HttpStatus and preserves status_code" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/err500" },
+            500u16,
+            "internal error",
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/err404" },
+            404u16,
+            "not found",
+        ))
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let t500: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/err500")
+        let s1: ScrapeScratch = ScrapeScratch.new()
+        let r500: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(t500, mut s1, |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) })?)
+        } catch {
+            err => .Err(err),
+        }
+        match r500 {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 500u16
+            },
+            .Ok(_) => assert false,
+        }
+
+        let t404: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/err404")
+        let s2: ScrapeScratch = ScrapeScratch.new()
+        let r404: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(t404, mut s2, |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) })?)
+        } catch {
+            err => .Err(err),
+        }
+        match r404 {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 404u16
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "unsupported and stacked Content-Encoding fail with Decompress" {
+    let hdr_stacked: http.ClientHeaders = http.ClientHeaders.new()
+    hdr_stacked.set("Content-Encoding", "gzip, gzip")?
+    let hdr_br: http.ClientHeaders = http.ClientHeaders.new()
+    hdr_br.set("Content-Encoding", "br")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/stacked" },
+            200u16,
+            move hdr_stacked,
+            std.bytes.of_str("data"),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/br" },
+            200u16,
+            move hdr_br,
+            std.bytes.of_str("data"),
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let t1: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/stacked")
+        let s1: ScrapeScratch = ScrapeScratch.new()
+        let r1: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(t1, mut s1, |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) })?)
+        } catch {
+            err => .Err(err),
+        }
+        match r1 {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Decompress,
+            .Ok(_) => assert false,
+        }
+
+        let t2: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/br")
+        let s2: ScrapeScratch = ScrapeScratch.new()
+        let r2: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(t2, mut s2, |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) })?)
+        } catch {
+            err => .Err(err),
+        }
+        match r2 {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Decompress,
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "authentication headers cover bearer, bearer_file, basic password, basic password_file, and missing file" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/etc/secrets")?
+        std.sys.Fs.write("/etc/secrets/token", std.bytes.of_str("  file-tok-123\n"))?
+        std.sys.Fs.write("/etc/secrets/pass", std.bytes.of_str("s3cr3t\n"))?
+
+        // 1. Direct bearer token
+        let t_bearer: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        t_bearer.bearer_token = "direct-tok"
+        t_bearer.compression = false
+        let req_bearer: http.ClientRequest = build_scrape_request(t_bearer)?
+        assert req_bearer.headers.get("Authorization") == .Some("Bearer direct-tok")
+        assert req_bearer.headers.get("Accept-Encoding") == .Some("identity")
+
+        // 2. Bearer token from file (trimmed)
+        let t_bearer_file: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        t_bearer_file.bearer_token_file = "/etc/secrets/token"
+        let req_bearer_file: http.ClientRequest = build_scrape_request(t_bearer_file)?
+        assert req_bearer_file.headers.get("Authorization") == .Some("Bearer file-tok-123")
+
+        // 3. Basic auth with inline password ("alice:pw" -> "YWxpY2U6cHc=")
+        let t_basic: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        t_basic.basic_auth = .Some(BasicAuthConfig { username: "alice", password: "pw" })
+        let req_basic: http.ClientRequest = build_scrape_request(t_basic)?
+        assert req_basic.headers.get("Authorization") == .Some("Basic YWxpY2U6cHc=")
+
+        // 4. Basic auth with password_file (trimmed)
+        let t_basic_file: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        t_basic_file.basic_auth = .Some(BasicAuthConfig {
+            username: "bob",
+            password_file: "/etc/secrets/pass",
+        })
+        let req_basic_file: http.ClientRequest = build_scrape_request(t_basic_file)?
+        let expected_b64: str = std.enc.base64_str("bob:s3cr3t", std.enc.Base64.Standard)
+        assert req_basic_file.headers.get("Authorization") == .Some("Basic $expected_b64")
+
+        // 5. Missing token file fails with AuthConfig
+        let t_missing: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+        t_missing.bearer_token_file = "/etc/secrets/does-not-exist"
+        let r_missing: Result<http.ClientRequest, ScrapeError> = try {
+            .Ok(build_scrape_request(t_missing)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_missing {
+            .Err(err) => assert err.kind == ScrapeErrorKind.AuthConfig,
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "build_scrape_request fails closed for unsupported TLS options" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t_skip: ScrapeTarget = make_http_test_target("https://10.0.0.1:9100/metrics")
+        t_skip.tls_config.insecure_skip_verify = true
+        let r_skip: Result<http.ClientRequest, ScrapeError> = try {
+            .Ok(build_scrape_request(t_skip)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_skip {
+            .Err(err) => assert err.kind == ScrapeErrorKind.TlsConfig,
+            .Ok(_) => assert false,
+        }
+
+        let t_mtls: ScrapeTarget = make_http_test_target("https://10.0.0.1:9100/metrics")
+        t_mtls.tls_config.cert_file = "/etc/tls/client.crt"
+        let r_mtls: Result<http.ClientRequest, ScrapeError> = try {
+            .Ok(build_scrape_request(t_mtls)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_mtls {
+            .Err(err) => assert err.kind == ScrapeErrorKind.TlsConfig,
+            .Ok(_) => assert false,
+        }
+
+        // server_name override differing from URL host fails closed.
+        let t_sni: ScrapeTarget = make_http_test_target("https://10.0.0.1:9100/metrics")
+        t_sni.tls_config.server_name = "metrics.example.internal"
+        let r_sni: Result<http.ClientRequest, ScrapeError> = try {
+            .Ok(build_scrape_request(t_sni)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_sni {
+            .Err(err) => assert err.kind == ScrapeErrorKind.TlsConfig,
+            .Ok(_) => assert false,
+        }
+
+        // load_ca_bundle & CaFileTlsRoots fail closed on missing/empty PEM and succeed on valid bytes.
+        std.sys.Fs.make_dir_all("/etc/tls")?
+        let pem_bytes: Vec<u8> = std.bytes.of_str("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+        std.sys.Fs.write("/etc/tls/ca.pem", pem_bytes)?
+        std.sys.Fs.write("/etc/tls/empty.pem", [])?
+
+        let loaded: Vec<u8> = load_ca_bundle("/etc/tls/ca.pem")?
+        assert loaded == pem_bytes
+
+        let r_empty_ca: Result<Vec<u8>, ScrapeError> = try {
+            .Ok(load_ca_bundle("/etc/tls/empty.pem")?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_empty_ca {
+            .Err(err) => assert err.kind == ScrapeErrorKind.TlsConfig,
+            .Ok(_) => assert false,
+        }
+
+        provide { CaFileTlsRoots(loaded) } {
+            let src: std.sys.RootSource = std.sys.TlsRoots.system_roots()?
+            match src {
+                std.sys.RootSource.Pem { bytes } => assert bytes.view_of() == pem_bytes.view_of(),
+                _ => assert false,
+            }
+        }
+        provide { CaFileTlsRoots([]) } {
+            let root_res: Result<std.sys.RootSource, std.sys.IoError> = try {
+                .Ok(std.sys.TlsRoots.system_roots()?)
+            } catch {
+                err => .Err(err),
+            }
+            assert root_res is .Err(_)
+        }
+    }
+}
+
+test "emit_synthetic_scrape_metrics emits all four standard Prometheus gauges with labels" {
+    let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+    let batch: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    let ts: i64 = 1_700_000_000_000_000_000i64
+
+    emit_synthetic_scrape_metrics(target, ts, true, 0.125, 42u64, 37u64, mut batch)
+
+    assert batch.len() == 4u64
+    assert batch.metric_name(0u64) == "up"
+    assert batch.values[0u64] == 1.0
+    assert batch.metric_name(1u64) == "scrape_duration_seconds"
+    assert batch.values[1u64] == 0.125
+    assert batch.metric_name(2u64) == "scrape_samples_scraped"
+    assert batch.values[2u64] == 42.0
+    assert batch.metric_name(3u64) == "scrape_samples_post_metric_relabeling"
+    assert batch.values[3u64] == 37.0
+
+    for row in 0u64..4u64 {
+        assert batch.service_name(row) == "node"
+        assert batch.instance(row) == "10.0.0.1:9100"
+        assert batch.time_ns[row] == ts
+    }
+
+    // Verify job and instance are NOT duplicated in attributes (only env remains: CSR offset 0..1).
+    assert batch.attr_offsets[0u64] == 1u32
+    assert batch.attr_key(0u64) == "env"
+    assert batch.attr_value(0u64) == "prod"
+
+    // Verify resource attrs attached to row 0 (CSR offset 0..2).
+    assert batch.res_attr_offsets[0u64] == 2u32
+    assert batch.res_attr_key(0u64) == "service.name"
+    assert batch.res_attr_value(0u64) == "node"
+    assert batch.res_attr_key(1u64) == "service.instance.id"
+    assert batch.res_attr_value(1u64) == "10.0.0.1:9100"
+
+    // Verify up == false emits 0.0.
+    emit_synthetic_scrape_metrics(target, ts + 15_000_000_000i64, false, 1.5, 0u64, 0u64, mut batch)
+    assert batch.len() == 8u64
+    assert batch.metric_name(4u64) == "up"
+    assert batch.values[4u64] == 0.0
+    assert batch.values[5u64] == 1.5
+
+    // Verify static label override ("job", "custom-svc") updates ServiceName and service.name identically to scraped metrics.
+    let override_target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/metrics")
+    override_target.labels = [("job", "custom-svc"), ("instance", "10.0.0.1:9100"), ("env", "staging")]
+    let override_batch: bs_core.SampleBatch = bs_core.SampleBatch.new()
+    emit_synthetic_scrape_metrics(override_target, ts, true, 0.5, 10u64, 10u64, mut override_batch)
+    assert override_batch.len() == 4u64
+    for row in 0u64..4u64 {
+        assert override_batch.service_name(row) == "custom-svc"
+        assert override_batch.instance(row) == "10.0.0.1:9100"
+    }
+    assert override_batch.attr_offsets[0u64] == 1u32
+    assert override_batch.attr_key(0u64) == "env"
+    assert override_batch.attr_value(0u64) == "staging"
+    assert override_batch.res_attr_offsets[0u64] == 2u32
+    assert override_batch.res_attr_key(0u64) == "service.name"
+    assert override_batch.res_attr_value(0u64) == "custom-svc"
+    assert override_batch.res_attr_key(1u64) == "service.instance.id"
+    assert override_batch.res_attr_value(1u64) == "10.0.0.1:9100"
+}
+
+test "corrupt gzip/zstd payloads, open timeout/transport errors, and callback errors close BodyHandle" {
+    let hdr_gz: http.ClientHeaders = http.ClientHeaders.new()
+    hdr_gz.set("Content-Encoding", "gzip")?
+    let hdr_zstd: http.ClientHeaders = http.ClientHeaders.new()
+    hdr_zstd.set("Content-Encoding", "zstd")?
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/bad-gz" },
+            200u16,
+            move hdr_gz,
+            std.bytes.of_str("not-a-gzip-stream"),
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/bad-zstd" },
+            200u16,
+            move hdr_zstd,
+            std.bytes.of_str("not-a-zstd-stream"),
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/cb-err" },
+            200u16,
+            "up 1\n",
+        ))
+        .with_route(http.StubRoute.err(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/timeout" },
+            http.RequestError.Timeout { phase: http.TimeoutPhase.Header },
+        ))
+        .with_route(http.StubRoute.err(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/transport" },
+            http.RequestError.Connect { detail: "connection refused" },
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let s: ScrapeScratch = ScrapeScratch.new()
+
+        let r_gz: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                make_http_test_target("http://10.0.0.1:9100/bad-gz"),
+                mut s,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_gz {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Decompress,
+            .Ok(_) => assert false,
+        }
+
+        let r_zstd: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                make_http_test_target("http://10.0.0.1:9100/bad-zstd"),
+                mut s,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_zstd {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Decompress,
+            .Ok(_) => assert false,
+        }
+
+        let r_cb: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                make_http_test_target("http://10.0.0.1:9100/cb-err"),
+                mut s,
+                |_c: [u8]| -> Result<(), ScrapeError> {
+                    .Err(ScrapeError { kind: ScrapeErrorKind.SampleLimit, msg: "limit hit" })
+                },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_cb {
+            .Err(err) => assert err.kind == ScrapeErrorKind.SampleLimit,
+            .Ok(_) => assert false,
+        }
+
+        let r_to: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                make_http_test_target("http://10.0.0.1:9100/timeout"),
+                mut s,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_to {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Timeout,
+            .Ok(_) => assert false,
+        }
+
+        let r_tr: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                make_http_test_target("http://10.0.0.1:9100/transport"),
+                mut s,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match r_tr {
+            .Err(err) => assert err.kind == ScrapeErrorKind.Transport,
+            .Ok(_) => assert false,
+        }
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "openmetrics Content-Type fails cleanly with Parse and closes BodyHandle" {
+    let hdr_om: http.ClientHeaders = http.ClientHeaders.new()
+    hdr_om.set("Content-Type", "application/openmetrics-text; version=1.0.0; charset=utf-8")?
+    let cfg: http.ClientStubConfig = make_http_stub_route(
+        "/openmetrics",
+        200u16,
+        move hdr_om,
+        std.bytes.of_str("# TYPE up gauge\nup 1\n# EOF\n"),
+        64u64,
+    )
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target("http://10.0.0.1:9100/openmetrics")
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let res: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                target,
+                mut scratch,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.Parse
+                assert err.msg.contains("OpenMetrics exposition format is not supported yet")
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "non-200 error message redacts URL query parameters and userinfo" {
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/metrics" },
+            403u16,
+            "forbidden",
+        ))
+    provide { std.sim.SimDisk, std.sys.SimFs, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_http_test_target(
+            "http://10.0.0.1:9100/metrics?token=secret123",
+        )
+        let scratch: ScrapeScratch = ScrapeScratch.new()
+        let res: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                target,
+                mut scratch,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.HttpStatus
+                assert err.status_code == 403u16
+                assert err.msg.contains("http://10.0.0.1:9100/metrics")
+                assert !err.msg.contains("secret123")
+            },
+            .Ok(_) => assert false,
+        }
+
+        let userinfo_target: ScrapeTarget = make_http_test_target(
+            "http://user:pass@10.0.0.1:9100/metrics?token=secret123",
+        )
+        let res_ui: Result<(u64, u64), ScrapeError> = try {
+            .Ok(fetch_and_stream_scrape(
+                userinfo_target,
+                mut scratch,
+                |_c: [u8]| -> Result<(), ScrapeError> { .Ok(()) },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match res_ui {
+            .Err(err) => {
+                assert err.kind == ScrapeErrorKind.InvalidTarget
+                assert err.msg.contains("http://10.0.0.1:9100/metrics")
+                assert !err.msg.contains("secret123")
+                assert !err.msg.contains("user:pass")
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}

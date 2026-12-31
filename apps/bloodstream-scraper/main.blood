@@ -1,0 +1,1533 @@
+/// Standalone `bloodstream-scraper` binary with Prometheus-compatible HTTP observability,
+/// bounded phase-offset scrape worker pool, reusable scratch buffers, and native columnar
+/// ClickHouse / noop batching pipeline.
+namespace bloodstream_scraper
+
+/// Destination sink selector for scraped sample batches.
+@derive(Copy, Eq, Show)
+pub enum SinkKind {
+    ClickHouse
+    Noop
+}
+
+/// Parsed CLI options for `bloodstream-scraper`.
+@derive(Eq, Show)
+pub struct CliOptions {
+    pub config_path: Option<str>
+    pub config_format: Option<str>
+    pub show_help: bool
+}
+
+/// Loaded, validated configuration and expanded static targets ready for runtime startup.
+pub struct RuntimeConfig {
+    pub cfg: bs_scrape.ScraperConfig
+    pub targets: Vec<bs_scrape.ScrapeTarget>
+}
+
+/// Pre-loaded PEM CA certificate bundle indexed by configured `ca_file` path.
+pub struct CaBundleEntry {
+    pub path: str
+    pub pem: Vec<u8>
+}
+
+/// Pre-encoded, pre-compressed batch passed from the batcher to HTTP flush workers.
+pub struct EncodedBatch {
+    pub samples: u64
+    pub approx_bytes: u64
+    pub encode_ns: u64
+    pub payload: Vec<u8>
+}
+
+const USAGE_TEXT: str = "Usage: bloodstream-scraper [OPTIONS]\n\nOptions:\n  -c, --config <path>          Path to YAML or TOML config file (env: BLOODSTREAM_SCRAPER_CONFIG)\n      --config-format <fmt>    Force config format: yaml or toml (env: BLOODSTREAM_SCRAPER_CONFIG_FORMAT)\n  -h, --help                   Show this help text and exit\n\nEnvironment overrides:\n  BLOODSTREAM_CH_PASSWORD      Override clickhouse.password\n  BLOODSTREAM_LISTEN_ADDR      Override global.listen_addr\n  BLOODSTREAM_LISTEN_PORT      Override global.listen_port\n"
+
+const SCHEDULER_MAX_POLL_MS: u64 = 100u64
+
+priv fn parse_sink_kind(raw: str) -> SinkKind fails { bs_scrape.ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "clickhouse") {
+        SinkKind.ClickHouse
+    } else if std.text.eq_ignore_ascii_case(raw, "noop") {
+        SinkKind.Noop
+    } else {
+        fail bs_scrape.ConfigError { msg: "invalid sink `$raw` (expected clickhouse or noop)" }
+    }
+}
+
+priv fn parse_ch_format(raw: str) -> bs_clickhouse.WireFormat fails { bs_scrape.ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "native") {
+        bs_clickhouse.WireFormat.Native
+    } else if std.text.eq_ignore_ascii_case(raw, "rowbinary") {
+        bs_clickhouse.WireFormat.RowBinary
+    } else {
+        fail bs_scrape.ConfigError { msg: "invalid clickhouse format `$raw` (expected Native or RowBinary)" }
+    }
+}
+
+priv fn parse_ch_compression(raw: str) -> bs_clickhouse.Compression fails { bs_scrape.ConfigError } {
+    if std.text.eq_ignore_ascii_case(raw, "zstd") {
+        bs_clickhouse.Compression.Zstd
+    } else if std.text.eq_ignore_ascii_case(raw, "lz4") {
+        bs_clickhouse.Compression.Lz4
+    } else if std.text.eq_ignore_ascii_case(raw, "none") {
+        bs_clickhouse.Compression.None
+    } else {
+        fail bs_scrape.ConfigError { msg: "invalid clickhouse compression `$raw` (expected zstd, lz4, or none)" }
+    }
+}
+
+priv fn validate_config_format(raw: str) -> str fails { bs_scrape.ConfigError } {
+    let trimmed: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "yaml") || std.text.eq_ignore_ascii_case(trimmed, "yml") {
+        "yaml"
+    } else if std.text.eq_ignore_ascii_case(trimmed, "toml") {
+        "toml"
+    } else {
+        fail bs_scrape.ConfigError { msg: "unsupported config format `$raw` (expected yaml, yml, or toml)" }
+    }
+}
+
+/// Parses CLI arguments (`--config`/`-c`, `--config-format`, `--help`/`-h`).
+pub fn parse_cli_args(args: [str]) -> CliOptions fails { bs_scrape.ConfigError } {
+    let config_path: Option<str> = .None
+    let config_format: Option<str> = .None
+    let show_help: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            show_help = true
+            i += 1u64
+        } else if a == "--config" || a == "-c" {
+            let j: u64 = i + 1u64
+            if j >= args.len() {
+                fail bs_scrape.ConfigError { msg: "$a requires a path" }
+            }
+            let p: str = args[j].clone()
+            if p.is_empty() {
+                fail bs_scrape.ConfigError { msg: "$a path must not be empty" }
+            }
+            config_path = .Some(p)
+            i = j + 1u64
+        } else if a.starts_with("--config=") {
+            let p: str = a["--config=".len()..].clone()
+            if p.is_empty() {
+                fail bs_scrape.ConfigError { msg: "--config path must not be empty" }
+            }
+            config_path = .Some(p)
+            i += 1u64
+        } else if a.starts_with("-c=") {
+            let p: str = a["-c=".len()..].clone()
+            if p.is_empty() {
+                fail bs_scrape.ConfigError { msg: "-c path must not be empty" }
+            }
+            config_path = .Some(p)
+            i += 1u64
+        } else if a == "--config-format" {
+            let j: u64 = i + 1u64
+            if j >= args.len() {
+                fail bs_scrape.ConfigError { msg: "--config-format requires a value (yaml or toml)" }
+            }
+            let fmt: str = validate_config_format(args[j])?
+            config_format = .Some(fmt)
+            i = j + 1u64
+        } else if a.starts_with("--config-format=") {
+            let raw: str = a["--config-format=".len()..].clone()
+            if raw.is_empty() {
+                fail bs_scrape.ConfigError { msg: "--config-format value must not be empty" }
+            }
+            let fmt: str = validate_config_format(raw)?
+            config_format = .Some(fmt)
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    CliOptions {
+        config_path: config_path
+        config_format: config_format
+        show_help: show_help
+    }
+}
+
+priv fn env_u16(name: str, raw: str) -> u16 fails { bs_scrape.ConfigError } {
+    let v: u64 = try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { at: _ } => fail bs_scrape.ConfigError { msg: "invalid integer for $name: `$raw`" },
+        std.Overflow {} => fail bs_scrape.ConfigError { msg: "integer out of range for $name: `$raw`" },
+    }
+    if v > 65_535u64 {
+        fail bs_scrape.ConfigError { msg: "integer out of range for $name: `$raw`" }
+    }
+    v.to_u16()
+}
+
+/// Applies supported runtime environment overrides onto `cfg`.
+pub fn apply_env_overrides(cfg: bs_scrape.ScraperConfig) -> bs_scrape.ScraperConfig needs { std.sys.Env } fails { bs_scrape.ConfigError } {
+    let out: bs_scrape.ScraperConfig = cfg.clone()
+    if std.sys.Env.var("BLOODSTREAM_CH_PASSWORD") is .Some(pw) {
+        out.clickhouse.password = pw
+    }
+    if std.sys.Env.var("BLOODSTREAM_LISTEN_ADDR") is .Some(addr) {
+        if !addr.is_empty() {
+            out.listen_addr = addr
+        }
+    }
+    if std.sys.Env.var("BLOODSTREAM_LISTEN_PORT") is .Some(port_raw) {
+        if !port_raw.is_empty() {
+            out.listen_port = env_u16("BLOODSTREAM_LISTEN_PORT", port_raw)?
+        }
+    }
+    out
+}
+
+priv fn url_authority(url: str) -> str {
+    let rest: str = if url.starts_with("https://") {
+        url[8..url.len()].clone()
+    } else if url.starts_with("http://") {
+        url[7..url.len()].clone()
+    } else {
+        url.clone()
+    }
+    let bytes: [u8] = rest
+    let slash: u64 = std.bytes.find_byte(bytes, 0u64, bytes.len(), '/')
+    let q: u64 = std.bytes.find_byte(bytes, 0u64, slash, '?')
+    rest[0..q].clone()
+}
+
+priv fn is_loopback_url(url: str) -> bool {
+    let auth: str = url_authority(url)
+    let host: str = if auth.starts_with("[") {
+        let b: [u8] = auth
+        let close: u64 = std.bytes.find_byte(b, 0u64, b.len(), ']')
+        if close < b.len() { auth[1..close].clone() } else { auth }
+    } else {
+        let b: [u8] = auth
+        let colon: u64 = std.bytes.find_byte(b, 0u64, b.len(), ':')
+        auth[0..colon].clone()
+    }
+    std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+}
+
+/// Validates runtime destination safety rules (including loopback ClickHouse guard).
+pub fn validate_runtime_config(cfg: bs_scrape.ScraperConfig) fails { bs_scrape.ConfigError } {
+    bs_scrape.validate_scraper_config(cfg)?
+    if cfg.listen_port < 1u16 {
+        fail bs_scrape.ConfigError { msg: "global.listen_port must be at least 1" }
+    }
+    let _ = parse_ipv4_addr(cfg.listen_addr)?
+    let sink_kind: SinkKind = parse_sink_kind(cfg.sink)?
+    if sink_kind == SinkKind.ClickHouse {
+        let url_trimmed: str = cfg.clickhouse.url.trim()
+        if url_trimmed.is_empty() {
+            fail bs_scrape.ConfigError { msg: "clickhouse.url must not be empty when sink is clickhouse" }
+        }
+        if !url_trimmed.starts_with("https://") && !url_trimmed.starts_with("http://") {
+            fail bs_scrape.ConfigError { msg: "clickhouse.url must start with https:// or http://" }
+        }
+        if url_authority(url_trimmed).contains("@") {
+            fail bs_scrape.ConfigError { msg: "clickhouse.url must not embed credentials; use clickhouse.username and BLOODSTREAM_CH_PASSWORD" }
+        }
+        if !bs_clickhouse.is_valid_sql_ident(cfg.clickhouse.database) {
+            fail bs_scrape.ConfigError { msg: "clickhouse.database must be a valid SQL identifier ([A-Za-z_][A-Za-z0-9_]*)" }
+        }
+        if !bs_clickhouse.is_valid_sql_ident(cfg.clickhouse.table) {
+            fail bs_scrape.ConfigError { msg: "clickhouse.table must be a valid SQL identifier ([A-Za-z_][A-Za-z0-9_]*)" }
+        }
+        let _ = parse_ch_format(cfg.clickhouse.format)?
+        let _ = parse_ch_compression(cfg.clickhouse.compression)?
+        if !cfg.clickhouse.allow_private_ips && is_loopback_url(url_trimmed) {
+            fail bs_scrape.ConfigError { msg: "clickhouse.url targets localhost while allow_private_ips is false; set clickhouse.allow_private_ips=true for local ClickHouse or configure a remote HTTPS endpoint" }
+        }
+    }
+}
+
+/// Converts `bs_scrape.ScraperConfig` into `bs_pipeline.PipelineConfig`.
+pub fn to_pipeline_config(cfg: bs_scrape.ScraperConfig) -> bs_pipeline.PipelineConfig fails { bs_scrape.ConfigError } {
+    let sink_kind: SinkKind = parse_sink_kind(cfg.sink)?
+    let sink_name: str = match sink_kind {
+        SinkKind.ClickHouse => "clickhouse",
+        SinkKind.Noop => "noop",
+    }
+    bs_pipeline.PipelineConfig {
+        sink_name: sink_name
+        workers: cfg.workers
+        queue_size: cfg.queue_size
+        batch_max_rows: cfg.batch_max_rows
+        batch_max_bytes: cfg.batch_max_bytes
+        batch_flush_ms: cfg.batch_flush_ms
+    }
+}
+
+/// Converts `bs_scrape.ScraperConfig` into `bs_clickhouse.ClickHouseConfig`.
+pub fn to_clickhouse_config(cfg: bs_scrape.ScraperConfig) -> bs_clickhouse.ClickHouseConfig fails { bs_scrape.ConfigError } {
+    let format: bs_clickhouse.WireFormat = parse_ch_format(cfg.clickhouse.format)?
+    let compression: bs_clickhouse.Compression = parse_ch_compression(cfg.clickhouse.compression)?
+    bs_clickhouse.ClickHouseConfig {
+        url: cfg.clickhouse.url.clone()
+        database: cfg.clickhouse.database.clone()
+        table: cfg.clickhouse.table.clone()
+        username: cfg.clickhouse.username.clone()
+        password: cfg.clickhouse.password.clone()
+        scope_name: cfg.clickhouse.scope_name.clone()
+        scope_version: cfg.clickhouse.scope_version.clone()
+        format: format
+        compression: compression
+        async_insert: cfg.clickhouse.async_insert
+        wait_for_async_insert: cfg.clickhouse.wait_for_async_insert
+        timeout_ms: cfg.clickhouse.timeout_ms
+        allow_private_ips: cfg.clickhouse.allow_private_ips
+        retry_max_attempts: cfg.clickhouse.retry_max_attempts
+        retry_initial_ms: cfg.clickhouse.retry_initial_ms
+        retry_max_ms: cfg.clickhouse.retry_max_ms
+    }
+}
+
+/// Loads config from CLI flags / environment variables, overlays env overrides,
+/// validates runtime safety checks, and expands `static_configs`.
+pub fn load_runtime_config(args: [str]) -> RuntimeConfig needs { std.sys.Env, std.sys.Fs } fails { bs_scrape.ConfigError } {
+    let cli: CliOptions = parse_cli_args(args)?
+    let path: str = match move cli.config_path {
+        .Some(p) => p,
+        .None => match std.sys.Env.var("BLOODSTREAM_SCRAPER_CONFIG") {
+            .Some(p) => {
+                if p.is_empty() {
+                    fail bs_scrape.ConfigError { msg: "missing config file path; pass --config <path> or set BLOODSTREAM_SCRAPER_CONFIG" }
+                }
+                p
+            },
+            .None => fail bs_scrape.ConfigError { msg: "missing config file path; pass --config <path> or set BLOODSTREAM_SCRAPER_CONFIG" },
+        },
+    }
+    let format_override: str = match move cli.config_format {
+        .Some(f) => f,
+        .None => match std.sys.Env.var("BLOODSTREAM_SCRAPER_CONFIG_FORMAT") {
+            .Some(f) => {
+                if f.trim().is_empty() { "" } else { validate_config_format(f)? }
+            },
+            .None => "",
+        },
+    }
+    let cfg: bs_scrape.ScraperConfig = bs_scrape.load_config_file(path, format_override)?
+    let cfg: bs_scrape.ScraperConfig = apply_env_overrides(cfg)?
+    validate_runtime_config(cfg)?
+    let targets: Vec<bs_scrape.ScrapeTarget> = bs_scrape.expand_static_targets(cfg)?
+    RuntimeConfig {
+        cfg: cfg
+        targets: targets
+    }
+}
+
+priv fn parse_octet(part: str) -> u8 fails { bs_scrape.ConfigError } {
+    if part.is_empty() {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address: empty octet" }
+    }
+    if part.len() > 3u64 {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address octet `$part`" }
+    }
+    if part.len() > 1u64 && part.byte(0u64) == '0' {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address octet `$part` (leading zeros are not allowed)" }
+    }
+    let v: u64 = 0u64
+    for i in 0u64..part.len() {
+        let b: u8 = part.byte(i)
+        if b < '0' || b > '9' {
+            fail bs_scrape.ConfigError { msg: "invalid IPv4 address octet `$part`" }
+        }
+        v = v * 10u64 + (b - '0').to_u64()
+    }
+    if v > 255u64 {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address octet `$part`" }
+    }
+    v.to_u8()
+}
+
+/// Parses a dotted IPv4 address into the `u32` byte order used by `http.ServeOptions.addr`.
+pub fn parse_ipv4_addr(s: str) -> u32 fails { bs_scrape.ConfigError } {
+    if s.is_empty() || s.starts_with(".") || s.ends_with(".") {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address `$s`" }
+    }
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 {
+        fail bs_scrape.ConfigError { msg: "invalid IPv4 address `$s`" }
+    }
+    let a: u8 = parse_octet(parts[0u64])?
+    let b: u8 = parse_octet(parts[1u64])?
+    let c: u8 = parse_octet(parts[2u64])?
+    let d: u8 = parse_octet(parts[3u64])?
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+/// Pre-loads all unique `tls_config.ca_file` PEM bundles at startup, failing fast if any
+/// configured bundle is missing, unreadable, or empty.
+pub fn preload_ca_bundles(targets: [bs_scrape.ScrapeTarget]) -> Vec<CaBundleEntry> needs { std.sys.Fs } fails { bs_scrape.ConfigError } {
+    let entries: Vec<CaBundleEntry> = []
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let ca_path: str = targets[i].tls_config.ca_file
+        if !ca_path.is_empty() {
+            let exists: bool = false
+            let j: u64 = 0u64
+            while j < entries.len() {
+                if entries[j].path == ca_path {
+                    exists = true
+                    break
+                }
+                j += 1u64
+            }
+            if !exists {
+                let pem: Vec<u8> = bs_scrape.load_ca_bundle(ca_path) catch {
+                    bs_scrape.ScrapeError { msg, .. } => fail bs_scrape.ConfigError { msg: msg },
+                }
+                entries.push(CaBundleEntry {
+                    path: ca_path.clone()
+                    pem: pem
+                })
+            }
+        }
+        i += 1u64
+    }
+    entries
+}
+
+priv fn find_ca_bundle(bundles: [CaBundleEntry], ca_file: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < bundles.len() {
+        if bundles[i].path == ca_file {
+            return .Some(bundles[i].pem.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Linear HTTP/1.1 observability handler serving `/healthz`, `/readyz`, `/metrics`, and `/targets`.
+pub struct ScraperHttpHandler {
+    priv registry: bs_scrape.TargetRegistry
+    priv sm: bs_scrape.ScraperMetrics
+    priv pm: bs_pipeline.PipelineMetrics
+    priv ready_flag: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn ScraperHttpHandler.new(
+    move registry: bs_scrape.TargetRegistry,
+    move sm: bs_scrape.ScraperMetrics,
+    move pm: bs_pipeline.PipelineMetrics,
+    move ready_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> ScraperHttpHandler {
+    ScraperHttpHandler {
+        registry: move registry
+        sm: move sm
+        pm: move pm
+        ready_flag: move ready_flag
+    }
+}
+
+pub fn ScraperHttpHandler.is_ready(h: ScraperHttpHandler) -> bool {
+    std.sync.Shared.with(h.ready_flag, |a| { a.load(std.sync.Ordering.Acquire) })
+}
+
+pub fn ScraperHttpHandler.set_ready(h: ScraperHttpHandler, ready: bool) {
+    std.sync.Shared.with(h.ready_flag, |a| { a.store(ready, std.sync.Ordering.Release) })
+}
+
+pub fn ScraperHttpHandler.close(move h: ScraperHttpHandler) {
+    let ScraperHttpHandler { registry, sm, pm, ready_flag } = move h
+    registry.close()
+    sm.close()
+    pm.close()
+    std.sync.Shared.release_atomic<bool>(move ready_flag)
+}
+
+/// Pure route dispatch helper for `ScraperHttpHandler` (directly callable from unit tests).
+pub fn ScraperHttpHandler.dispatch(
+    h: ScraperHttpHandler,
+    method: http.Method,
+    path: [u8],
+) -> http.Response {
+    if std.bytes.eq(path, "/healthz") {
+        if method == http.Method.Get || method == http.Method.Head {
+            return http.Response.text(200u16, "ok\n")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/readyz") {
+        if method == http.Method.Get || method == http.Method.Head {
+            if h.is_ready() {
+                return http.Response.text(200u16, "ready\n")
+            }
+            return http.Response.text(503u16, "not ready\n")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/metrics") {
+        if method == http.Method.Get || method == http.Method.Head {
+            let scraper_text: str = h.sm.export_prometheus()
+            let pipeline_text: str = h.pm.export_prometheus()
+            let combined: str = "${scraper_text}${pipeline_text}"
+            return http.Response.text(200u16, move combined)
+                .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    if std.bytes.eq(path, "/targets") {
+        if method == http.Method.Get || method == http.Method.Head {
+            let body: str = h.registry.render_targets_json()
+            return http.Response.text(200u16, move body)
+                .with_content_type("application/json")
+        }
+        return http.Response.wrong_method("GET, HEAD")
+    }
+
+    http.Response.text(404u16, "not found\n")
+}
+
+impl http.Handler for ScraperHttpHandler {
+    fn check_head(
+        mut _h: ScraperHttpHandler,
+        _head: http.RequestHead,
+        _rx: [u8],
+        _date: [u8],
+        mut _tx: std.bytes.Bytes,
+    ) -> bool {
+        true
+    }
+
+    fn handle(
+        mut h: ScraperHttpHandler,
+        req: http.WireRequest,
+        rx: [u8],
+        date: [u8],
+        close: bool,
+        mut tx: std.bytes.Bytes,
+    ) {
+        let path_start: u64 = req.head.target.off.to_u64()
+        let path_end: u64 = path_start + req.head.path_len.to_u64()
+        let path: [u8] = if path_end <= rx.len() { rx[path_start..path_end] } else { [] }
+
+        let resp: http.Response = h.dispatch(req.head.method, path)
+        let mode: http.BodyMode = if req.head.method == http.Method.Head {
+            http.BodyMode.HeadOnly
+        } else {
+            http.BodyMode.Full
+        }
+        http.write_response(mut tx, move resp, date, close, mode)
+    }
+}
+
+priv fn emit_encoded_pending(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.BatchAccumulator,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Clock, std.sys.Stdio } {
+    let sample_count: u64 = acc.pending.len()
+    if sample_count == 0u64 {
+        acc.clear_pending()
+        return
+    }
+    let approx: u64 = acc.pending.approx_bytes()
+    let t_enc0: u64 = std.sys.Clock.now()
+    let maybe_item: Option<EncodedBatch> = match sink_kind {
+        SinkKind.Noop => Option<EncodedBatch>.Some(EncodedBatch {
+            samples: sample_count
+            approx_bytes: approx
+            encode_ns: 0u64
+            payload: []
+        }),
+        SinkKind.ClickHouse => {
+            let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
+                bs_clickhouse.encode_and_compress_with_scratch(ch_cfg, acc.pending, mut scratch)?
+            }
+            let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
+            match move encoded {
+                .Ok(payload) => Option<EncodedBatch>.Some(EncodedBatch {
+                    samples: sample_count
+                    approx_bytes: approx
+                    encode_ns: enc_ns
+                    payload: move payload
+                }),
+                .Err(bs_core.SinkError { msg, .. }) => {
+                    let enc_sec: f64 = enc_ns.to_f64() / 1_000_000_000.0
+                    pm.record_flush_err(sink_name, sample_count, enc_sec)
+                    std.sys.Stdio.eprintln(
+                        "bloodstream-scraper: sink=$sink_name encode failed (samples=$sample_count): $msg",
+                    )
+                    Option<EncodedBatch>.None
+                },
+            }
+        },
+    }
+    acc.clear_pending()
+    scratch.trim_if_oversized(8_388_608u64)
+    match move maybe_item {
+        .Some(item) => {
+            match flush_sink.send(move item) {
+                .Ok(_) => (),
+                .Err(err) => match move err {
+                    .Full { item } | .Closed { item } => pm.record_dropped(item.samples),
+                },
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
+    if std.u64.saturating_sub(now_ns, last_trim_ns) >= 30_000_000_000u64 {
+        let _ = std.mem.trim_heap()
+        last_trim_ns = now_ns
+    }
+}
+
+priv fn append_received_batch(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.BatchAccumulator,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    incoming: bs_core.SampleBatch,
+    received_at: u64,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    mut last_trim_ns: u64,
+) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if acc.would_exceed(incoming) {
+        emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        maybe_periodic_trim(received_at, mut last_trim_ns)
+    }
+    acc.push_inplace(incoming, received_at)
+}
+
+/// Drains `ingest_ch`, accumulates samples in place, encodes+compresses with one
+/// reusable `EncodeScratch`, and sends compact `EncodedBatch` payloads to `flush_sink`.
+pub fn run_encoded_batcher(
+    cfg: bs_pipeline.PipelineConfig,
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    ingest_ch: std.sync.Channel<bs_core.SampleBatch>,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = std.tasks.Tasks.width()
+    let acc: bs_pipeline.BatchAccumulator = bs_pipeline.BatchAccumulator.new(
+        cfg.batch_max_rows,
+        cfg.batch_max_bytes,
+        cfg.batch_flush_ms,
+    )
+    let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
+    let running: bool = true
+    let last_trim_ns: u64 = std.sys.Clock.now()
+    pm.set_queue_size(ingest_ch.len().to_i64())
+    while running {
+        let now: u64 = std.sys.Clock.now()
+        if acc.is_due(now) {
+            emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+            maybe_periodic_trim(now, mut last_trim_ns)
+        }
+        if acc.is_empty() {
+            let ready: bool = {
+                match (try ingest_ch.recv()) {
+                    .Ok(batch) => {
+                        let received_at: u64 = std.sys.Clock.now()
+                        append_received_batch(
+                            sink_kind,
+                            cfg.sink_name,
+                            ch_cfg,
+                            mut acc,
+                            mut scratch,
+                            batch,
+                            received_at,
+                            flush_sink,
+                            pm,
+                            mut last_trim_ns,
+                        )
+                    },
+                    .Err(_) => {
+                        running = false
+                        false
+                    },
+                }
+            }
+            if ready {
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
+            }
+            pm.set_queue_size(ingest_ch.len().to_i64())
+        } else {
+            let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
+            if wait_ms == 0u64 {
+                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                maybe_periodic_trim(now, mut last_trim_ns)
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            } else {
+                let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
+                let ready: bool = {
+                    match ingest_ch.recv_timeout(wait_ns) {
+                        .Ok(batch) => {
+                            let received_at: u64 = std.sys.Clock.now()
+                            append_received_batch(
+                                sink_kind,
+                                cfg.sink_name,
+                                ch_cfg,
+                                mut acc,
+                                mut scratch,
+                                batch,
+                                received_at,
+                                flush_sink,
+                                pm,
+                                mut last_trim_ns,
+                            )
+                        },
+                        .Err(std.sync.RecvTimeoutError.Timeout) => false,
+                        .Err(std.sync.RecvTimeoutError.Closed) => {
+                            running = false
+                            false
+                        },
+                    }
+                }
+                if ready {
+                    emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
+                }
+                pm.set_queue_size(ingest_ch.len().to_i64())
+            }
+        }
+    }
+    if !acc.is_empty() {
+        emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+    }
+    let _ = std.mem.trim_heap()
+    pm.set_queue_size(0i64)
+    flush_sink.close()
+}
+
+priv fn build_drain_ch_config(
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    rem_ms: u64,
+) -> bs_clickhouse.ClickHouseConfig {
+    let bounded_timeout_ms: u64 = std.num.min<u64>(ch_cfg.timeout_ms, rem_ms)
+    bs_clickhouse.ClickHouseConfig {
+        url: ch_cfg.url.clone()
+        database: ch_cfg.database.clone()
+        table: ch_cfg.table.clone()
+        username: ch_cfg.username.clone()
+        password: ch_cfg.password.clone()
+        scope_name: ch_cfg.scope_name.clone()
+        scope_version: ch_cfg.scope_version.clone()
+        format: ch_cfg.format
+        compression: ch_cfg.compression
+        async_insert: ch_cfg.async_insert
+        wait_for_async_insert: ch_cfg.wait_for_async_insert
+        timeout_ms: bounded_timeout_ms
+        allow_private_ips: ch_cfg.allow_private_ips
+        retry_max_attempts: 1u64
+        retry_initial_ms: 0u64
+        retry_max_ms: 0u64
+    }
+}
+
+priv fn load_deadline_ns(deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(deadline_ns, |a| { a.load(std.sync.Ordering.Acquire) })
+}
+
+/// Worker loop draining compact pre-compressed `EncodedBatch` payloads to the active sink.
+///
+/// When `stop_flag` is set during graceful shutdown, ClickHouse sends disable retries and
+/// cap per-request timeouts to the remaining `drain_deadline_ns` budget so a stalled
+/// ClickHouse endpoint cannot block shutdown past `drain_ms`.
+pub fn run_flush_worker(
+    sink_kind: SinkKind,
+    sink_name: str,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    flush_ch: std.sync.Channel<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let prepared: Option<bs_clickhouse.PreparedInsert> = match sink_kind {
+        SinkKind.ClickHouse => match (try bs_clickhouse.PreparedInsert.for_metrics(ch_cfg)) {
+            .Ok(p) => Option.Some(p),
+            .Err(_) => Option.None,
+        },
+        SinkKind.Noop => Option.None,
+    }
+    while true {
+        let next_batch: Result<EncodedBatch, std.sync.ChannelClosed> = try {
+            flush_ch.recv()?
+        }
+        match move next_batch {
+            .Err(_) => return,
+            .Ok(EncodedBatch { samples, approx_bytes, encode_ns, payload }) => {
+                if samples == 0u64 {
+                    continue
+                }
+                let stopping: bool = is_stopped(stop_flag)
+                let rem_ms: u64 = if stopping {
+                    let deadline: u64 = load_deadline_ns(drain_deadline_ns)
+                    let now_ns: u64 = std.sys.Clock.now()
+                    if now_ns >= deadline {
+                        pm.record_dropped(samples)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (samples=$samples)",
+                        )
+                        continue
+                    }
+                    let left_ns: u64 = deadline - now_ns
+                    let left_ms: u64 = left_ns / 1_000_000u64
+                    if left_ms == 0u64 {
+                        pm.record_dropped(samples)
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (samples=$samples)",
+                        )
+                        continue
+                    }
+                    left_ms
+                } else {
+                    0u64
+                }
+                pm.inc_in_flight()
+                let t0: u64 = std.sys.Clock.now()
+                let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
+                    SinkKind.Noop => Result.Ok {
+                        value: bs_core.WriteStats {
+                            samples: samples
+                            bytes_sent: approx_bytes
+                        },
+                    },
+                    SinkKind.ClickHouse => {
+                        if stopping {
+                            let drain_cfg: bs_clickhouse.ClickHouseConfig = build_drain_ch_config(ch_cfg, rem_ms)
+                            try { bs_clickhouse.send_compressed(drain_cfg, samples, move payload)? }
+                        } else {
+                            match prepared {
+                                .Some(p) => try { p.send(samples, ch_cfg.compression, move payload)? },
+                                .None => try { bs_clickhouse.send_compressed(ch_cfg, samples, move payload)? },
+                            }
+                        }
+                    },
+                }
+                let send_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)
+                let total_ns: u64 = std.u64.saturating_add(encode_ns, send_ns)
+                let elapsed_sec: f64 = total_ns.to_f64() / 1_000_000_000.0
+                pm.dec_in_flight()
+
+                match move outcome {
+                    .Ok(stats) => {
+                        pm.record_flush_ok(sink_name, stats.samples, stats.bytes_sent, elapsed_sec)
+                    },
+                    .Err(bs_core.SinkError { kind, status_code, msg }) => {
+                        pm.record_flush_err(sink_name, samples, elapsed_sec)
+                        let kind_str: str = match kind {
+                            .Retryable => "retryable",
+                            .Permanent => "permanent",
+                            .QueueFull => "queue_full",
+                            .Closed => "closed",
+                        }
+                        std.sys.Stdio.eprintln(
+                            "bloodstream-scraper: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$samples): $msg",
+                        )
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn build_ch_reactor_config(cfg: bs_scrape.ScraperConfig) -> http.ClientReactorConfig {
+    let allow_http: bool = cfg.clickhouse.url.starts_with("http://")
+    let pool_cap: u64 = std.num.max<u64>(std.u64.saturating_mul(cfg.workers, 2u64), 16u64)
+    http.ClientReactorConfig.default()
+        .with_allow_http(allow_http)
+        .with_allow_private_ips(cfg.clickhouse.allow_private_ips)
+        .with_max_idle_per_host(pool_cap)
+        .with_max_idle_total(std.u64.saturating_mul(pool_cap, 2u64))
+        .with_max_conns_per_host(pool_cap)
+}
+
+priv fn build_scrape_reactor_config(allow_private_ips: bool, pool_cap: u64) -> http.ClientReactorConfig {
+    let cap: u64 = std.num.max<u64>(pool_cap, 4u64)
+    http.ClientReactorConfig.default()
+        .with_allow_http(true)
+        .with_allow_private_ips(allow_private_ips)
+        .with_max_idle_per_host(cap)
+        .with_max_idle_total(std.u64.saturating_mul(cap, 2u64))
+        .with_max_conns_per_host(cap)
+}
+
+priv fn scrape_with_ca_bundle(
+    target: bs_scrape.ScrapeTarget,
+    target_idx: u64,
+    mut fetch_scratch: bs_scrape.ScrapeScratch,
+    mut parse_scratch: bs_scrape.ScrapeScratch,
+    ca_pem: Vec<u8>,
+    registry: bs_scrape.TargetRegistry,
+    sm: bs_scrape.ScraperMetrics,
+) -> bs_core.SampleBatch needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let rc: http.ClientReactorConfig = build_scrape_reactor_config(target.allow_private_ips, 1u64)
+    provide {
+        bs_scrape.CaFileTlsRoots(ca_pem),
+        http.DnsLookup,
+        http.Client.Reactor(rc),
+    } {
+        bs_scrape.scrape_and_record(
+            target,
+            target_idx,
+            mut fetch_scratch,
+            mut parse_scratch,
+            registry,
+            sm,
+        )
+    }
+}
+
+/// Isolates an `allow_private_ips: false` target when the shared outer scrape reactor
+/// allows private IPs (mixed target configs). Blood exposes a single `http.Client` effect
+/// handler slot per scope, so homogeneous `allow_private_ips: false` deployments already
+/// reuse the single shared outer reactor without entering this path.
+priv fn scrape_with_public_reactor(
+    target: bs_scrape.ScrapeTarget,
+    target_idx: u64,
+    mut fetch_scratch: bs_scrape.ScrapeScratch,
+    mut parse_scratch: bs_scrape.ScrapeScratch,
+    registry: bs_scrape.TargetRegistry,
+    sm: bs_scrape.ScraperMetrics,
+) -> bs_core.SampleBatch needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let pub_rc: http.ClientReactorConfig = build_scrape_reactor_config(false, 2u64)
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(pub_rc),
+    } {
+        bs_scrape.scrape_and_record(
+            target,
+            target_idx,
+            mut fetch_scratch,
+            mut parse_scratch,
+            registry,
+            sm,
+        )
+    }
+}
+
+priv fn execute_target_scrape(
+    target: bs_scrape.ScrapeTarget,
+    target_idx: u64,
+    mut fetch_scratch: bs_scrape.ScrapeScratch,
+    mut parse_scratch: bs_scrape.ScrapeScratch,
+    ca_bundles: [CaBundleEntry],
+    default_outer_allows_private: bool,
+    registry: bs_scrape.TargetRegistry,
+    sm: bs_scrape.ScraperMetrics,
+) -> bs_core.SampleBatch needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    if !target.tls_config.ca_file.is_empty() {
+        match find_ca_bundle(ca_bundles, target.tls_config.ca_file) {
+            .Some(ca_pem) => {
+                return scrape_with_ca_bundle(
+                    target,
+                    target_idx,
+                    mut fetch_scratch,
+                    mut parse_scratch,
+                    ca_pem,
+                    registry,
+                    sm,
+                )
+            },
+            .None => {
+                let fail_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(0u64)
+                let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
+                registry.record_failure(target_idx, scrape_wall_ns, 0.0f64, "missing preloaded CA bundle")
+                sm.record_failure(target.job_name, bs_scrape.ScrapeErrorKind.TlsConfig, 0.0f64)
+                return fail_batch
+            },
+        }
+    }
+
+    if default_outer_allows_private && !target.allow_private_ips {
+        return scrape_with_public_reactor(
+            target,
+            target_idx,
+            mut fetch_scratch,
+            mut parse_scratch,
+            registry,
+            sm,
+        )
+    }
+
+    bs_scrape.scrape_and_record(
+        target,
+        target_idx,
+        mut fetch_scratch,
+        mut parse_scratch,
+        registry,
+        sm,
+    )
+}
+
+priv fn submit_scraped_batch(
+    target: bs_scrape.ScrapeTarget,
+    move batch: bs_core.SampleBatch,
+    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Stdio } {
+    let sample_count: u64 = batch.len()
+    if sample_count == 0u64 {
+        return
+    }
+    let submitted: Result<(), bs_core.SinkError> = try {
+        bs_pipeline.submit_nonblocking(ingest_sink, move batch, pm)?
+    }
+    match move submitted {
+        .Ok(()) => {
+            pm.record_request(200u16, sample_count)
+        },
+        .Err(bs_core.SinkError { kind, status_code, msg }) => {
+            pm.record_request(status_code, 0u64)
+            let kind_str: str = match kind {
+                .QueueFull => "queue_full",
+                .Closed => "closed",
+                .Retryable => "retryable",
+                .Permanent => "permanent",
+            }
+            std.sys.Stdio.eprintln(
+                "bloodstream-scraper: dropped batch ($kind_str, samples=$sample_count, job=${target.job_name}, instance=${target.instance}): $msg",
+            )
+        },
+    }
+}
+
+priv fn run_scrape_worker(
+    targets: [bs_scrape.ScrapeTarget],
+    ca_bundles: [CaBundleEntry],
+    default_outer_allows_private: bool,
+    job_ch: std.sync.Channel<bs_scrape.ScrapeJobToken>,
+    done_sink: std.sync.Sink<u64>,
+    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    registry: bs_scrape.TargetRegistry,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let scratch: bs_scrape.WorkerScratch = bs_scrape.WorkerScratch.new()
+    while true {
+        let next_job: Result<bs_scrape.ScrapeJobToken, std.sync.ChannelClosed> = try {
+            job_ch.recv()?
+        }
+        match move next_job {
+            .Err(_) => return,
+            .Ok(token) => {
+                let idx: u64 = token.target_idx
+                if idx < targets.len() {
+                    let target: bs_scrape.ScrapeTarget = targets[idx]
+                    let batch: bs_core.SampleBatch = execute_target_scrape(
+                        target,
+                        idx,
+                        mut scratch.fetch,
+                        mut scratch.parse,
+                        ca_bundles,
+                        default_outer_allows_private,
+                        registry,
+                        sm,
+                    )
+                    submit_scraped_batch(target, move batch, ingest_sink, pm)
+                }
+                let _ = done_sink.try_send(idx)
+            },
+        }
+    }
+}
+
+priv fn is_stopped(stop_flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop_flag, |a| { a.load(std.sync.Ordering.Acquire) })
+}
+
+priv fn drain_completions(
+    done_ch: std.sync.Channel<u64>,
+    mut schedule: bs_scrape.ScrapeSchedule,
+) -> bool {
+    while true {
+        match done_ch.recv_timeout(0u64) {
+            .Ok(done_idx) => {
+                schedule.mark_done(done_idx)
+            },
+            .Err(std.sync.RecvTimeoutError.Timeout) => {
+                return true
+            },
+            .Err(std.sync.RecvTimeoutError.Closed) => {
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn run_scheduler(
+    targets: [bs_scrape.ScrapeTarget],
+    ca_bundles: [CaBundleEntry],
+    max_concurrent: u64,
+    stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    registry: bs_scrape.TargetRegistry,
+    sm: bs_scrape.ScraperMetrics,
+    pm: bs_pipeline.PipelineMetrics,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let worker_count: u64 = std.num.min<u64>(
+        max_concurrent,
+        std.num.max<u64>(targets.len(), 1u64),
+    )
+    let chan_cap: u64 = std.num.max<u64>(max_concurrent, 1u64)
+
+    let outer_allows_private: bool = false
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        if targets[ti].tls_config.ca_file.is_empty() && targets[ti].allow_private_ips {
+            outer_allows_private = true
+            break
+        }
+        ti += 1u64
+    }
+
+    let scrape_reactor_cfg: http.ClientReactorConfig = build_scrape_reactor_config(
+        outer_allows_private,
+        std.num.max<u64>(worker_count, 4u64),
+    )
+
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(scrape_reactor_cfg),
+    } {
+        let job_ch: std.sync.Channel<bs_scrape.ScrapeJobToken> =
+            std.sync.Channel.new<bs_scrape.ScrapeJobToken>(chan_cap)
+        let job_sink: std.sync.Sink<bs_scrape.ScrapeJobToken> = job_ch.sink()
+
+        let done_ch: std.sync.Channel<u64> = std.sync.Channel.new<u64>(chan_cap)
+        let done_sink: std.sync.Sink<u64> = done_ch.sink()
+
+        scope {
+            let scrape_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+                Vec.with_capacity(worker_count)
+            let w: u64 = 0u64
+            while w < worker_count {
+                let t = fork {
+                    let w_done_sink: std.sync.Sink<u64> = done_sink.share()
+                    let w_ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+                    let w_registry: bs_scrape.TargetRegistry = registry.share()
+                    let w_sm: bs_scrape.ScraperMetrics = sm.share()
+                    let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    run_scrape_worker(
+                        targets,
+                        ca_bundles,
+                        outer_allows_private,
+                        job_ch,
+                        w_done_sink,
+                        w_ingest_sink,
+                        w_registry,
+                        w_sm,
+                        w_pm,
+                    )
+                    w_done_sink.release()
+                    w_ingest_sink.release()
+                    w_registry.close()
+                    w_sm.close()
+                    w_pm.close()
+                }
+                scrape_workers.push(move t)
+                w += 1u64
+            }
+
+            let start_ns: u64 = std.sys.Clock.now()
+            let schedule: bs_scrape.ScrapeSchedule =
+                bs_scrape.ScrapeSchedule.new(targets, start_ns, max_concurrent)
+
+            while !is_stopped(stop_flag) {
+                if !drain_completions(done_ch, mut schedule) {
+                    break
+                }
+                if is_stopped(stop_flag) {
+                    break
+                }
+                let now_ns: u64 = std.sys.Clock.now()
+                let due: Vec<u64> = schedule.collect_due(now_ns)
+                let di: u64 = 0u64
+                while di < due.len() {
+                    let target_idx: u64 = due[di]
+                    let token: bs_scrape.ScrapeJobToken = bs_scrape.ScrapeJobToken {
+                        target_idx: target_idx
+                        scheduled_at_ns: now_ns
+                    }
+                    match job_sink.send(move token) {
+                        .Ok(_) => (),
+                        .Err(err) => match move err {
+                            .Full { item } => {
+                                schedule.mark_done(item.target_idx)
+                            },
+                            .Closed { item } => {
+                                schedule.mark_done(item.target_idx)
+                                break
+                            },
+                        },
+                    }
+                    di += 1u64
+                }
+
+                if is_stopped(stop_flag) {
+                    break
+                }
+
+                let wait_ms: u64 = bs_scrape.next_sleep_ms(
+                    schedule,
+                    std.sys.Clock.now(),
+                    SCHEDULER_MAX_POLL_MS,
+                )
+                let sleep_ms: u64 = if wait_ms == 0u64 { 1u64 } else { wait_ms }
+                let wait_ns: u64 = std.u64.saturating_mul(sleep_ms, 1_000_000u64)
+                match done_ch.recv_timeout(wait_ns) {
+                    .Ok(done_idx) => {
+                        schedule.mark_done(done_idx)
+                    },
+                    .Err(std.sync.RecvTimeoutError.Timeout) => (),
+                    .Err(std.sync.RecvTimeoutError.Closed) => {
+                        break
+                    },
+                }
+            }
+
+            job_sink.close()
+            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move scrape_workers,
+                |move wt| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+                },
+            )
+        }
+
+        job_sink.release()
+        done_sink.release()
+        std.sync.Channel.release<bs_scrape.ScrapeJobToken>(move job_ch)
+        std.sync.Channel.release<u64>(move done_ch)
+    }
+}
+
+priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let RuntimeConfig { cfg, targets } = move runtime
+
+    let ca_bundles: Vec<CaBundleEntry> = try {
+        preload_ca_bundles(targets.view_of())?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: TLS CA bundle error: $msg")
+            return 2u8
+        },
+    }
+
+    let listen_ip: u32 = try {
+        parse_ipv4_addr(cfg.listen_addr)?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
+            return 2u8
+        },
+    }
+
+    let pipe_cfg: bs_pipeline.PipelineConfig = try {
+        to_pipeline_config(cfg)?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
+            return 2u8
+        },
+    }
+
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = try {
+        to_clickhouse_config(cfg)?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
+            return 2u8
+        },
+    }
+
+    let sink_kind: SinkKind = try {
+        parse_sink_kind(cfg.sink)?
+    } catch {
+        bs_scrape.ConfigError { msg } => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: config error: $msg")
+            return 2u8
+        },
+    }
+
+    let listener: std.os.Fd = try {
+        http.listen_on(listen_ip, cfg.listen_port)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("bloodstream-scraper: failed to listen on ${cfg.listen_addr}:${cfg.listen_port}: ${err.kind}")
+            return 1u8
+        },
+    }
+
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("bloodstream-scraper: failed to install signal handlers: ${err.kind}")
+            return 1u8
+        },
+    }
+
+    let ch_reactor_cfg: http.ClientReactorConfig = build_ch_reactor_config(cfg)
+    let target_count: u64 = targets.len()
+    let worker_count: u64 = std.num.min<u64>(
+        cfg.max_concurrent_scrapes,
+        std.num.max<u64>(target_count, 1u64),
+    )
+
+    std.sys.Stdio.eprintln(
+        "bloodstream-scraper: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} targets=$target_count scrape_workers=$worker_count flush_workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size}",
+    )
+
+    let exit_code: u8 = 0u8
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(ch_reactor_cfg),
+    } {
+        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> =
+            std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
+        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+
+        let flush_ch: std.sync.Channel<EncodedBatch> =
+            std.sync.Channel.new<EncodedBatch>(pipe_cfg.queue_size)
+        let flush_sink: std.sync.Sink<EncodedBatch> = flush_ch.sink()
+
+        let registry: bs_scrape.TargetRegistry = bs_scrape.TargetRegistry.new(targets.view_of())
+        let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+        sm.set_targets_active(target_count)
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(pipe_cfg.queue_size)
+
+        let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+        let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+        let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+
+        let batcher_pm: bs_pipeline.PipelineMetrics = pm.share()
+        let handler_registry: bs_scrape.TargetRegistry = registry.share()
+        let handler_sm: bs_scrape.ScraperMetrics = sm.share()
+        let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
+        let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
+
+        let sched_registry: bs_scrape.TargetRegistry = registry.share()
+        let sched_sm: bs_scrape.ScraperMetrics = sm.share()
+        let sched_pm: bs_pipeline.PipelineMetrics = pm.share()
+        let sched_ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+        let sched_stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+
+        let sink_name: str = pipe_cfg.sink_name.clone()
+        let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+            sink_name: pipe_cfg.sink_name.clone()
+            ..pipe_cfg
+        }
+
+        scope {
+            let batcher_task = fork {
+                run_encoded_batcher(batcher_cfg, sink_kind, ch_cfg, ingest_ch, flush_sink, batcher_pm)
+            }
+
+            let flush_workers: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+                Vec.with_capacity(pipe_cfg.workers)
+            let fw: u64 = 0u64
+            while fw < pipe_cfg.workers {
+                let t = fork {
+                    let w_pm: bs_pipeline.PipelineMetrics = pm.share()
+                    let w_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
+                    let w_deadline: std.sync.Shared<std.sync.Atomic<u64>> =
+                        std.sync.Shared.share(drain_deadline_ns)
+                    run_flush_worker(sink_kind, sink_name, ch_cfg, flush_ch, w_pm, w_stop, w_deadline)
+                    std.sync.Shared.release_atomic<u64>(move w_deadline)
+                    std.sync.Shared.release_atomic<bool>(move w_stop)
+                    w_pm.close()
+                }
+                flush_workers.push(move t)
+                fw += 1u64
+            }
+
+            let sched_task = fork {
+                run_scheduler(
+                    targets.view_of(),
+                    ca_bundles.view_of(),
+                    cfg.max_concurrent_scrapes,
+                    sched_stop_flag,
+                    sched_ingest_sink,
+                    sched_registry,
+                    sched_sm,
+                    sched_pm,
+                )
+            }
+
+            let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+                move handler_registry,
+                move handler_sm,
+                move handler_pm,
+                move handler_ready_flag,
+            )
+
+            let serve_opts: http.ServeOptions = http.ServeOptions {
+                addr: listen_ip
+                drain_ms: cfg.drain_ms
+                ..http.ServeOptions {}
+            }
+
+            let served: Result<(), std.sys.IoError> = try {
+                http.serve_on_signals_handler_plain(listener, mut handler, signals, serve_opts)?
+            }
+            if served is .Err(err) {
+                std.sys.Stdio.eprintln("bloodstream-scraper: http server stopped with error: ${err.kind}")
+                exit_code = 1u8
+            }
+
+            std.sys.Stdio.eprintln("bloodstream-scraper: shutting down, draining scrapers and pipeline...")
+            let shutdown_start_ns: u64 = std.sys.Clock.now()
+            let deadline_ns: u64 = std.u64.saturating_add(
+                shutdown_start_ns,
+                std.u64.saturating_mul(cfg.drain_ms, 1_000_000u64),
+            )
+            // Store drain deadline before stop_flag so workers observing stop_flag == true
+            // always observe the initialized deadline via Acquire/Release ordering.
+            handler.set_ready(false)
+            std.sync.Shared.with(drain_deadline_ns, |a| { a.store(deadline_ns, std.sync.Ordering.Release) })
+            std.sync.Shared.with(stop_flag, |a| { a.store(true, std.sync.Ordering.Release) })
+            handler.close()
+
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
+            ingest_sink.close()
+
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move batcher_task)
+
+            std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+                move flush_workers,
+                |move wt| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move wt)
+                },
+            )
+        }
+
+        sched_registry.close()
+        sched_sm.close()
+        sched_pm.close()
+        sched_ingest_sink.release()
+        std.sync.Shared.release_atomic<bool>(move sched_stop_flag)
+
+        batcher_pm.close()
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedBatch>(move flush_ch)
+        std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
+        std.sync.Shared.release_atomic<bool>(move stop_flag)
+        std.sync.Shared.release_atomic<bool>(move ready_flag)
+        registry.close()
+        sm.close()
+        pm.close()
+    }
+
+    if (try std.sys.Signals.close(move signals)) is .Err(err) {
+        std.sys.Stdio.eprintln("bloodstream-scraper: signal watcher close warning: ${err.kind}")
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("bloodstream-scraper: shutdown complete")
+    exit_code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let cli: CliOptions = try {
+            parse_cli_args(args.view_of())?
+        } catch {
+            bs_scrape.ConfigError { msg } => {
+                std.sys.Stdio.eprintln("bloodstream-scraper: configuration error: $msg")
+                return 2u8
+            },
+        }
+        if cli.show_help {
+            try {
+                std.sys.Stdio.write_out(USAGE_TEXT)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("bloodstream-scraper: failed to write help text: ${err.kind}")
+                    return 1u8
+                },
+            }
+            return 0u8
+        }
+        let runtime: RuntimeConfig = try {
+            load_runtime_config(args.view_of())?
+        } catch {
+            bs_scrape.ConfigError { msg } => {
+                std.sys.Stdio.eprintln("bloodstream-scraper: configuration error: $msg")
+                return 2u8
+            },
+        }
+        run_server(move runtime)
+    }
+}

@@ -1,0 +1,430 @@
+/// TOML configuration parser for `bs_scrape` with full schema parity against YAML.
+namespace bs_scrape
+
+priv fn toml_str_less(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+        i += 1u64
+    }
+    ab.len < bb.len
+}
+
+priv fn toml_sort_labels(mut labels: Vec<(str, str)>) {
+    let n: u64 = labels.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let (pk_v, pv_v): (str, str) = labels[j - 1u64]
+            let (ck_v, cv_v): (str, str) = labels[j]
+            let pk: str = pk_v.clone()
+            let pv: str = pv_v.clone()
+            let ck: str = ck_v.clone()
+            let cv: str = cv_v.clone()
+            if toml_str_less(ck, pk) {
+                labels[j - 1u64] = (ck, cv)
+                labels[j] = (pk, pv)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn toml_str(t: toml.Value, key: str) -> Option<str> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_str(key) {
+        .Some(v) => .Some(v),
+        .None => fail ConfigError { msg: "TOML option `$key` must be a string" },
+    }
+}
+
+priv fn toml_bool(t: toml.Value, key: str) -> Option<bool> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_bool(key) {
+        .Some(v) => .Some(v),
+        .None => fail ConfigError { msg: "TOML option `$key` must be a boolean" },
+    }
+}
+
+priv fn toml_u64(t: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_int(key) {
+        .Some(v) => {
+            if v < 0i64 {
+                fail ConfigError { msg: "TOML option `$key` must be a non-negative integer" }
+            }
+            .Some(v.to_u64())
+        }
+        .None => fail ConfigError { msg: "TOML option `$key` must be a non-negative integer" },
+    }
+}
+
+priv fn toml_u16(t: toml.Value, key: str) -> Option<u16> fails { ConfigError } {
+    let .Some(v) = toml_u64(t, key)? else { return .None }
+    if v > 65535u64 {
+        fail ConfigError { msg: "TOML option `$key` must be at most 65535" }
+    }
+    .Some(v.to_u16())
+}
+
+priv fn toml_duration_ms(t: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    let .Some(val) = t.get(key) else { return .None }
+    match val {
+        toml.Value.Str { v } => .Some(parse_duration_ms(v)?),
+        toml.Value.Int { v } => {
+            if v < 0i64 {
+                fail ConfigError { msg: "TOML option `$key` must be a non-negative integer milliseconds or duration string" }
+            }
+            .Some(v.to_u64())
+        }
+        _ => fail ConfigError { msg: "TOML option `$key` must be a duration string or non-negative integer milliseconds" },
+    }
+}
+
+priv fn toml_size_bytes(t: toml.Value, key: str) -> Option<u64> fails { ConfigError } {
+    let .Some(val) = t.get(key) else { return .None }
+    match val {
+        toml.Value.Str { v } => .Some(parse_size_bytes(v)?),
+        toml.Value.Int { v } => {
+            if v < 0i64 {
+                fail ConfigError { msg: "TOML option `$key` must be a non-negative integer or byte size string" }
+            }
+            .Some(v.to_u64())
+        }
+        _ => fail ConfigError { msg: "TOML option `$key` must be a byte size string or non-negative integer" },
+    }
+}
+
+priv fn toml_opt_table(t: toml.Value, key: str) -> Option<toml.Value> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_table(key) {
+        .Some(sub) => .Some(sub),
+        .None => fail ConfigError { msg: "TOML section `$key` must be a table" },
+    }
+}
+
+priv fn toml_opt_array(t: toml.Value, key: str) -> Option<Vec<toml.Value>> fails { ConfigError } {
+    if t.get(key) is .None { return .None }
+    match t.get_array(key) {
+        .Some(items) => .Some(items),
+        .None => fail ConfigError { msg: "TOML option `$key` must be an array" },
+    }
+}
+
+priv fn toml_is_unsupported_prom_key(key: str) -> bool {
+    key == "authorization"
+        || key == "params"
+        || key == "relabel_configs"
+        || key == "metric_relabel_configs"
+        || key == "file_sd_configs"
+        || key == "http_sd_configs"
+        || key == "kubernetes_sd_configs"
+        || key == "remote_write"
+        || key == "oauth2"
+        || key == "proxy_url"
+        || key == "follow_redirects"
+        || key == "scrape_protocols"
+        || key == "external_labels"
+}
+
+priv fn toml_key_in_list(key: str, allowed: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < allowed.len {
+        if allowed[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn toml_check_allowed_keys(
+    tbl: toml.Value,
+    section: str,
+    allowed: [str],
+) fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError { msg: "TOML section `$section` must be a table" }
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: toml.Entry = entries[i]
+        let k: str = entry.key
+        if !toml_key_in_list(k, allowed) {
+            if toml_is_unsupported_prom_key(k) {
+                fail ConfigError { msg: "$section: option `$k` is not supported yet (refusing to silently ignore)" }
+            }
+            fail ConfigError { msg: "$section: unknown config key `$k`" }
+        }
+        i += 1u64
+    }
+}
+
+priv fn toml_apply_global(root: toml.Value, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = toml_opt_table(root, "global")? else { return }
+    toml_check_allowed_keys(
+        t,
+        "global",
+        [
+            "scrape_interval",
+            "scrape_timeout",
+            "max_concurrent_scrapes",
+            "listen_addr",
+            "listen_port",
+            "drain_ms",
+            "workers",
+            "queue_size",
+            "batch_max_rows",
+            "batch_max_bytes",
+            "batch_flush_ms",
+            "sink",
+        ],
+    )?
+    let global_timeout_explicit: bool = false
+    if toml_duration_ms(t, "scrape_interval")? is .Some(v) { cfg.default_scrape_interval_ms = v }
+    if toml_duration_ms(t, "scrape_timeout")? is .Some(v) {
+        cfg.default_scrape_timeout_ms = v
+        global_timeout_explicit = true
+    }
+    if toml_u64(t, "max_concurrent_scrapes")? is .Some(v) { cfg.max_concurrent_scrapes = v }
+    if toml_str(t, "listen_addr")? is .Some(v) { cfg.listen_addr = v }
+    if toml_u16(t, "listen_port")? is .Some(v) { cfg.listen_port = v }
+    if toml_duration_ms(t, "drain_ms")? is .Some(v) { cfg.drain_ms = v }
+    if toml_u64(t, "workers")? is .Some(v) { cfg.workers = v }
+    if toml_u64(t, "queue_size")? is .Some(v) { cfg.queue_size = v }
+    if toml_u64(t, "batch_max_rows")? is .Some(v) { cfg.batch_max_rows = v }
+    if toml_size_bytes(t, "batch_max_bytes")? is .Some(v) { cfg.batch_max_bytes = v }
+    if toml_duration_ms(t, "batch_flush_ms")? is .Some(v) { cfg.batch_flush_ms = v }
+    if toml_str(t, "sink")? is .Some(v) { cfg.sink = v }
+    if !global_timeout_explicit && cfg.default_scrape_timeout_ms > cfg.default_scrape_interval_ms {
+        cfg.default_scrape_timeout_ms = cfg.default_scrape_interval_ms
+    }
+}
+
+priv fn toml_apply_clickhouse(root: toml.Value, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = toml_opt_table(root, "clickhouse")? else { return }
+    toml_check_allowed_keys(
+        t,
+        "clickhouse",
+        [
+            "url",
+            "database",
+            "table",
+            "username",
+            "password",
+            "scope_name",
+            "scope_version",
+            "format",
+            "compression",
+            "async_insert",
+            "wait_for_async_insert",
+            "timeout",
+            "timeout_ms",
+            "allow_private_ips",
+            "retry_max_attempts",
+            "retry_initial_ms",
+            "retry_max_ms",
+        ],
+    )?
+    if toml_str(t, "url")? is .Some(v) { cfg.clickhouse.url = v }
+    if toml_str(t, "database")? is .Some(v) { cfg.clickhouse.database = v }
+    if toml_str(t, "table")? is .Some(v) { cfg.clickhouse.table = v }
+    if toml_str(t, "username")? is .Some(v) { cfg.clickhouse.username = v }
+    if toml_str(t, "password")? is .Some(v) { cfg.clickhouse.password = v }
+    if toml_str(t, "scope_name")? is .Some(v) { cfg.clickhouse.scope_name = v }
+    if toml_str(t, "scope_version")? is .Some(v) { cfg.clickhouse.scope_version = v }
+    if toml_str(t, "format")? is .Some(v) { cfg.clickhouse.format = v }
+    if toml_str(t, "compression")? is .Some(v) { cfg.clickhouse.compression = v }
+    if toml_bool(t, "async_insert")? is .Some(v) { cfg.clickhouse.async_insert = v }
+    if toml_bool(t, "wait_for_async_insert")? is .Some(v) { cfg.clickhouse.wait_for_async_insert = v }
+    if toml_duration_ms(t, "timeout")? is .Some(v) { cfg.clickhouse.timeout_ms = v }
+    if toml_duration_ms(t, "timeout_ms")? is .Some(v) { cfg.clickhouse.timeout_ms = v }
+    if toml_bool(t, "allow_private_ips")? is .Some(v) { cfg.clickhouse.allow_private_ips = v }
+    if toml_u64(t, "retry_max_attempts")? is .Some(v) { cfg.clickhouse.retry_max_attempts = v }
+    if toml_u64(t, "retry_initial_ms")? is .Some(v) { cfg.clickhouse.retry_initial_ms = v }
+    if toml_u64(t, "retry_max_ms")? is .Some(v) { cfg.clickhouse.retry_max_ms = v }
+}
+
+priv fn toml_parse_basic_auth(t: toml.Value, section: str) -> BasicAuthConfig fails { ConfigError } {
+    toml_check_allowed_keys(t, section, ["username", "password", "password_file"])?
+    let ba: BasicAuthConfig = BasicAuthConfig {}
+    if toml_str(t, "username")? is .Some(v) { ba.username = v }
+    if toml_str(t, "password")? is .Some(v) { ba.password = v }
+    if toml_str(t, "password_file")? is .Some(v) { ba.password_file = v }
+    ba
+}
+
+priv fn toml_parse_tls_config(t: toml.Value, section: str) -> TlsClientConfig fails { ConfigError } {
+    toml_check_allowed_keys(
+        t,
+        section,
+        ["ca_file", "cert_file", "key_file", "server_name", "insecure_skip_verify"],
+    )?
+    let tls: TlsClientConfig = TlsClientConfig.default()
+    if toml_str(t, "ca_file")? is .Some(v) { tls.ca_file = v }
+    if toml_str(t, "cert_file")? is .Some(v) { tls.cert_file = v }
+    if toml_str(t, "key_file")? is .Some(v) { tls.key_file = v }
+    if toml_str(t, "server_name")? is .Some(v) { tls.server_name = v }
+    if toml_bool(t, "insecure_skip_verify")? is .Some(v) { tls.insecure_skip_verify = v }
+    tls
+}
+
+priv fn toml_parse_labels(tbl: toml.Value) -> Vec<(str, str)> fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError { msg: "TOML option `labels` must be a table" }
+    }
+    let labels: Vec<(str, str)> = Vec.with_capacity(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: toml.Entry = entries[i]
+        match entry.value {
+            toml.Value.Str { v } => labels.push((entry.key.clone(), v.clone())),
+            _ => fail ConfigError { msg: "TOML label `${entry.key}` must be a string" },
+        }
+        i += 1u64
+    }
+    toml_sort_labels(mut labels)
+    labels
+}
+
+priv fn toml_parse_static_group(t: toml.Value, section: str) -> StaticTargetGroup fails { ConfigError } {
+    toml_check_allowed_keys(t, section, ["targets", "labels"])?
+    let group: StaticTargetGroup = StaticTargetGroup {}
+    if toml_opt_array(t, "targets")? is .Some(items) {
+        let i: u64 = 0u64
+        while i < items.len() {
+            match items[i] {
+                toml.Value.Str { v } => group.targets.push(v.clone()),
+                _ => fail ConfigError { msg: "TOML option `static_configs.targets[]` must be a string" },
+            }
+            i += 1u64
+        }
+    }
+    if toml_opt_table(t, "labels")? is .Some(labels_tbl) {
+        group.labels = toml_parse_labels(labels_tbl)?
+    }
+    group
+}
+
+priv fn toml_parse_job(
+    t: toml.Value,
+    section: str,
+    default_interval_ms: u64,
+    default_timeout_ms: u64,
+) -> ScrapeJobConfig fails { ConfigError } {
+    toml_check_allowed_keys(
+        t,
+        section,
+        [
+            "job_name",
+            "scrape_interval",
+            "scrape_timeout",
+            "metrics_path",
+            "scheme",
+            "honor_labels",
+            "honor_timestamps",
+            "body_size_limit",
+            "sample_limit",
+            "include_untyped_as_gauge",
+            "compression",
+            "bearer_token",
+            "bearer_token_file",
+            "allow_private_ips",
+            "basic_auth",
+            "tls_config",
+            "static_configs",
+        ],
+    )?
+    let .Some(job_name) = toml_str(t, "job_name")? else {
+        fail ConfigError { msg: "$section is missing required `job_name`" }
+    }
+    let job: ScrapeJobConfig = ScrapeJobConfig.default(job_name)
+    job.scrape_interval_ms = default_interval_ms
+    job.scrape_timeout_ms = default_timeout_ms
+
+    let job_timeout_explicit: bool = false
+    if toml_duration_ms(t, "scrape_interval")? is .Some(v) { job.scrape_interval_ms = v }
+    if toml_duration_ms(t, "scrape_timeout")? is .Some(v) {
+        job.scrape_timeout_ms = v
+        job_timeout_explicit = true
+    }
+    if !job_timeout_explicit && job.scrape_timeout_ms > job.scrape_interval_ms {
+        job.scrape_timeout_ms = job.scrape_interval_ms
+    }
+    if toml_str(t, "metrics_path")? is .Some(v) { job.metrics_path = v }
+    if toml_str(t, "scheme")? is .Some(v) { job.scheme = v }
+    if toml_bool(t, "honor_labels")? is .Some(v) { job.honor_labels = v }
+    if toml_bool(t, "honor_timestamps")? is .Some(v) { job.honor_timestamps = v }
+    if toml_size_bytes(t, "body_size_limit")? is .Some(v) { job.body_size_limit = v }
+    if toml_u64(t, "sample_limit")? is .Some(v) { job.sample_limit = v }
+    if toml_bool(t, "include_untyped_as_gauge")? is .Some(v) { job.include_untyped_as_gauge = v }
+    if toml_bool(t, "compression")? is .Some(v) { job.compression = v }
+    if toml_str(t, "bearer_token")? is .Some(v) { job.bearer_token = v }
+    if toml_str(t, "bearer_token_file")? is .Some(v) { job.bearer_token_file = v }
+    if toml_bool(t, "allow_private_ips")? is .Some(v) { job.allow_private_ips = v }
+
+    if toml_opt_table(t, "basic_auth")? is .Some(ba_tbl) {
+        job.basic_auth = .Some(toml_parse_basic_auth(ba_tbl, "$section.basic_auth")?)
+    }
+    if toml_opt_table(t, "tls_config")? is .Some(tls_tbl) {
+        job.tls_config = toml_parse_tls_config(tls_tbl, "$section.tls_config")?
+    }
+    if toml_opt_array(t, "static_configs")? is .Some(groups) {
+        let i: u64 = 0u64
+        while i < groups.len() {
+            if !(groups[i] is toml.Value.Table { .. }) {
+                fail ConfigError { msg: "TOML option `$section.static_configs[$i]` must be a table" }
+            }
+            job.static_configs.push(toml_parse_static_group(groups[i], "$section.static_configs[$i]")?)
+            i += 1u64
+        }
+    }
+    job
+}
+
+priv fn toml_apply_scrape_configs(root: toml.Value, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(items) = toml_opt_array(root, "scrape_configs")? else { return }
+    let i: u64 = 0u64
+    while i < items.len() {
+        let section: str = "scrape_configs[$i]"
+        if !(items[i] is toml.Value.Table { .. }) {
+            fail ConfigError { msg: "TOML option `$section` must be a table" }
+        }
+        let job: ScrapeJobConfig = toml_parse_job(
+            items[i],
+            section,
+            cfg.default_scrape_interval_ms,
+            cfg.default_scrape_timeout_ms,
+        )?
+        cfg.scrape_configs.push(job)
+        i += 1u64
+    }
+}
+
+/// Parses a TOML configuration document into a validated `ScraperConfig`.
+pub fn parse_config_toml(input: str) -> ScraperConfig fails { ConfigError } {
+    let root: toml.Value = try { toml.parse(input)? } catch {
+        toml.Error { line, col, offset: _, msg } => fail ConfigError {
+            msg: "invalid TOML at line $line, column $col: $msg",
+        },
+    }
+    if !(root is toml.Value.Table { .. }) {
+        fail ConfigError { msg: "TOML config root must be a table" }
+    }
+    toml_check_allowed_keys(root, "root", ["global", "clickhouse", "scrape_configs"])?
+    let cfg: ScraperConfig = ScraperConfig.default()
+    toml_apply_global(root, mut cfg)?
+    toml_apply_clickhouse(root, mut cfg)?
+    toml_apply_scrape_configs(root, mut cfg)?
+    validate_scraper_config(cfg)?
+    cfg
+}

@@ -1,0 +1,216 @@
+/// Unit tests for `bloodstream-scraper` HTTP observability handler, CLI/env config loading,
+/// ClickHouse conversion, and destination safety validation.
+namespace bloodstream_scraper
+
+priv fn make_test_target(job: str, instance: str, url: str) -> bs_scrape.ScrapeTarget {
+    bs_scrape.ScrapeTarget {
+        job_name: job.clone()
+        instance: instance.clone()
+        url: url.clone()
+        labels: [("job", job.clone()), ("instance", instance.clone())]
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: bs_scrape.DEFAULT_BODY_SIZE_LIMIT
+        sample_limit: bs_scrape.DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: bs_scrape.TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn load_error(args: [str]) -> str needs { std.sys.Env, std.sys.Fs } {
+    try {
+        let _ = load_runtime_config(args)?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+}
+
+priv fn resp_body_text(move resp: http.Response) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.write_response(mut buf, move resp, "Thu, 01 Jan 1970 00:00:00 GMT", true, http.BodyMode.Full)
+    let raw: str = buf.into_str_lossy()
+    match (try std.text.find(raw, "\r\n\r\n")) {
+        .Ok(pos) => raw[(pos + 4u64)..raw.len()].clone(),
+        .Err(_) => "",
+    }
+}
+
+test "ScraperHttpHandler.dispatch serves healthz, readyz, metrics, targets, 404, and 405" {
+    let targets: Vec<bs_scrape.ScrapeTarget> = [
+        make_test_target("node-exporter", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics"),
+    ]
+    let registry: bs_scrape.TargetRegistry = bs_scrape.TargetRegistry.new(targets.view_of())
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    sm.set_targets_active(targets.len())
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+    let stats: bs_scrape.ScrapeStats = bs_scrape.ScrapeStats {
+        samples_scraped: 12u64
+        samples_emitted: 10u64
+        wire_bytes: 512u64
+        decoded_bytes: 1_024u64
+        ..bs_scrape.ScrapeStats.empty()
+    }
+    registry.record_success(0u64, 1_700_000_000_000_000_000i64, 0.025f64, stats)
+    sm.record_success("node-exporter", 0.025f64, stats)
+
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move registry,
+        move sm,
+        move pm,
+        move handler_ready_flag,
+    )
+
+    let health_get = handler.dispatch(http.Method.Get, "/healthz")
+    assert health_get.status == 200u16
+    assert resp_body_text(move health_get) == "ok\n"
+
+    let health_head = handler.dispatch(http.Method.Head, "/healthz")
+    assert health_head.status == 200u16
+
+    let ready_ok = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_ok.status == 200u16
+    assert resp_body_text(move ready_ok) == "ready\n"
+
+    // Flipping the external shared ready_flag immediately makes /readyz return 503.
+    std.sync.Shared.with(ready_flag, |a| { a.store(false, std.sync.Ordering.Release) })
+    let ready_shared_drain = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_shared_drain.status == 503u16
+    assert resp_body_text(move ready_shared_drain) == "not ready\n"
+    handler.set_ready(true)
+    let ready_restored = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_restored.status == 200u16
+
+    handler.set_ready(false)
+    let ready_drain = handler.dispatch(http.Method.Get, "/readyz")
+    assert ready_drain.status == 503u16
+    assert resp_body_text(move ready_drain) == "not ready\n"
+    handler.set_ready(true)
+    std.sync.Shared.release_atomic<bool>(move ready_flag)
+
+    let metrics_resp = handler.dispatch(http.Method.Get, "/metrics")
+    assert metrics_resp.status == 200u16
+    assert metrics_resp.header("content-type") == Option<str>.Some("text/plain; version=0.0.4; charset=utf-8")
+    let metrics_body: str = resp_body_text(move metrics_resp)
+    assert metrics_body.contains("bloodstream_scrape_targets_active 1")
+    assert metrics_body.contains("bloodstream_scrape_attempts_total{job=\"node-exporter\",status=\"ok\"} 1")
+    assert metrics_body.contains("bloodstream_queue_capacity 8")
+
+    let targets_resp = handler.dispatch(http.Method.Get, "/targets")
+    assert targets_resp.status == 200u16
+    assert targets_resp.header("content-type") == Option<str>.Some("application/json")
+    let targets_body: str = resp_body_text(move targets_resp)
+    assert targets_body.contains("\"status\":\"success\"")
+    assert targets_body.contains("\"job\":\"node-exporter\"")
+    assert targets_body.contains("\"health\":\"up\"")
+    assert targets_body.contains("\"lastSamplesEmitted\":10")
+
+    let nf = handler.dispatch(http.Method.Get, "/does-not-exist")
+    assert nf.status == 404u16
+
+    let m_health = handler.dispatch(http.Method.Post, "/healthz")
+    assert m_health.status == 405u16
+    let m_ready = handler.dispatch(http.Method.Delete, "/readyz")
+    assert m_ready.status == 405u16
+    let m_metrics = handler.dispatch(http.Method.Post, "/metrics")
+    assert m_metrics.status == 405u16
+    let m_targets = handler.dispatch(http.Method.Put, "/targets")
+    assert m_targets.status == 405u16
+
+    handler.close()
+}
+
+test "parse_cli_args supports --config, -c, --config-format, and --help" {
+    let a = parse_cli_args(["--config", "/etc/scraper.yaml", "--config-format", "yaml"])?
+    assert a.config_path == .Some("/etc/scraper.yaml")
+    assert a.config_format == .Some("yaml")
+    assert !a.show_help
+
+    let b = parse_cli_args(["-c", "/etc/scraper.toml", "--config-format=TOML"])?
+    assert b.config_path == .Some("/etc/scraper.toml")
+    assert b.config_format == .Some("toml")
+    assert !b.show_help
+
+    let c = parse_cli_args(["--config=/tmp/s.yml", "-h"])?
+    assert c.config_path == .Some("/tmp/s.yml")
+    assert c.show_help
+
+    let err_missing: str = try {
+        let _ = parse_cli_args(["--config"])?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+    assert err_missing.contains("requires a path")
+
+    let err_fmt: str = try {
+        let _ = parse_cli_args(["--config-format", "json"])?
+        ""
+    } catch {
+        bs_scrape.ConfigError { msg } => msg,
+    }
+    assert err_fmt.contains("unsupported config format")
+}
+
+test "load_runtime_config applies env overrides and converts to ClickHouseConfig" {
+    let yaml_src: str = "global:\n  listen_addr: \"0.0.0.0\"\n  listen_port: 9091\n  scrape_interval: 15s\n  scrape_timeout: 10s\n  max_concurrent_scrapes: 8\n  workers: 2\n  queue_size: 16\n  batch_max_rows: 500\n  batch_max_bytes: 1MiB\n  batch_flush_ms: 1s\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  database: \"metrics\"\n  table: \"otel_metrics_gauge\"\n  username: \"scraper\"\n  format: \"RowBinary\"\n  compression: \"lz4\"\n  async_insert: true\n  wait_for_async_insert: false\n  timeout: 20s\n  allow_private_ips: false\n  retry_max_attempts: 4\n  retry_initial_ms: 500\n  retry_max_ms: 5000\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\", \"api-2:8080\"]\n        labels:\n          env: \"prod\"\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/cfg.custom", std.bytes.of_str(yaml_src))?
+        std.sys.Env.Test.set("BLOODSTREAM_SCRAPER_CONFIG", "/cfg.custom")
+        std.sys.Env.Test.set("BLOODSTREAM_SCRAPER_CONFIG_FORMAT", "yaml")
+        std.sys.Env.Test.set("BLOODSTREAM_CH_PASSWORD", "s3cr3t-pass")
+        std.sys.Env.Test.set("BLOODSTREAM_LISTEN_ADDR", "127.0.0.1")
+        std.sys.Env.Test.set("BLOODSTREAM_LISTEN_PORT", "9191")
+
+        let runtime: RuntimeConfig = load_runtime_config([])?
+        assert runtime.cfg.listen_addr == "127.0.0.1"
+        assert runtime.cfg.listen_port == 9191u16
+        assert runtime.cfg.clickhouse.password == "s3cr3t-pass"
+        assert runtime.targets.len() == 2u64
+        assert runtime.targets[0u64].url == "http://api-1:8080/metrics"
+        assert runtime.targets[1u64].url == "http://api-2:8080/metrics"
+
+        let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(runtime.cfg)?
+        assert ch_cfg.url == "https://ch.example.com:8443"
+        assert ch_cfg.database == "metrics"
+        assert ch_cfg.table == "otel_metrics_gauge"
+        assert ch_cfg.username == "scraper"
+        assert ch_cfg.password == "s3cr3t-pass"
+        assert ch_cfg.format == bs_clickhouse.WireFormat.RowBinary
+        assert ch_cfg.compression == bs_clickhouse.Compression.Lz4
+        assert ch_cfg.async_insert
+        assert !ch_cfg.wait_for_async_insert
+        assert ch_cfg.timeout_ms == 20_000u64
+        assert !ch_cfg.allow_private_ips
+        assert ch_cfg.retry_max_attempts == 4u64
+        assert ch_cfg.retry_initial_ms == 500u64
+        assert ch_cfg.retry_max_ms == 5_000u64
+    }
+}
+
+test "load_runtime_config rejects localhost ClickHouse URL when allow_private_ips is false" {
+    let yaml_src: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"http://localhost:8123\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"self\"\n    static_configs:\n      - targets: [\"127.0.0.1:9091\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/local.yaml", std.bytes.of_str(yaml_src))?
+        let msg: str = load_error(["--config", "/local.yaml"])
+        assert msg.contains("targets localhost while allow_private_ips is false")
+    }
+
+    let noop_yaml: str = "global:\n  sink: noop\nclickhouse:\n  url: \"http://localhost:8123\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"self\"\n    static_configs:\n      - targets: [\"127.0.0.1:9091\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/noop.yaml", std.bytes.of_str(noop_yaml))?
+        let runtime: RuntimeConfig = load_runtime_config(["-c", "/noop.yaml"])?
+        assert runtime.cfg.sink == "noop"
+        assert runtime.targets.len() == 1u64
+    }
+}

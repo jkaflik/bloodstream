@@ -1,0 +1,475 @@
+/// End-to-end Milestone 1 scrape integration tests tying HTTP streaming, bounded
+/// decompression, Prometheus text parsing, synthetic metrics, `TargetRegistry`,
+/// and `ScraperMetrics` together.
+namespace bs_scrape
+
+priv fn make_e2e_target(url: str) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: "node"
+        instance: "10.0.0.1:9100"
+        url: url.clone()
+        labels: [("job", "node"), ("instance", "10.0.0.1:9100"), ("env", "prod")]
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: 0u64
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn make_e2e_stub_route(
+    path: str,
+    status: u16,
+    move headers: http.ClientHeaders,
+    move body: Vec<u8>,
+    chunk_size: u64,
+) -> http.ClientStubConfig {
+    http.ClientStubConfig.empty()
+        .with_chunk_size(chunk_size)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: path.clone() },
+            status,
+            move headers,
+            move body,
+        ))
+}
+
+priv fn find_batch_row(batch: bs_core.SampleBatch, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < batch.len() {
+        if batch.metric_name(i) == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn assert_only_synthetic_down(batch: bs_core.SampleBatch) {
+    assert batch.len() == 4u64
+    assert batch.metric_name(0u64) == "up"
+    assert batch.values[0u64] == 0.0
+    assert batch.metric_name(1u64) == "scrape_duration_seconds"
+    assert batch.values[1u64] >= 0.0
+    assert batch.metric_name(2u64) == "scrape_samples_scraped"
+    assert batch.values[2u64] == 0.0
+    assert batch.metric_name(3u64) == "scrape_samples_post_metric_relabeling"
+    assert batch.values[3u64] == 0.0
+}
+
+test "e2e plaintext scrape emits gauges plus synthetic metrics, updates registry and self-metrics" {
+    let payload: str =
+        "# HELP node_load1 1m load average\n"
+    payload.push("# TYPE node_load1 gauge\n")
+    payload.push("node_load1 0.42\n")
+    payload.push("# HELP node_temp_celsius Sensor temperature\n")
+    payload.push("# TYPE node_temp_celsius gauge\n")
+    payload.push("node_temp_celsius{zone=\"cpu\"} 51.5\n")
+    payload.push("# TYPE http_requests_total counter\n")
+    payload.push("http_requests_total{code=\"200\"} 10\n")
+    payload.push("http_requests_total{code=\"500\"} 2\n")
+    payload.push("# TYPE http_duration_seconds histogram\n")
+    payload.push("http_duration_seconds_bucket{le=\"0.1\"} 5\n")
+    payload.push("http_duration_seconds_sum 1.2\n")
+    payload.push("http_duration_seconds_count 5\n")
+    payload.push("# TYPE rpc_latency_seconds summary\n")
+    payload.push("rpc_latency_seconds{quantile=\"0.5\"} 0.01\n")
+    payload.push("rpc_latency_seconds_sum 0.5\n")
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        17u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert outcome.up
+        assert outcome.error is .None
+        assert outcome.stats.samples_scraped == 9u64
+        assert outcome.stats.samples_emitted == 2u64
+        assert outcome.stats.unsupported_counter == 2u64
+        assert outcome.stats.unsupported_histogram == 3u64
+        assert outcome.stats.unsupported_summary == 2u64
+        assert outcome.stats.unsupported_untyped == 0u64
+        assert outcome.stats.unsupported_other == 0u64
+        assert outcome.stats.wire_bytes == payload.len()
+        assert outcome.stats.decoded_bytes == payload.len()
+        assert outcome.batch.len() == 6u64
+
+        assert outcome.batch.metric_name(0u64) == "node_load1"
+        assert outcome.batch.values[0u64] == 0.42
+        assert outcome.batch.metric_name(1u64) == "node_temp_celsius"
+        assert outcome.batch.values[1u64] == 51.5
+        assert outcome.batch.metric_name(2u64) == "up"
+        assert outcome.batch.values[2u64] == 1.0
+        assert outcome.batch.metric_name(3u64) == "scrape_duration_seconds"
+        assert outcome.batch.values[3u64] >= 0.0
+        assert outcome.batch.metric_name(4u64) == "scrape_samples_scraped"
+        assert outcome.batch.values[4u64] == 9.0
+        assert outcome.batch.metric_name(5u64) == "scrape_samples_post_metric_relabeling"
+        assert outcome.batch.values[5u64] == 2.0
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert batch.len() == 6u64
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap.len() == 1u64
+        assert snap[0u64].health == TargetHealth.Up
+        assert snap[0u64].last_samples_scraped == 9u64
+        assert snap[0u64].last_samples_emitted == 2u64
+        assert snap[0u64].last_unsupported_samples == 7u64
+        assert snap[0u64].last_error == ""
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"ok\"} 1")
+        assert prom.contains("bloodstream_scrape_samples_scraped_total{job=\"node\"} 9")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"counter\"} 2")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"histogram\"} 3")
+        assert prom.contains("bloodstream_scrape_unsupported_metrics_total{type=\"summary\"} 2")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e gzip and zstd compressed scrapes decompress into SampleBatch" {
+    let payload: str = "# TYPE app_gauge gauge\n"
+    for i in 0u64..25u64 {
+        payload.push("app_gauge{idx=\"$i\"} $i\n")
+    }
+    let gz_body: Vec<u8> = std.compress.gzip.compress(payload)
+    let gz_len: u64 = gz_body.len()
+    let zstd_body: Vec<u8> = std.compress.zstd.compress(payload)
+    let zstd_len: u64 = zstd_body.len()
+
+    let gz_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    gz_hdrs.set("Content-Encoding", "gzip")?
+    let zstd_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    zstd_hdrs.set("Content-Encoding", "zstd")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(19u64)
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/gz" },
+            200u16,
+            move gz_hdrs,
+            move gz_body,
+        ))
+        .with_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/zstd" },
+            200u16,
+            move zstd_hdrs,
+            move zstd_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let gz_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/gz")
+        let gz_out: ScrapeOutcome = scrape_target_once(gz_target, mut ws.fetch, mut ws.parse)
+        assert gz_out.up
+        assert gz_out.error is .None
+        assert gz_out.stats.wire_bytes == gz_len
+        assert gz_out.stats.decoded_bytes == payload.len()
+        assert gz_out.stats.samples_scraped == 25u64
+        assert gz_out.stats.samples_emitted == 25u64
+        assert gz_out.batch.len() == 29u64
+        assert gz_out.batch.metric_name(0u64) == "app_gauge"
+        assert gz_out.batch.values[0u64] == 0.0
+        assert gz_out.batch.values[24u64] == 24.0
+        assert gz_out.batch.metric_name(25u64) == "up"
+        assert gz_out.batch.values[25u64] == 1.0
+
+        let zstd_target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/zstd")
+        let zstd_out: ScrapeOutcome = scrape_target_once(zstd_target, mut ws.fetch, mut ws.parse)
+        assert zstd_out.up
+        assert zstd_out.error is .None
+        assert zstd_out.stats.wire_bytes == zstd_len
+        assert zstd_out.stats.decoded_bytes == payload.len()
+        assert zstd_out.stats.samples_scraped == 25u64
+        assert zstd_out.stats.samples_emitted == 25u64
+        assert zstd_out.batch.len() == 29u64
+        assert zstd_out.batch.metric_name(0u64) == "app_gauge"
+        assert zstd_out.batch.values[0u64] == 0.0
+        assert zstd_out.batch.values[24u64] == 24.0
+        assert zstd_out.batch.metric_name(25u64) == "up"
+        assert zstd_out.batch.values[25u64] == 1.0
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "e2e mid-stream parse error discards partial samples and records parse failure" {
+    let payload: str =
+        "# TYPE ok_gauge gauge\n"
+    payload.push("ok_gauge{a=\"1\"} 10\n")
+    payload.push("ok_gauge{a=\"2\"} 20\n")
+    payload.push("broken_metric{unterminated=\"oops\n")
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        11u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => {
+                assert err.kind == ScrapeErrorKind.Parse
+                assert !err.msg.is_empty()
+            },
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap.len() == 1u64
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+        assert snap[0u64].last_samples_scraped == 0u64
+        assert snap[0u64].last_samples_emitted == 0u64
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"error\"} 1")
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"parse\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e sample limit exceeded mid-stream discards partial samples with sample_limit reason" {
+    let payload: str = "# TYPE lim_gauge gauge\n"
+    for i in 0u64..10u64 {
+        payload.push("lim_gauge{idx=\"$i\"} $i\n")
+    }
+
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        http.ClientHeaders.new(),
+        std.bytes.of_str(payload),
+        13u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        target.sample_limit = 3u64
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => assert err.kind == ScrapeErrorKind.SampleLimit,
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"sample_limit\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e gzip bomb exceeding body_size_limit discards partial samples with body_too_large reason" {
+    let payload: str = "# TYPE bomb_gauge gauge\n"
+    for i in 0u64..400u64 {
+        payload.push("bomb_gauge{idx=\"$i\",pad=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"} $i\n")
+    }
+    assert payload.len() > 16_384u64
+    let bomb: Vec<u8> = std.compress.gzip.compress(payload)
+    assert bomb.len() < 4_096u64
+
+    let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    hdrs.set("Content-Encoding", "gzip")?
+    let cfg: http.ClientStubConfig = make_e2e_stub_route(
+        "/metrics",
+        200u16,
+        move hdrs,
+        move bomb,
+        64u64,
+    )
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let target: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/metrics")
+        target.body_size_limit = 4_096u64
+        let ws: WorkerScratch = WorkerScratch.new()
+
+        let outcome: ScrapeOutcome = scrape_target_once(target, mut ws.fetch, mut ws.parse)
+        assert !outcome.up
+        match outcome.error {
+            .Some(err) => assert err.kind == ScrapeErrorKind.BodyTooLarge,
+            .None => assert false,
+        }
+        assert_only_synthetic_down(outcome.batch)
+
+        let registry: TargetRegistry = TargetRegistry.new([target.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+        let batch: bs_core.SampleBatch = scrape_and_record(
+            target,
+            0u64,
+            mut ws.fetch,
+            mut ws.parse,
+            registry,
+            sm,
+        )
+        assert_only_synthetic_down(batch)
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Down
+        assert !snap[0u64].last_error.is_empty()
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"body_too_large\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}
+
+test "e2e worker scratch reuse across success, failure, and success leaves no leaked state" {
+    let ok1_body: str =
+        "# TYPE first_g gauge\nfirst_g{k=\"1\"} 1\nfirst_g{k=\"2\"} 2\nfirst_g{k=\"3\"} 3\n"
+    let fail_body: str =
+        "# TYPE leak_g gauge\nleak_g 99\nnot_a_valid_line_without_newline"
+    let ok2_body: str =
+        "# TYPE second_g gauge\nsecond_g{k=\"a\"} 10\nsecond_g{k=\"b\"} 20\n"
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_chunk_size(7u64)
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/ok1" },
+            200u16,
+            ok1_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/fail" },
+            200u16,
+            fail_body,
+        ))
+        .with_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/ok2" },
+            200u16,
+            ok2_body,
+        ))
+
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, http.Client.Stub(move cfg) } {
+        let ws: WorkerScratch = WorkerScratch.new()
+        let t_ok1: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/ok1")
+        let t_fail: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/fail")
+        let t_ok2: ScrapeTarget = make_e2e_target("http://10.0.0.1:9100/ok2")
+
+        let registry: TargetRegistry = TargetRegistry.new([t_ok1.clone()])
+        let sm: ScraperMetrics = ScraperMetrics.new()
+
+        let b1: bs_core.SampleBatch = scrape_and_record(t_ok1, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert b1.len() == 7u64
+        assert find_batch_row(b1, "first_g") is .Some(_)
+        assert registry.snapshot()[0u64].health == TargetHealth.Up
+
+        let b2: bs_core.SampleBatch = scrape_and_record(t_fail, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert_only_synthetic_down(b2)
+        assert find_batch_row(b2, "first_g") is .None
+        assert find_batch_row(b2, "leak_g") is .None
+        assert registry.snapshot()[0u64].health == TargetHealth.Down
+        assert !registry.snapshot()[0u64].last_error.is_empty()
+
+        let b3: bs_core.SampleBatch = scrape_and_record(t_ok2, 0u64, mut ws.fetch, mut ws.parse, registry, sm)
+        assert b3.len() == 6u64
+        assert b3.metric_name(0u64) == "second_g"
+        assert b3.values[0u64] == 10.0
+        assert b3.metric_name(1u64) == "second_g"
+        assert b3.values[1u64] == 20.0
+        assert b3.metric_name(2u64) == "up"
+        assert b3.values[2u64] == 1.0
+        assert b3.metric_name(4u64) == "scrape_samples_scraped"
+        assert b3.values[4u64] == 2.0
+        assert find_batch_row(b3, "first_g") is .None
+        assert find_batch_row(b3, "leak_g") is .None
+
+        let snap: Vec<TargetStatus> = registry.snapshot()
+        assert snap[0u64].health == TargetHealth.Up
+        assert snap[0u64].last_samples_scraped == 2u64
+        assert snap[0u64].last_samples_emitted == 2u64
+        assert snap[0u64].last_error == ""
+
+        let prom: str = sm.export_prometheus()
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"ok\"} 2")
+        assert prom.contains("bloodstream_scrape_attempts_total{job=\"node\",status=\"error\"} 1")
+        assert prom.contains("bloodstream_scrape_failures_total{job=\"node\",reason=\"parse\"} 1")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+
+        sm.close()
+        registry.close()
+    }
+}

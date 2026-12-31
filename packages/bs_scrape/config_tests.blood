@@ -1,0 +1,525 @@
+/// Unit and SimFs tests for YAML/TOML scraper configuration parsing, parity, and validation.
+namespace bs_scrape
+
+priv fn expect_yaml_err(input: str) -> ConfigError {
+    let res: Result<ScraperConfig, ConfigError> = try parse_config_yaml(input)
+    match res {
+        .Ok(_) => {
+            assert false
+            ConfigError { msg: "expected YAML error" }
+        }
+        .Err(e) => e,
+    }
+}
+
+priv fn expect_toml_err(input: str) -> ConfigError {
+    let res: Result<ScraperConfig, ConfigError> = try parse_config_toml(input)
+    match res {
+        .Ok(_) => {
+            assert false
+            ConfigError { msg: "expected TOML error" }
+        }
+        .Err(e) => e,
+    }
+}
+
+priv fn full_yaml_config() -> str {
+    let s: str = ""
+    s.push("global:\n")
+    s.push("  scrape_interval: 30s\n")
+    s.push("  scrape_timeout: 12s\n")
+    s.push("  max_concurrent_scrapes: 32\n")
+    s.push("  listen_addr: \"127.0.0.1\"\n")
+    s.push("  listen_port: 9191\n")
+    s.push("  drain_ms: 8s\n")
+    s.push("  workers: 6\n")
+    s.push("  queue_size: 128\n")
+    s.push("  batch_max_rows: 5000\n")
+    s.push("  batch_max_bytes: 8MiB\n")
+    s.push("  batch_flush_ms: 3s\n")
+    s.push("  sink: clickhouse\n")
+    s.push("clickhouse:\n")
+    s.push("  url: https://ch.example.com:8443\n")
+    s.push("  database: telemetry\n")
+    s.push("  table: gauges_v1\n")
+    s.push("  username: writer\n")
+    s.push("  password: secret\n")
+    s.push("  scope_name: bs-scraper\n")
+    s.push("  scope_version: \"1.2.3\"\n")
+    s.push("  format: Native\n")
+    s.push("  compression: zstd\n")
+    s.push("  async_insert: true\n")
+    s.push("  wait_for_async_insert: false\n")
+    s.push("  timeout: 20s\n")
+    s.push("  allow_private_ips: false\n")
+    s.push("  retry_max_attempts: 4\n")
+    s.push("  retry_initial_ms: 500\n")
+    s.push("  retry_max_ms: 10000\n")
+    s.push("scrape_configs:\n")
+    s.push("  - job_name: node-exporter\n")
+    s.push("    metrics_path: /prom/metrics\n")
+    s.push("    scheme: https\n")
+    s.push("    honor_labels: true\n")
+    s.push("    honor_timestamps: false\n")
+    s.push("    body_size_limit: 16MiB\n")
+    s.push("    sample_limit: 50000\n")
+    s.push("    include_untyped_as_gauge: true\n")
+    s.push("    compression: false\n")
+    s.push("    allow_private_ips: false\n")
+    s.push("    basic_auth:\n")
+    s.push("      username: prom\n")
+    s.push("      password: pw\n")
+    s.push("    tls_config:\n")
+    s.push("      ca_file: /etc/ssl/ca.pem\n")
+    s.push("    static_configs:\n")
+    s.push("      - targets:\n")
+    s.push("          - node-1:9100\n")
+    s.push("          - node-2:9100\n")
+    s.push("        labels:\n")
+    s.push("          zone: eu-west-1\n")
+    s.push("          env: prod\n")
+    s.push("          cluster: alpha\n")
+    s.push("  - job_name: api-service\n")
+    s.push("    scrape_interval: 10s\n")
+    s.push("    scrape_timeout: 5000\n")
+    s.push("    bearer_token: tok-123\n")
+    s.push("    static_configs:\n")
+    s.push("      - targets:\n")
+    s.push("          - api-1:8080\n")
+    s.push("        labels:\n")
+    s.push("          tier: backend\n")
+    s.push("          app: api\n")
+    s
+}
+
+priv fn full_toml_config() -> str {
+    let s: str = ""
+    s.push("[global]\n")
+    s.push("scrape_interval = \"30s\"\n")
+    s.push("scrape_timeout = \"12s\"\n")
+    s.push("max_concurrent_scrapes = 32\n")
+    s.push("listen_addr = \"127.0.0.1\"\n")
+    s.push("listen_port = 9191\n")
+    s.push("drain_ms = \"8s\"\n")
+    s.push("workers = 6\n")
+    s.push("queue_size = 128\n")
+    s.push("batch_max_rows = 5000\n")
+    s.push("batch_max_bytes = \"8MiB\"\n")
+    s.push("batch_flush_ms = \"3s\"\n")
+    s.push("sink = \"clickhouse\"\n")
+    s.push("\n")
+    s.push("[clickhouse]\n")
+    s.push("url = \"https://ch.example.com:8443\"\n")
+    s.push("database = \"telemetry\"\n")
+    s.push("table = \"gauges_v1\"\n")
+    s.push("username = \"writer\"\n")
+    s.push("password = \"secret\"\n")
+    s.push("scope_name = \"bs-scraper\"\n")
+    s.push("scope_version = \"1.2.3\"\n")
+    s.push("format = \"Native\"\n")
+    s.push("compression = \"zstd\"\n")
+    s.push("async_insert = true\n")
+    s.push("wait_for_async_insert = false\n")
+    s.push("timeout = \"20s\"\n")
+    s.push("allow_private_ips = false\n")
+    s.push("retry_max_attempts = 4\n")
+    s.push("retry_initial_ms = 500\n")
+    s.push("retry_max_ms = 10000\n")
+    s.push("\n")
+    s.push("[[scrape_configs]]\n")
+    s.push("job_name = \"node-exporter\"\n")
+    s.push("metrics_path = \"/prom/metrics\"\n")
+    s.push("scheme = \"https\"\n")
+    s.push("honor_labels = true\n")
+    s.push("honor_timestamps = false\n")
+    s.push("body_size_limit = \"16MiB\"\n")
+    s.push("sample_limit = 50000\n")
+    s.push("include_untyped_as_gauge = true\n")
+    s.push("compression = false\n")
+    s.push("allow_private_ips = false\n")
+    s.push("\n")
+    s.push("[scrape_configs.basic_auth]\n")
+    s.push("username = \"prom\"\n")
+    s.push("password = \"pw\"\n")
+    s.push("\n")
+    s.push("[scrape_configs.tls_config]\n")
+    s.push("ca_file = \"/etc/ssl/ca.pem\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.static_configs]]\n")
+    s.push("targets = [\"node-1:9100\", \"node-2:9100\"]\n")
+    s.push("\n")
+    s.push("[scrape_configs.static_configs.labels]\n")
+    s.push("env = \"prod\"\n")
+    s.push("zone = \"eu-west-1\"\n")
+    s.push("cluster = \"alpha\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs]]\n")
+    s.push("job_name = \"api-service\"\n")
+    s.push("scrape_interval = \"10s\"\n")
+    s.push("scrape_timeout = 5000\n")
+    s.push("bearer_token = \"tok-123\"\n")
+    s.push("\n")
+    s.push("[[scrape_configs.static_configs]]\n")
+    s.push("targets = [\"api-1:8080\"]\n")
+    s.push("\n")
+    s.push("[scrape_configs.static_configs.labels]\n")
+    s.push("app = \"api\"\n")
+    s.push("tier = \"backend\"\n")
+    s
+}
+
+test "YAML and TOML parsers achieve full parity including sorted labels" {
+    let yaml_cfg: ScraperConfig = parse_config_yaml(full_yaml_config())?
+    let toml_cfg: ScraperConfig = parse_config_toml(full_toml_config())?
+    assert yaml_cfg == toml_cfg
+    assert yaml_cfg.listen_port == 9191u16
+    assert yaml_cfg.default_scrape_interval_ms == 30_000u64
+    assert yaml_cfg.default_scrape_timeout_ms == 12_000u64
+    assert yaml_cfg.drain_ms == 8_000u64
+    assert yaml_cfg.batch_max_bytes == 8_388_608u64
+    assert yaml_cfg.batch_flush_ms == 3_000u64
+    assert yaml_cfg.clickhouse.timeout_ms == 20_000u64
+    assert yaml_cfg.scrape_configs.len() == 2u64
+    assert yaml_cfg.scrape_configs[0u64].body_size_limit == 16_777_216u64
+    assert yaml_cfg.scrape_configs[0u64].static_configs[0u64].labels == [
+        ("cluster", "alpha"),
+        ("env", "prod"),
+        ("zone", "eu-west-1"),
+    ]
+    assert yaml_cfg.scrape_configs[1u64].static_configs[0u64].labels == [
+        ("app", "api"),
+        ("tier", "backend"),
+    ]
+}
+
+test "global scrape_interval and scrape_timeout inheritance and per-job override" {
+    let yaml_cfg: ScraperConfig = parse_config_yaml(full_yaml_config())?
+    let toml_cfg: ScraperConfig = parse_config_toml(full_toml_config())?
+
+    // Job 0 omits interval/timeout -> inherits global 30s / 12s
+    assert yaml_cfg.scrape_configs[0u64].scrape_interval_ms == 30_000u64
+    assert yaml_cfg.scrape_configs[0u64].scrape_timeout_ms == 12_000u64
+    assert toml_cfg.scrape_configs[0u64].scrape_interval_ms == 30_000u64
+    assert toml_cfg.scrape_configs[0u64].scrape_timeout_ms == 12_000u64
+
+    // Job 1 overrides interval/timeout -> 10s / 5s
+    assert yaml_cfg.scrape_configs[1u64].scrape_interval_ms == 10_000u64
+    assert yaml_cfg.scrape_configs[1u64].scrape_timeout_ms == 5_000u64
+    assert toml_cfg.scrape_configs[1u64].scrape_interval_ms == 10_000u64
+    assert toml_cfg.scrape_configs[1u64].scrape_timeout_ms == 5_000u64
+}
+
+test "inheritance works when scrape_configs appears before global" {
+    let y: str = ""
+    y.push("scrape_configs:\n")
+    y.push("  - job_name: late-global\n")
+    y.push("global:\n")
+    y.push("  scrape_interval: 1m\n")
+    y.push("  scrape_timeout: 15s\n")
+    let cfg: ScraperConfig = parse_config_yaml(y)?
+    assert cfg.scrape_configs[0u64].scrape_interval_ms == 60_000u64
+    assert cfg.scrape_configs[0u64].scrape_timeout_ms == 15_000u64
+}
+
+test "fail-closed TLS validation rejects insecure_skip_verify and mTLS in YAML and TOML" {
+    let y_insecure: str = ""
+    y_insecure.push("scrape_configs:\n")
+    y_insecure.push("  - job_name: tls-bad\n")
+    y_insecure.push("    scheme: https\n")
+    y_insecure.push("    tls_config:\n")
+    y_insecure.push("      insecure_skip_verify: true\n")
+    let t_insecure: str = ""
+    t_insecure.push("[[scrape_configs]]\n")
+    t_insecure.push("job_name = \"tls-bad\"\n")
+    t_insecure.push("scheme = \"https\"\n")
+    t_insecure.push("[scrape_configs.tls_config]\n")
+    t_insecure.push("insecure_skip_verify = true\n")
+    assert expect_yaml_err(y_insecure).msg.contains("insecure_skip_verify")
+    assert expect_toml_err(t_insecure).msg.contains("insecure_skip_verify")
+
+    let y_mtls: str = ""
+    y_mtls.push("scrape_configs:\n")
+    y_mtls.push("  - job_name: mtls-bad\n")
+    y_mtls.push("    scheme: https\n")
+    y_mtls.push("    tls_config:\n")
+    y_mtls.push("      cert_file: /etc/ssl/client.pem\n")
+    y_mtls.push("      key_file: /etc/ssl/client.key\n")
+    let t_mtls: str = ""
+    t_mtls.push("[[scrape_configs]]\n")
+    t_mtls.push("job_name = \"mtls-bad\"\n")
+    t_mtls.push("scheme = \"https\"\n")
+    t_mtls.push("[scrape_configs.tls_config]\n")
+    t_mtls.push("cert_file = \"/etc/ssl/client.pem\"\n")
+    t_mtls.push("key_file = \"/etc/ssl/client.key\"\n")
+    assert expect_yaml_err(y_mtls).msg.contains("cert_file")
+    assert expect_toml_err(t_mtls).msg.contains("cert_file")
+}
+
+test "invalid configs are rejected with clear errors" {
+    // timeout > interval
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: bad\n    scrape_interval: 5s\n    scrape_timeout: 10s\n",
+    ).msg.contains("scrape_timeout")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"bad\"\nscrape_interval = \"5s\"\nscrape_timeout = \"10s\"\n",
+    ).msg.contains("scrape_timeout")
+
+    // duplicate job_name
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: dup\n  - job_name: dup\n",
+    ).msg.contains("duplicate job_name")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"dup\"\n[[scrape_configs]]\njob_name = \"dup\"\n",
+    ).msg.contains("duplicate job_name")
+
+    // mutually exclusive bearer_token + bearer_token_file
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: tok\n    bearer_token: abc\n    bearer_token_file: /tmp/tok\n",
+    ).msg.contains("mutually exclusive")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"tok\"\nbearer_token = \"abc\"\nbearer_token_file = \"/tmp/tok\"\n",
+    ).msg.contains("mutually exclusive")
+
+    // mutually exclusive basic_auth + bearer_token
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: auth\n    bearer_token: abc\n    basic_auth:\n      username: u\n      password: p\n",
+    ).msg.contains("mutually exclusive")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"auth\"\nbearer_token = \"abc\"\n[scrape_configs.basic_auth]\nusername = \"u\"\npassword = \"p\"\n",
+    ).msg.contains("mutually exclusive")
+
+    // invalid scheme
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: ftp\n    scheme: ftp\n",
+    ).msg.contains("scheme")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"ftp\"\nscheme = \"ftp\"\n",
+    ).msg.contains("scheme")
+
+    // type mismatches & negative ints
+    let _ = expect_yaml_err("global:\n  workers: -1\n")
+    let _ = expect_toml_err("[global]\nworkers = -1\n")
+    let _ = expect_yaml_err("scrape_configs:\n  - job_name: b\n    honor_labels: \"true\"\n")
+    let _ = expect_toml_err("[[scrape_configs]]\njob_name = \"b\"\nhonor_labels = \"true\"\n")
+    let _ = expect_yaml_err("global:\n  scrape_interval: nope\n")
+    let _ = expect_toml_err("[global]\nscrape_interval = \"nope\"\n")
+}
+
+test "load_config_file auto-detects extensions and respects format_override on SimFs" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/etc/bloodstream")?
+
+        let y_bytes: Vec<u8> = []
+        y_bytes.push_str(full_yaml_config())
+        let t_bytes: Vec<u8> = []
+        t_bytes.push_str(full_toml_config())
+
+        std.sys.Fs.write("/etc/bloodstream/scraper.yaml", y_bytes)?
+        std.sys.Fs.write("/etc/bloodstream/scraper.yml", y_bytes)?
+        std.sys.Fs.write("/etc/bloodstream/scraper.toml", t_bytes)?
+        std.sys.Fs.write("/etc/bloodstream/scraper.conf", t_bytes)?
+
+        let cfg_yaml: ScraperConfig = load_config_file("/etc/bloodstream/scraper.yaml", "")?
+        let cfg_yml: ScraperConfig = load_config_file("/etc/bloodstream/scraper.yml", "")?
+        let cfg_toml: ScraperConfig = load_config_file("/etc/bloodstream/scraper.toml", "")?
+        let cfg_override: ScraperConfig = load_config_file("/etc/bloodstream/scraper.conf", "TOML")?
+
+        assert cfg_yaml == cfg_yml
+        assert cfg_yaml == cfg_toml
+        assert cfg_toml == cfg_override
+
+        let bad_fmt: Result<ScraperConfig, ConfigError> = try load_config_file("/etc/bloodstream/scraper.yaml", "json")
+        assert bad_fmt is .Err(_)
+    }
+}
+
+test "expand_static_targets produces expected URLs and labels" {
+    let cfg: ScraperConfig = parse_config_yaml(full_yaml_config())?
+    let targets: Vec<ScrapeTarget> = expand_static_targets(cfg)?
+    assert targets.len() == 3u64
+
+    assert targets[0u64].job_name == "node-exporter"
+    assert targets[0u64].instance == "node-1:9100"
+    assert targets[0u64].url == "https://node-1:9100/prom/metrics"
+    assert targets[0u64].labels == [
+        ("cluster", "alpha"),
+        ("env", "prod"),
+        ("zone", "eu-west-1"),
+        ("job", "node-exporter"),
+        ("instance", "node-1:9100"),
+    ]
+
+    assert targets[1u64].instance == "node-2:9100"
+    assert targets[1u64].url == "https://node-2:9100/prom/metrics"
+
+    assert targets[2u64].job_name == "api-service"
+    assert targets[2u64].instance == "api-1:8080"
+    assert targets[2u64].url == "http://api-1:8080/metrics"
+    assert targets[2u64].labels == [
+        ("app", "api"),
+        ("tier", "backend"),
+        ("job", "api-service"),
+        ("instance", "api-1:8080"),
+    ]
+}
+
+priv fn expect_expand_err(cfg: ScraperConfig) -> ConfigError {
+    let res: Result<Vec<ScrapeTarget>, ConfigError> = try expand_static_targets(cfg)
+    match res {
+        .Ok(_) => {
+            assert false
+            ConfigError { msg: "expected expand_static_targets error" }
+        }
+        .Err(e) => e,
+    }
+}
+
+test "H2 unknown keys and unsupported Prometheus options fail in YAML and TOML" {
+    // Unknown keys at every section level
+    assert expect_yaml_err("bogus_root: true\n").msg.contains("unknown config key")
+    assert expect_toml_err("bogus_root = true\n").msg.contains("unknown config key")
+
+    assert expect_yaml_err("global:\n  bogus_global: 1\n").msg.contains("unknown config key")
+    assert expect_toml_err("[global]\nbogus_global = 1\n").msg.contains("unknown config key")
+
+    assert expect_yaml_err("clickhouse:\n  bogus_ch: 1\n").msg.contains("unknown config key")
+    assert expect_toml_err("[clickhouse]\nbogus_ch = 1\n").msg.contains("unknown config key")
+
+    assert expect_yaml_err("scrape_configs:\n  - job_name: j\n    bogus_job: 1\n").msg.contains("unknown config key")
+    assert expect_toml_err("[[scrape_configs]]\njob_name = \"j\"\nbogus_job = 1\n").msg.contains("unknown config key")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    tls_config:\n      insecure_skip_verfy: true\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[scrape_configs.tls_config]\ninsecure_skip_verfy = true\n",
+    ).msg.contains("unknown config key")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    basic_auth:\n      usernme: u\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[scrape_configs.basic_auth]\nusernme = \"u\"\n",
+    ).msg.contains("unknown config key")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    static_configs:\n      - targets: [\"a:9100\"]\n        bogus_sc: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.static_configs]]\ntargets = [\"a:9100\"]\nbogus_sc = 1\n",
+    ).msg.contains("unknown config key")
+
+    // Known Prometheus options planned for later milestones
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    authorization:\n      type: Bearer\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[scrape_configs.authorization]\ntype = \"Bearer\"\n",
+    ).msg.contains("not supported yet")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    relabel_configs:\n      - action: keep\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.relabel_configs]]\naction = \"keep\"\n",
+    ).msg.contains("not supported yet")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    metric_relabel_configs:\n      - action: drop\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.metric_relabel_configs]]\naction = \"drop\"\n",
+    ).msg.contains("not supported yet")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    file_sd_configs:\n      - files: [\"t.yml\"]\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[[scrape_configs.file_sd_configs]]\nfiles = [\"t.yml\"]\n",
+    ).msg.contains("not supported yet")
+
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    params:\n      module: [\"http_2xx\"]\n",
+    ).msg.contains("not supported yet")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\n[scrape_configs.params]\nmodule = [\"http_2xx\"]\n",
+    ).msg.contains("not supported yet")
+}
+
+test "M5 target with embedded credentials fails without leaking secret" {
+    let cfg_url: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: cred-url\n    static_configs:\n      - targets:\n          - \"http://user:supersecret@127.0.0.1:9100/metrics\"\n",
+    )?
+    let e_url: ConfigError = expect_expand_err(cfg_url)
+    assert e_url.msg.contains("embedded credentials")
+    assert !e_url.msg.contains("supersecret")
+
+    let cfg_addr: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: cred-addr\n    static_configs:\n      - targets:\n          - \"user:supersecret@127.0.0.1:9100\"\n",
+    )?
+    let e_addr: ConfigError = expect_expand_err(cfg_addr)
+    assert e_addr.msg.contains("embedded credentials")
+    assert !e_addr.msg.contains("supersecret")
+}
+
+test "M6 omitted scrape_timeout clamps to scrape_interval while explicit timeout > interval fails" {
+    // Global omitted timeout clamps in YAML and TOML
+    let gy: ScraperConfig = parse_config_yaml(
+        "global:\n  scrape_interval: 5s\nscrape_configs:\n  - job_name: g\n",
+    )?
+    assert gy.default_scrape_interval_ms == 5_000u64
+    assert gy.default_scrape_timeout_ms == 5_000u64
+    assert gy.scrape_configs[0u64].scrape_timeout_ms == 5_000u64
+
+    let gt: ScraperConfig = parse_config_toml(
+        "[global]\nscrape_interval = \"5s\"\n[[scrape_configs]]\njob_name = \"g\"\n",
+    )?
+    assert gt.default_scrape_interval_ms == 5_000u64
+    assert gt.default_scrape_timeout_ms == 5_000u64
+    assert gt.scrape_configs[0u64].scrape_timeout_ms == 5_000u64
+
+    // Per-job omitted timeout clamps in YAML and TOML
+    let jy: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: j\n    scrape_interval: 5s\n",
+    )?
+    assert jy.scrape_configs[0u64].scrape_interval_ms == 5_000u64
+    assert jy.scrape_configs[0u64].scrape_timeout_ms == 5_000u64
+
+    let jt: ScraperConfig = parse_config_toml(
+        "[[scrape_configs]]\njob_name = \"j\"\nscrape_interval = \"5s\"\n",
+    )?
+    assert jt.scrape_configs[0u64].scrape_interval_ms == 5_000u64
+    assert jt.scrape_configs[0u64].scrape_timeout_ms == 5_000u64
+
+    // Explicit global timeout > interval fails
+    assert expect_yaml_err("global:\n  scrape_interval: 5s\n  scrape_timeout: 10s\n").msg.contains("scrape_timeout")
+    assert expect_toml_err("[global]\nscrape_interval = \"5s\"\nscrape_timeout = \"10s\"\n").msg.contains("scrape_timeout")
+
+    // Explicit per-job timeout > interval fails
+    assert expect_yaml_err(
+        "scrape_configs:\n  - job_name: j\n    scrape_interval: 5s\n    scrape_timeout: 10s\n",
+    ).msg.contains("scrape_timeout")
+    assert expect_toml_err(
+        "[[scrape_configs]]\njob_name = \"j\"\nscrape_interval = \"5s\"\nscrape_timeout = \"10s\"\n",
+    ).msg.contains("scrape_timeout")
+}
+
+test "L1 tls_config.server_name mismatch fails at startup in expand_static_targets" {
+    let bad: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: tls-sni\n    scheme: https\n    tls_config:\n      server_name: metrics.internal\n    static_configs:\n      - targets:\n          - node-1:9100\n",
+    )?
+    let e: ConfigError = expect_expand_err(bad)
+    assert e.msg.contains("server_name")
+
+    let ok_cfg: ScraperConfig = parse_config_yaml(
+        "scrape_configs:\n  - job_name: tls-sni\n    scheme: https\n    tls_config:\n      server_name: node-1\n    static_configs:\n      - targets:\n          - node-1:9100\n",
+    )?
+    let targets: Vec<ScrapeTarget> = expand_static_targets(ok_cfg)?
+    assert targets.len() == 1u64
+    assert targets[0u64].tls_config.server_name == "node-1"
+}
+
+test "L7 max_concurrent_scrapes upper bound fails validation" {
+    assert expect_yaml_err("global:\n  max_concurrent_scrapes: 99999\n").msg.contains("max_concurrent_scrapes")
+    assert expect_toml_err("[global]\nmax_concurrent_scrapes = 99999\n").msg.contains("max_concurrent_scrapes")
+}

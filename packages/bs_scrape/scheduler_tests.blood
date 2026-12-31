@@ -1,0 +1,316 @@
+/// Deterministic tests for `bs_scrape` scheduler and `TargetRegistry`.
+namespace bs_scrape
+
+priv fn make_test_target(job_name: str, instance: str, url: str, interval_ms: u64) -> ScrapeTarget {
+    ScrapeTarget {
+        job_name: job_name.clone()
+        instance: instance.clone()
+        url: url.clone()
+        labels: []
+        scrape_interval_ms: interval_ms
+        scrape_timeout_ms: if interval_ms > 1_000u64 { 1_000u64 } else { interval_ms }
+        honor_labels: false
+        honor_timestamps: true
+        body_size_limit: DEFAULT_BODY_SIZE_LIMIT
+        sample_limit: DEFAULT_SAMPLE_LIMIT
+        include_untyped_as_gauge: false
+        compression: true
+        bearer_token: ""
+        bearer_token_file: ""
+        basic_auth: .None
+        tls_config: TlsClientConfig.default()
+        allow_private_ips: true
+    }
+}
+
+priv fn make_target_batch(count: u64, interval_ms: u64) -> Vec<ScrapeTarget> {
+    let out: Vec<ScrapeTarget> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(make_test_target("node", "host-$i:9100", "http://host-$i:9100/metrics", interval_ms))
+        i += 1u64
+    }
+    out
+}
+
+test "target_phase_offset_ms is deterministic, bounded, and distributes targets" {
+    assert target_phase_offset_ms("job", "inst", "http://a/metrics", 0u64) == 0u64
+    assert target_phase_offset_ms("job", "inst", "http://a/metrics", 1u64) == 0u64
+
+    let interval_ms: u64 = 15_000u64
+    let a: u64 = target_phase_offset_ms("api", "10.0.0.1:9100", "http://10.0.0.1:9100/metrics", interval_ms)
+    let b: u64 = target_phase_offset_ms("api", "10.0.0.1:9100", "http://10.0.0.1:9100/metrics", interval_ms)
+    assert a == b
+    assert a < interval_ms
+
+    let non_zero: u64 = 0u64
+    let distinct: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < 50u64 {
+        let off: u64 = target_phase_offset_ms(
+            "job-${i % 3u64}",
+            "host-$i:9100",
+            "http://host-$i:9100/metrics",
+            interval_ms,
+        )
+        assert off < interval_ms
+        if off > 0u64 {
+            non_zero += 1u64
+        }
+        if !distinct.contains(off) {
+            distinct.push(off)
+        }
+        i += 1u64
+    }
+    assert non_zero > 40u64
+    assert distinct.len() > 40u64
+}
+
+test "ScrapeSchedule.collect_due enforces max_concurrent and drains after mark_done" {
+    let targets: Vec<ScrapeTarget> = make_target_batch(10u64, 1_000u64)
+    let sched: ScrapeSchedule = ScrapeSchedule.new(targets.view_of(), 0u64, 3u64)
+    assert sched.target_count() == 10u64
+    assert sched.in_flight_count() == 0u64
+
+    let all_due_ns: u64 = 1_000_000_000u64
+    let batch1: Vec<u64> = sched.collect_due(all_due_ns)
+    assert batch1.len() == 3u64
+    assert sched.in_flight_count() == 3u64
+
+    // No free capacity left even though 7 targets are still due.
+    let blocked: Vec<u64> = sched.collect_due(all_due_ns)
+    assert blocked.is_empty()
+    assert sched.in_flight_count() == 3u64
+
+    // Free 2 slots and confirm exactly 2 more distinct targets dispatch.
+    sched.mark_done(batch1[0])
+    sched.mark_done(batch1[1])
+    assert sched.in_flight_count() == 1u64
+
+    let batch2: Vec<u64> = sched.collect_due(all_due_ns)
+    assert batch2.len() == 2u64
+    assert sched.in_flight_count() == 3u64
+
+    let j: u64 = 0u64
+    while j < batch2.len() {
+        assert !batch1.contains(batch2[j])
+        j += 1u64
+    }
+
+    // Drain remaining 5 targets in bounded rounds.
+    let seen: Vec<u64> = []
+    let k: u64 = 0u64
+    while k < batch1.len() {
+        seen.push(batch1[k])
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < batch2.len() {
+        seen.push(batch2[m])
+        m += 1u64
+    }
+
+    sched.mark_done(batch1[2])
+    sched.mark_done(batch2[0])
+    sched.mark_done(batch2[1])
+    assert sched.in_flight_count() == 0u64
+
+    let batch3: Vec<u64> = sched.collect_due(all_due_ns)
+    assert batch3.len() == 3u64
+    let batch3_i: u64 = 0u64
+    while batch3_i < batch3.len() {
+        assert !seen.contains(batch3[batch3_i])
+        seen.push(batch3[batch3_i])
+        sched.mark_done(batch3[batch3_i])
+        batch3_i += 1u64
+    }
+
+    let batch4: Vec<u64> = sched.collect_due(all_due_ns)
+    assert batch4.len() == 2u64
+    let batch4_i: u64 = 0u64
+    while batch4_i < batch4.len() {
+        assert !seen.contains(batch4[batch4_i])
+        seen.push(batch4[batch4_i])
+        sched.mark_done(batch4[batch4_i])
+        batch4_i += 1u64
+    }
+    assert seen.len() == 10u64
+
+    // Calling mark_done again does not underflow active_in_flight.
+    sched.mark_done(0u64)
+    assert sched.in_flight_count() == 0u64
+}
+
+test "ScrapeSchedule never dispatches same target twice while in_flight" {
+    let targets: Vec<ScrapeTarget> = [make_test_target("svc", "a:9100", "http://a:9100/metrics", 1_000u64)]
+    let interval_ns: u64 = 1_000_000_000u64
+    let phase_ns: u64 = target_phase_offset_ms("svc", "a:9100", "http://a:9100/metrics", 1_000u64) * 1_000_000u64
+    let sched: ScrapeSchedule = ScrapeSchedule.new(targets.view_of(), 0u64, 4u64)
+
+    let first: Vec<u64> = sched.collect_due(phase_ns)
+    assert first.len() == 1u64
+    assert first[0] == 0u64
+    assert sched.in_flight_count() == 1u64
+    assert (sched.next_wakeup_ns() is .None)
+
+    // Advance clock past multiple intervals while target 0 is still in flight.
+    let dup1: Vec<u64> = sched.collect_due(phase_ns + interval_ns * 3u64)
+    assert dup1.is_empty()
+    let dup2: Vec<u64> = sched.collect_due(phase_ns + interval_ns * 10u64)
+    assert dup2.is_empty()
+    assert sched.in_flight_count() == 1u64
+
+    // Once completed, next wakeup is phase-aligned strictly after the dispatch timestamp.
+    sched.mark_done(0u64)
+    assert sched.in_flight_count() == 0u64
+    match sched.next_wakeup_ns() {
+        .Some(next_ns) => assert next_ns == phase_ns + interval_ns,
+        .None => assert false,
+    }
+}
+
+test "ScrapeSchedule preserves phase without catch-up bursts after clock jump" {
+    let interval_ms: u64 = 2_000u64
+    let interval_ns: u64 = interval_ms * 1_000_000u64
+    let start_ns: u64 = 10_000_000_000u64
+    let targets: Vec<ScrapeTarget> = [make_test_target("web", "w1:9100", "http://w1:9100/metrics", interval_ms)]
+    let phase_ns: u64 = target_phase_offset_ms("web", "w1:9100", "http://w1:9100/metrics", interval_ms) * 1_000_000u64
+    let sched: ScrapeSchedule = ScrapeSchedule.new(targets.view_of(), start_ns, 2u64)
+
+    // Jump clock forward by 5 intervals + 123ms past the initial due time.
+    let jump_now_ns: u64 = start_ns + phase_ns + interval_ns * 5u64 + 123_000_000u64
+    let due: Vec<u64> = sched.collect_due(jump_now_ns)
+    assert due.len() == 1u64
+    assert due[0] == 0u64
+
+    sched.mark_done(0u64)
+    let expected_next_ns: u64 = start_ns + phase_ns + interval_ns * 6u64
+    match sched.next_wakeup_ns() {
+        .Some(next_ns) => {
+            assert next_ns == expected_next_ns
+            assert next_ns > jump_now_ns
+            assert ((next_ns - start_ns) % interval_ns) == phase_ns
+        },
+        .None => assert false,
+    }
+
+    // Immediate re-poll must not fire any catch-up scrape.
+    assert sched.collect_due(jump_now_ns).is_empty()
+    assert sched.collect_due(expected_next_ns - 1u64).is_empty()
+    assert sched.collect_due(expected_next_ns).len() == 1u64
+}
+
+test "TargetRegistry transitions Unknown -> Up -> Down and escapes JSON fields" {
+    let targets: Vec<ScrapeTarget> = [
+        make_test_target("api", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics", 15_000u64),
+    ]
+    let reg: TargetRegistry = TargetRegistry.new(targets.view_of())
+    defer reg.close()
+    let reg2: TargetRegistry = reg.share()
+    defer reg2.close()
+
+    assert reg.len() == 1u64
+    let s0: Vec<TargetStatus> = reg.snapshot()
+    assert s0[0].health == TargetHealth.Unknown
+    assert s0[0].last_error == ""
+
+    let json0: str = reg.render_targets_json()
+    assert json0.contains("\"status\":\"success\"")
+    assert json0.contains("\"data\":{\"activeTargets\":[")
+    assert json0.contains("\"health\":\"unknown\"")
+    assert json0.contains("\"scrapeUrl\":\"http://127.0.0.1:9100/metrics\"")
+
+    let stats: ScrapeStats = ScrapeStats {
+        samples_scraped: 42u64
+        samples_emitted: 40u64
+        unsupported_counter: 1u64
+        unsupported_histogram: 1u64
+        wire_bytes: 512u64
+        decoded_bytes: 1024u64
+    }
+    reg2.record_success(0u64, 123456789i64, 0.25f64, stats)
+    let s1: Vec<TargetStatus> = reg.snapshot()
+    assert s1[0].health == TargetHealth.Up
+    assert s1[0].last_scrape_unix_ns == 123456789i64
+    assert s1[0].last_samples_scraped == 42u64
+    assert s1[0].last_samples_emitted == 40u64
+    assert s1[0].last_unsupported_samples == 2u64
+    assert s1[0].last_error == ""
+
+    let json1: str = reg.render_targets_json()
+    assert json1.contains("\"health\":\"up\"")
+    assert json1.contains("\"lastScrapeUnixNs\":123456789")
+    assert json1.contains("\"lastScrapeDuration\":0.25")
+    assert json1.contains("\"lastSamplesScraped\":42")
+    assert json1.contains("\"lastSamplesEmitted\":40")
+    assert json1.contains("\"lastUnsupportedSamples\":2")
+
+    let err_raw: str = "bad \"resp\" \\ line1\nline2\r\t"
+    let err_ctrl: std.bytes.Bytes = std.bytes.Bytes.new()
+    err_ctrl.push_str(err_raw)
+    err_ctrl.push_byte(7u8)
+    let err_full: str = err_ctrl.into_str_lossy()
+
+    reg2.record_failure(0u64, 223456789i64, 1.5f64, err_full)
+    let s2: Vec<TargetStatus> = reg.snapshot()
+    assert s2[0].health == TargetHealth.Down
+    assert s2[0].last_scrape_unix_ns == 223456789i64
+    assert s2[0].last_samples_scraped == 0u64
+    assert s2[0].last_samples_emitted == 0u64
+    assert s2[0].last_unsupported_samples == 0u64
+    assert s2[0].last_error == err_full
+
+    let json2: str = reg.render_targets_json()
+    assert json2.contains("\"health\":\"down\"")
+    assert json2.contains("\"lastError\":\"bad \\\"resp\\\" \\\\ line1\\nline2\\r\\t\\u0007\"")
+}
+
+test "next_sleep_ms returns 0 when due with capacity and respects max_poll_ms" {
+    let empty: Vec<ScrapeTarget> = []
+    let empty_sched: ScrapeSchedule = ScrapeSchedule.new(empty.view_of(), 0u64, 4u64)
+    assert next_sleep_ms(empty_sched, 0u64, 250u64) == 250u64
+
+    let targets: Vec<ScrapeTarget> = [make_test_target("svc", "n1:9100", "http://n1:9100/metrics", 5_000u64)]
+    let phase_ns: u64 = target_phase_offset_ms("svc", "n1:9100", "http://n1:9100/metrics", 5_000u64) * 1_000_000u64
+    let sched: ScrapeSchedule = ScrapeSchedule.new(targets.view_of(), 10_000_000_000u64, 1u64)
+    let due_ns: u64 = 10_000_000_000u64 + phase_ns
+
+    // Future due time capped by max_poll_ms.
+    assert next_sleep_ms(sched, due_ns - 500_000_000u64, 100u64) == 100u64
+    // Future due time shorter than max_poll_ms rounds up safely.
+    assert next_sleep_ms(sched, due_ns - 45_000_000u64, 100u64) == 45u64
+    assert next_sleep_ms(sched, due_ns - 500_000u64, 100u64) == 1u64
+    // Due right now or overdue with capacity -> 0.
+    assert next_sleep_ms(sched, due_ns, 100u64) == 0u64
+    assert next_sleep_ms(sched, due_ns + 5_000_000u64, 100u64) == 0u64
+
+    // Once at max concurrency, return max_poll_ms.
+    let picked: Vec<u64> = sched.collect_due(due_ns)
+    assert picked.len() == 1u64
+    assert next_sleep_ms(sched, due_ns, 100u64) == 100u64
+    sched.mark_done(0u64)
+
+    let tok: ScrapeJobToken = ScrapeJobToken { target_idx: 0u64, scheduled_at_ns: due_ns }
+    assert tok.target_idx == 0u64
+    assert tok.scheduled_at_ns == due_ns
+}
+
+test "TargetRegistry redacts query strings and embedded userinfo in render_targets_json" {
+    let targets: Vec<ScrapeTarget> = [
+        make_test_target(
+            "secret-job",
+            "10.0.0.5:9100",
+            "https://user:pass@10.0.0.5:9100/metrics?token=secret123&env=prod#frag",
+            15_000u64,
+        ),
+    ]
+    let reg: TargetRegistry = TargetRegistry.new(targets.view_of())
+    defer reg.close()
+
+    let json: str = reg.render_targets_json()
+    assert json.contains("\"scrapeUrl\":\"https://10.0.0.5:9100/metrics\"")
+    assert !json.contains("token=secret123")
+    assert !json.contains("secret123")
+    assert !json.contains("user:pass")
+    assert !json.contains("#frag")
+}

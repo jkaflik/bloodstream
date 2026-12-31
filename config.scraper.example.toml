@@ -1,0 +1,79 @@
+# Example configuration for bloodstream-scraper (TOML).
+# Equivalent to config.scraper.example.yaml.
+# Pass with: bloodstream-scraper --config config.scraper.example.toml
+# Set ClickHouse password via environment variable: BLOODSTREAM_CH_PASSWORD
+
+[global]
+listen_addr = "0.0.0.0"
+listen_port = 9091
+scrape_interval = "15s"
+scrape_timeout = "10s"
+max_concurrent_scrapes = 16
+drain_ms = "5s"
+workers = 4
+queue_size = 64
+batch_max_rows = 10000
+batch_max_bytes = "4MiB"
+batch_flush_ms = "2s"
+# Destination sink: "clickhouse" or "noop"
+sink = "clickhouse"
+
+[clickhouse]
+url = "https://clickhouse.example.com:8443"
+database = "default"
+table = "otel_metrics_gauge"
+username = "default"
+# Prefer setting BLOODSTREAM_CH_PASSWORD in the environment instead of storing secrets here.
+password = ""
+scope_name = "bloodstream-scraper"
+scope_version = "0.1.0"
+# Wire format: "Native" or "RowBinary"
+format = "Native"
+# Payload compression: "zstd", "lz4", or "none"
+compression = "zstd"
+async_insert = true
+wait_for_async_insert = true
+timeout = "15s"
+# Set to true only when intentionally writing to a localhost/private ClickHouse instance.
+allow_private_ips = false
+retry_max_attempts = 5
+retry_initial_ms = 1000
+retry_max_ms = 15000
+
+[[scrape_configs]]
+job_name = "bloodstream-scraper"
+scrape_interval = "15s"
+scrape_timeout = "10s"
+metrics_path = "/metrics"
+scheme = "http"
+honor_labels = false
+honor_timestamps = true
+body_size_limit = "32MiB"
+sample_limit = 100000
+include_untyped_as_gauge = false
+compression = true
+allow_private_ips = true
+
+[[scrape_configs.static_configs]]
+targets = ["127.0.0.1:9091"]
+labels = { env = "local", service = "bloodstream-scraper" }
+
+[[scrape_configs]]
+job_name = "node-exporter"
+scrape_interval = "30s"
+scrape_timeout = "10s"
+metrics_path = "/metrics"
+scheme = "https"
+honor_labels = false
+honor_timestamps = true
+compression = true
+allow_private_ips = false
+# Optional bearer token authentication (mutually exclusive with bearer_token_file and basic_auth):
+# bearer_token_file = "/etc/bloodstream/secrets/node-exporter.token"
+# Optional custom CA bundle for private PKI:
+# [scrape_configs.tls_config]
+# ca_file = "/etc/bloodstream/certs/ca.pem"
+
+[[scrape_configs.static_configs]]
+targets = ["node-1.example.com:9100", "node-2.example.com:9100"]
+labels = { env = "prod", cluster = "primary" }
