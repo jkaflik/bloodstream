@@ -1,0 +1,2391 @@
+/// Prometheus Remote Write 2.0 (Snappy + Protobuf) typed decoder into `bs_core.MetricBatch`.
+namespace bs_prw
+
+/// Result returned by typed PRW 2.0 decoding into all five OTel metric family tables.
+pub struct TypedDecodeResult {
+    pub batch: bs_core.MetricBatch
+    pub samples: u64
+    pub histograms: u64
+    pub exemplars: u64
+    pub incompatible_native_histograms: u64
+    pub incomplete_families: u64
+}
+
+// Official io.prometheus.write.v2.Metadata.MetricType enum values.
+const TP_TYPE_UNSPECIFIED: i32 = 0i32
+const TP_TYPE_COUNTER: i32 = 1i32
+const TP_TYPE_GAUGE: i32 = 2i32
+const TP_TYPE_HISTOGRAM: i32 = 3i32
+const TP_TYPE_GAUGEHISTOGRAM: i32 = 4i32
+const TP_TYPE_SUMMARY: i32 = 5i32
+const TP_TYPE_INFO: i32 = 6i32
+const TP_TYPE_STATESET: i32 = 7i32
+
+const TP_RESET_HINT_GAUGE: i32 = 3i32
+
+const TP_MIN_NATIVE_SCHEMA: i32 = -4i32
+const TP_MAX_NATIVE_SCHEMA: i32 = 8i32
+const TP_MAX_EXP_BUCKETS: u64 = 16_384u64
+const TP_MAX_EXP_SPANS: u64 = 16_384u64
+const MAX_LABELS_PER_SERIES: u64 = 128u64
+const MAX_BUCKETS_PER_GROUP: u64 = 1_024u64
+const TP_DEFAULT_MAX_GROUPS: u64 = 16_384u64
+const TP_I32_MIN: i32 = -2_147_483_648i32
+const TP_I64_MAX: i64 = 9_223_372_036_854_775_807i64
+const TP_I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
+const TP_U32_MAX: u64 = 4_294_967_295u64
+
+const TP_HIST_ROLE_BUCKET: u32 = 1u32
+const TP_HIST_ROLE_SUM: u32 = 2u32
+const TP_HIST_ROLE_COUNT: u32 = 3u32
+const TP_SUM_ROLE_QUANTILE: u32 = 4u32
+const TP_SUM_ROLE_SUM: u32 = 5u32
+const TP_SUM_ROLE_COUNT: u32 = 6u32
+const TP_ROLE_SKIP: u32 = 7u32
+
+priv struct ClassicHistFrag {
+    family_name_id: u32
+    service_name_id: u32
+    instance_id: u32
+    description_id: u32
+    unit_id: u32
+    start_time_ns: i64
+    time_ns: i64
+    temporality: i32
+    role: u32
+    is_stale: bool
+    bound: f64
+    value: f64
+    count_val: u64
+    attr_key_ids: Vec<u32>
+    attr_val_ids: Vec<u32>
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+}
+
+priv struct ClassicSumFrag {
+    family_name_id: u32
+    service_name_id: u32
+    instance_id: u32
+    description_id: u32
+    unit_id: u32
+    start_time_ns: i64
+    time_ns: i64
+    role: u32
+    is_stale: bool
+    quantile: f64
+    value: f64
+    count_val: u64
+    attr_key_ids: Vec<u32>
+    attr_val_ids: Vec<u32>
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+}
+
+/// Partial classic histogram and summary series fragments extracted from one PRW 2.0 request.
+pub struct ClassicFragments {
+    priv strings: bs_core.StringPool
+    priv hist_frags: Vec<ClassicHistFrag>
+    priv sum_frags: Vec<ClassicSumFrag>
+}
+
+/// Creates an empty `ClassicFragments` container.
+pub fn ClassicFragments.empty() -> ClassicFragments {
+    ClassicFragments {
+        strings: bs_core.StringPool.new()
+        hist_frags: []
+        sum_frags: []
+    }
+}
+
+/// Returns true when no classic histogram or summary fragments are present.
+pub fn ClassicFragments.is_empty(f: ClassicFragments) -> bool {
+    f.hist_frags.is_empty() && f.sum_frags.is_empty()
+}
+
+/// Returns the total number of classic histogram and summary sample fragments.
+pub fn ClassicFragments.len(f: ClassicFragments) -> u64 {
+    std.u64.saturating_add(f.hist_frags.len(), f.sum_frags.len())
+}
+
+/// Decompresses a raw Snappy block and decodes PRW 2.0, returning direct rows in
+/// `TypedDecodeResult.batch` and classic histogram/summary fragments separately for
+/// cross-request assembly via `ClassicFamilyAssembler`.
+pub fn decode_snappy_v2_typed_with_fragments(
+    compressed: [u8],
+    opts: DecodeOptions,
+) -> (TypedDecodeResult, ClassicFragments) fails { DecodeError } {
+    let raw = snappy.decompress(compressed, opts.max_uncompressed_bytes) catch {
+        e => fail map_snappy_error(e),
+    }
+    decode_protobuf_v2_typed_with_fragments(raw, opts)?
+}
+
+/// Decodes an uncompressed `io.prometheus.write.v2.Request`, emitting gauges, counters,
+/// and native histograms immediately while returning classic histogram and summary
+/// sample fragments for bounded cross-request assembly.
+pub fn decode_protobuf_v2_typed_with_fragments(
+    wire: [u8],
+    opts: DecodeOptions,
+) -> (TypedDecodeResult, ClassicFragments) fails { DecodeError } {
+    let (res, frags): (TypedDecodeResult, ClassicFragments) = tp_decode_request_guarded(wire, opts)?
+    res.batch.freeze()
+    frags.strings.freeze()
+    (move res, move frags)
+}
+
+/// Decompresses a raw Snappy block and decodes the PRW 2.0 protobuf payload into a typed `MetricBatch`.
+pub fn decode_snappy_v2_typed(compressed: [u8], opts: DecodeOptions) -> TypedDecodeResult fails { DecodeError } {
+    let raw = snappy.decompress(compressed, opts.max_uncompressed_bytes) catch {
+        e => fail map_snappy_error(e),
+    }
+    decode_protobuf_v2_typed(raw, opts)?
+}
+
+/// Decodes an uncompressed `io.prometheus.write.v2.Request` protobuf message into a typed `MetricBatch`.
+pub fn decode_protobuf_v2_typed(wire: [u8], opts: DecodeOptions) -> TypedDecodeResult fails { DecodeError } {
+    let (res, frags): (TypedDecodeResult, ClassicFragments) = tp_decode_request_guarded(wire, opts)?
+    if !frags.is_empty() {
+        let asm: ClassicFamilyAssembler = ClassicFamilyAssembler.new(
+            std.num.max<u64>(TP_DEFAULT_MAX_GROUPS, opts.max_series),
+            0u64,
+        )
+        let inc1: u64 = asm.ingest(frags, 0u64, mut res.batch)
+        let inc2: u64 = asm.drain_all(mut res.batch)
+        let total_inc: u64 = std.u64.saturating_add(inc1, inc2)
+        res.batch.incomplete_families = std.u64.saturating_add(res.batch.incomplete_families, total_inc)
+        res.incomplete_families = res.batch.incomplete_families
+    }
+    res.batch.freeze()
+    move res
+}
+
+priv fn tp_decode_request_guarded(
+    wire: [u8],
+    opts: DecodeOptions,
+) -> (TypedDecodeResult, ClassicFragments) fails { DecodeError } {
+    try {
+        tp_decode_request(wire, opts)?
+    } catch {
+        proto.Error { at, fault } => {
+            let code: u16 = match fault {
+                .MessageTooLarge { .. } => 413u16,
+                _ => 400u16,
+            }
+            fail DecodeError {
+                status_code: code,
+                msg: "malformed protobuf at ${at}: ${fault}",
+            }
+        },
+        _ => ?,
+    }
+}
+
+priv struct ClassicOrderEntry {
+    key: str
+    is_hist: bool
+    first_seen_ns: u64
+}
+
+priv struct TpHistGroup {
+    metric_name_id: u32
+    service_name_id: u32
+    instance_id: u32
+    description_id: u32
+    unit_id: u32
+    start_time_ns: i64
+    time_ns: i64
+    temporality: i32
+    is_stale: bool
+    has_sum: bool
+    sum_val: f64
+    has_count: bool
+    count_val: u64
+    has_inf: bool
+    inf_count: u64
+    bucket_bounds: Vec<f64>
+    bucket_counts: Vec<u64>
+    attr_key_ids: Vec<u32>
+    attr_val_ids: Vec<u32>
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+}
+
+priv struct TpSummaryGroup {
+    metric_name_id: u32
+    service_name_id: u32
+    instance_id: u32
+    description_id: u32
+    unit_id: u32
+    start_time_ns: i64
+    time_ns: i64
+    is_stale: bool
+    has_sum: bool
+    sum_val: f64
+    has_count: bool
+    count_val: u64
+    quantiles: Vec<f64>
+    quantile_values: Vec<f64>
+    attr_key_ids: Vec<u32>
+    attr_val_ids: Vec<u32>
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+}
+
+/// Bounded cross-request assembler that reconstructs classic histogram and summary
+/// families sharded across multiple Prometheus Remote Write 2.0 HTTP requests.
+pub struct ClassicFamilyAssembler {
+    priv max_groups: u64
+    priv flush_window_ns: u64
+    priv strings: bs_core.StringPool
+    priv hist_groups: Map<str, TpHistGroup>
+    priv sum_groups: Map<str, TpSummaryGroup>
+    priv order: Vec<ClassicOrderEntry>
+    priv order_head: u64
+}
+
+/// Creates a new `ClassicFamilyAssembler` bounded by `max_groups` and `flush_window_ms`.
+pub fn ClassicFamilyAssembler.new(max_groups: u64, flush_window_ms: u64) -> ClassicFamilyAssembler {
+    let cap: u64 = if max_groups == 0u64 { 1u64 } else { max_groups }
+    ClassicFamilyAssembler {
+        max_groups: cap
+        flush_window_ns: std.u64.saturating_mul(flush_window_ms, 1_000_000u64)
+        strings: bs_core.StringPool.new()
+        hist_groups: Map.new()
+        sum_groups: Map.new()
+        order: []
+        order_head: 0u64
+    }
+}
+
+/// Returns the number of incomplete/pending classic histogram and summary groups buffered.
+pub fn ClassicFamilyAssembler.pending_groups(a: ClassicFamilyAssembler) -> u64 {
+    std.u64.saturating_add(a.hist_groups.len(), a.sum_groups.len())
+}
+
+/// Returns milliseconds until the earliest buffered group reaches `flush_window_ms`,
+/// or `.None` when no groups are pending.
+pub fn ClassicFamilyAssembler.next_expiry_ms(
+    a: ClassicFamilyAssembler,
+    now_ns: u64,
+) -> Option<u64> {
+    if a.pending_groups() == 0u64 {
+        return Option<u64>.None
+    }
+    let found: bool = false
+    let min_wait_ns: u64 = 0u64
+    let i: u64 = a.order_head
+    while i < a.order.len() {
+        let entry = a.order[i]
+        let live: bool = if entry.is_hist {
+            std.Map.contains_str(a.hist_groups, entry.key)
+        } else {
+            std.Map.contains_str(a.sum_groups, entry.key)
+        }
+        if live {
+            let due: u64 = std.u64.saturating_add(entry.first_seen_ns, a.flush_window_ns)
+            let rem: u64 = if now_ns >= due { 0u64 } else { due - now_ns }
+            if !found || rem < min_wait_ns {
+                found = true
+                min_wait_ns = rem
+            }
+            if min_wait_ns == 0u64 {
+                return Option<u64>.Some(0u64)
+            }
+        }
+        i += 1u64
+    }
+    if !found {
+        Option<u64>.None
+    } else {
+        Option<u64>.Some(std.u64.saturating_add(min_wait_ns, 999_999u64) / 1_000_000u64)
+    }
+}
+
+priv fn tp_reset_assembler_if_empty(mut a: ClassicFamilyAssembler) {
+    if a.pending_groups() == 0u64 {
+        a.order.clear()
+        a.order_head = 0u64
+        if a.strings.allocated_bytes() > 8_388_608u64 || a.strings.index_capacity() > 16_384u64 {
+            let _ = std.mem.replace(mut a.strings, bs_core.StringPool.new())
+        } else {
+            a.strings.clear()
+        }
+    } else if a.order_head >= 1_024u64 && a.order_head * 2u64 >= a.order.len() {
+        let kept: Vec<ClassicOrderEntry> = []
+        let i: u64 = a.order_head
+        while i < a.order.len() {
+            let entry: ClassicOrderEntry = a.order[i].clone()
+            let live: bool = if entry.is_hist {
+                std.Map.contains_str(a.hist_groups, entry.key)
+            } else {
+                std.Map.contains_str(a.sum_groups, entry.key)
+            }
+            if live {
+                kept.push(move entry)
+            }
+            i += 1u64
+        }
+        a.order = kept
+        a.order_head = 0u64
+    }
+}
+
+priv fn tp_evict_oldest_if_full(
+    mut a: ClassicFamilyAssembler,
+    mut out_batch: bs_core.MetricBatch,
+) -> u64 {
+    let incomplete: u64 = 0u64
+    while a.pending_groups() >= a.max_groups && a.order_head < a.order.len() {
+        let entry: ClassicOrderEntry = a.order[a.order_head].clone()
+        a.order_head += 1u64
+        if entry.is_hist {
+            if std.Map.remove(mut a.hist_groups, entry.key) is .Some(g) {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_emit_hist_group(a.strings, mut g, mut out_batch),
+                )
+            }
+        } else {
+            if std.Map.remove(mut a.sum_groups, entry.key) is .Some(g) {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_emit_summary_group(a.strings, mut g, mut out_batch),
+                )
+            }
+        }
+    }
+    incomplete
+}
+
+priv fn tp_copy_str_id(src: bs_core.StringPool, mut dst: bs_core.StringPool, id: u32) -> u32 {
+    if id == 0u32 {
+        0u32
+    } else {
+        dst.intern_bytes(src.get_bytes(id))
+    }
+}
+
+priv fn tp_copy_str_ids_vec(src: bs_core.StringPool, mut dst: bs_core.StringPool, ids: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len)
+    let i: u64 = 0u64
+    while i < ids.len {
+        out.push(tp_copy_str_id(src, mut dst, ids[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_merge_hist_frag(
+    mut g: TpHistGroup,
+    description_id: u32,
+    unit_id: u32,
+    start_time_ns: i64,
+    role: u32,
+    is_stale: bool,
+    bound: f64,
+    value: f64,
+    count_val: u64,
+) {
+    if g.description_id == 0u32 && description_id != 0u32 {
+        g.description_id = description_id
+    }
+    if g.unit_id == 0u32 && unit_id != 0u32 {
+        g.unit_id = unit_id
+    }
+    if g.start_time_ns == 0i64 && start_time_ns > 0i64 {
+        g.start_time_ns = start_time_ns
+    }
+    if is_stale {
+        g.is_stale = true
+    }
+    if role == TP_HIST_ROLE_BUCKET {
+        if std.f64.is_infinite(bound) && bound > 0.0f64 {
+            g.has_inf = true
+            g.inf_count = count_val
+        } else if !std.f64.is_nan(bound) && !std.f64.is_infinite(bound) {
+            if g.bucket_bounds.len() < MAX_BUCKETS_PER_GROUP {
+                g.bucket_bounds.push(bound)
+                g.bucket_counts.push(count_val)
+            }
+        }
+    } else if role == TP_HIST_ROLE_SUM {
+        g.has_sum = true
+        if !is_stale {
+            g.sum_val = value
+        }
+    } else if role == TP_HIST_ROLE_COUNT {
+        g.has_count = true
+        g.count_val = count_val
+    }
+}
+
+priv fn tp_merge_sum_frag(
+    mut g: TpSummaryGroup,
+    description_id: u32,
+    unit_id: u32,
+    start_time_ns: i64,
+    role: u32,
+    is_stale: bool,
+    quantile: f64,
+    value: f64,
+    count_val: u64,
+) {
+    if g.description_id == 0u32 && description_id != 0u32 {
+        g.description_id = description_id
+    }
+    if g.unit_id == 0u32 && unit_id != 0u32 {
+        g.unit_id = unit_id
+    }
+    if g.start_time_ns == 0i64 && start_time_ns > 0i64 {
+        g.start_time_ns = start_time_ns
+    }
+    if is_stale {
+        g.is_stale = true
+    }
+    if role == TP_SUM_ROLE_QUANTILE {
+        if !std.f64.is_nan(quantile) && g.quantiles.len() < MAX_BUCKETS_PER_GROUP {
+            g.quantiles.push(quantile)
+            g.quantile_values.push(if is_stale { 0.0f64 } else { value })
+        }
+    } else if role == TP_SUM_ROLE_SUM {
+        g.has_sum = true
+        if !is_stale {
+            g.sum_val = value
+        }
+    } else if role == TP_SUM_ROLE_COUNT {
+        g.has_count = true
+        g.count_val = count_val
+    }
+}
+
+/// Merges incoming classic histogram and summary fragments into the assembler,
+/// evicting and flushing oldest groups into `out_batch` if `max_groups` is reached.
+/// Returns the number of incomplete families emitted during eviction.
+pub fn ClassicFamilyAssembler.ingest(
+    mut a: ClassicFamilyAssembler,
+    frags: ClassicFragments,
+    now_ns: u64,
+    mut out_batch: bs_core.MetricBatch,
+) -> u64 {
+    if frags.is_empty() {
+        return 0u64
+    }
+    let incomplete: u64 = 0u64
+    let hi: u64 = 0u64
+    while hi < frags.hist_frags.len() {
+        let f = frags.hist_frags[hi]
+        let fam_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.family_name_id)
+        let svc_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.service_name_id)
+        let inst_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.instance_id)
+        let desc_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.description_id)
+        let unit_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.unit_id)
+        let attr_ks: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.attr_key_ids.view_of())
+        let attr_vs: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.attr_val_ids.view_of())
+        let key: str = tp_group_key(fam_id, svc_id, inst_id, f.time_ns, attr_ks.view_of(), attr_vs.view_of())
+        let existing: Option<u64> = std.Map.index_of_str_opt(a.hist_groups, key)
+        match existing {
+            .Some(idx) => {
+                std.Map.with_value_mut(mut a.hist_groups, idx, |mut g| {
+                    tp_merge_hist_frag(
+                        mut g,
+                        desc_id,
+                        unit_id,
+                        f.start_time_ns,
+                        f.role,
+                        f.is_stale,
+                        f.bound,
+                        f.value,
+                        f.count_val,
+                    )
+                })
+            },
+            .None => {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_evict_oldest_if_full(mut a, mut out_batch),
+                )
+                let res_ks: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.res_key_ids.view_of())
+                let res_vs: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.res_val_ids.view_of())
+                let g: TpHistGroup = TpHistGroup {
+                    metric_name_id: fam_id
+                    service_name_id: svc_id
+                    instance_id: inst_id
+                    description_id: desc_id
+                    unit_id: unit_id
+                    start_time_ns: f.start_time_ns
+                    time_ns: f.time_ns
+                    temporality: f.temporality
+                    is_stale: false
+                    has_sum: false
+                    sum_val: 0.0f64
+                    has_count: false
+                    count_val: 0u64
+                    has_inf: false
+                    inf_count: 0u64
+                    bucket_bounds: []
+                    bucket_counts: []
+                    attr_key_ids: attr_ks
+                    attr_val_ids: attr_vs
+                    res_key_ids: res_ks
+                    res_val_ids: res_vs
+                }
+                tp_merge_hist_frag(
+                    mut g,
+                    desc_id,
+                    unit_id,
+                    f.start_time_ns,
+                    f.role,
+                    f.is_stale,
+                    f.bound,
+                    f.value,
+                    f.count_val,
+                )
+                let order_key: str = key.clone()
+                std.Map.insert(mut a.hist_groups, move key, move g)
+                a.order.push(ClassicOrderEntry {
+                    key: move order_key
+                    is_hist: true
+                    first_seen_ns: now_ns
+                })
+            },
+        }
+        hi += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < frags.sum_frags.len() {
+        let f = frags.sum_frags[si]
+        let fam_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.family_name_id)
+        let svc_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.service_name_id)
+        let inst_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.instance_id)
+        let desc_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.description_id)
+        let unit_id: u32 = tp_copy_str_id(frags.strings, mut a.strings, f.unit_id)
+        let attr_ks: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.attr_key_ids.view_of())
+        let attr_vs: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.attr_val_ids.view_of())
+        let key: str = tp_group_key(fam_id, svc_id, inst_id, f.time_ns, attr_ks.view_of(), attr_vs.view_of())
+        let existing: Option<u64> = std.Map.index_of_str_opt(a.sum_groups, key)
+        match existing {
+            .Some(idx) => {
+                std.Map.with_value_mut(mut a.sum_groups, idx, |mut g| {
+                    tp_merge_sum_frag(
+                        mut g,
+                        desc_id,
+                        unit_id,
+                        f.start_time_ns,
+                        f.role,
+                        f.is_stale,
+                        f.quantile,
+                        f.value,
+                        f.count_val,
+                    )
+                })
+            },
+            .None => {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_evict_oldest_if_full(mut a, mut out_batch),
+                )
+                let res_ks: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.res_key_ids.view_of())
+                let res_vs: Vec<u32> = tp_copy_str_ids_vec(frags.strings, mut a.strings, f.res_val_ids.view_of())
+                let g: TpSummaryGroup = TpSummaryGroup {
+                    metric_name_id: fam_id
+                    service_name_id: svc_id
+                    instance_id: inst_id
+                    description_id: desc_id
+                    unit_id: unit_id
+                    start_time_ns: f.start_time_ns
+                    time_ns: f.time_ns
+                    is_stale: false
+                    has_sum: false
+                    sum_val: 0.0f64
+                    has_count: false
+                    count_val: 0u64
+                    quantiles: []
+                    quantile_values: []
+                    attr_key_ids: attr_ks
+                    attr_val_ids: attr_vs
+                    res_key_ids: res_ks
+                    res_val_ids: res_vs
+                }
+                tp_merge_sum_frag(
+                    mut g,
+                    desc_id,
+                    unit_id,
+                    f.start_time_ns,
+                    f.role,
+                    f.is_stale,
+                    f.quantile,
+                    f.value,
+                    f.count_val,
+                )
+                let order_key: str = key.clone()
+                std.Map.insert(mut a.sum_groups, move key, move g)
+                a.order.push(ClassicOrderEntry {
+                    key: move order_key
+                    is_hist: false
+                    first_seen_ns: now_ns
+                })
+            },
+        }
+        si += 1u64
+    }
+
+    tp_reset_assembler_if_empty(mut a)
+    incomplete
+}
+
+/// Flushes every group where `now_ns - group.first_seen_ns >= flush_window_ns`
+/// into `out_batch`, returning the count of incomplete families emitted.
+pub fn ClassicFamilyAssembler.drain_expired(
+    mut a: ClassicFamilyAssembler,
+    now_ns: u64,
+    mut out_batch: bs_core.MetricBatch,
+) -> u64 {
+    let incomplete: u64 = 0u64
+    let kept: Vec<ClassicOrderEntry> = []
+    let i: u64 = a.order_head
+    while i < a.order.len() {
+        let entry: ClassicOrderEntry = a.order[i].clone()
+        i += 1u64
+        let expired: bool = std.u64.saturating_sub(now_ns, entry.first_seen_ns) >= a.flush_window_ns
+        if entry.is_hist {
+            if expired {
+                if std.Map.remove(mut a.hist_groups, entry.key) is .Some(g) {
+                    incomplete = std.u64.saturating_add(
+                        incomplete,
+                        tp_emit_hist_group(a.strings, mut g, mut out_batch),
+                    )
+                }
+            } else if std.Map.contains_str(a.hist_groups, entry.key) {
+                kept.push(move entry)
+            }
+        } else {
+            if expired {
+                if std.Map.remove(mut a.sum_groups, entry.key) is .Some(g) {
+                    incomplete = std.u64.saturating_add(
+                        incomplete,
+                        tp_emit_summary_group(a.strings, mut g, mut out_batch),
+                    )
+                }
+            } else if std.Map.contains_str(a.sum_groups, entry.key) {
+                kept.push(move entry)
+            }
+        }
+    }
+    a.order = kept
+    a.order_head = 0u64
+    tp_reset_assembler_if_empty(mut a)
+    incomplete
+}
+
+/// Flushes all remaining buffered groups into `out_batch`, returning the count
+/// of incomplete families emitted.
+pub fn ClassicFamilyAssembler.drain_all(
+    mut a: ClassicFamilyAssembler,
+    mut out_batch: bs_core.MetricBatch,
+) -> u64 {
+    let incomplete: u64 = 0u64
+    let i: u64 = a.order_head
+    while i < a.order.len() {
+        let entry: ClassicOrderEntry = a.order[i].clone()
+        i += 1u64
+        if entry.is_hist {
+            if std.Map.remove(mut a.hist_groups, entry.key) is .Some(g) {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_emit_hist_group(a.strings, mut g, mut out_batch),
+                )
+            }
+        } else {
+            if std.Map.remove(mut a.sum_groups, entry.key) is .Some(g) {
+                incomplete = std.u64.saturating_add(
+                    incomplete,
+                    tp_emit_summary_group(a.strings, mut g, mut out_batch),
+                )
+            }
+        }
+    }
+    a.order.clear()
+    a.order_head = 0u64
+    tp_reset_assembler_if_empty(mut a)
+    incomplete
+}
+
+priv struct TpSymbolMap {
+    sym_ids: Vec<u32>
+    name_pool_id: u32
+    job_pool_id: u32
+    instance_pool_id: u32
+    le_pool_id: u32
+    quantile_pool_id: u32
+    service_name_key_id: u32
+    service_instance_key_id: u32
+}
+
+priv struct TpSeriesScratch {
+    labels: Vec<u32>
+    attr_key_ids: Vec<u32>
+    attr_val_ids: Vec<u32>
+    res_key_ids: Vec<u32>
+    res_val_ids: Vec<u32>
+    neg_spans_off: Vec<i32>
+    neg_spans_len: Vec<u32>
+    neg_deltas: Vec<i64>
+    pos_spans_off: Vec<i32>
+    pos_spans_len: Vec<u32>
+    pos_deltas: Vec<i64>
+    pos_counts: Vec<u64>
+    neg_counts: Vec<u64>
+}
+
+priv fn tp_new_scratch() -> TpSeriesScratch {
+    TpSeriesScratch {
+        labels: Vec.with_capacity(32u64)
+        attr_key_ids: Vec.with_capacity(16u64)
+        attr_val_ids: Vec.with_capacity(16u64)
+        res_key_ids: Vec.with_capacity(4u64)
+        res_val_ids: Vec.with_capacity(4u64)
+        neg_spans_off: []
+        neg_spans_len: []
+        neg_deltas: []
+        pos_spans_off: []
+        pos_spans_len: []
+        pos_deltas: []
+        pos_counts: []
+        neg_counts: []
+    }
+}
+
+priv fn tp_clear_hist_scratch(mut s: TpSeriesScratch) {
+    s.neg_spans_off.clear()
+    s.neg_spans_len.clear()
+    s.neg_deltas.clear()
+    s.pos_spans_off.clear()
+    s.pos_spans_len.clear()
+    s.pos_deltas.clear()
+    s.pos_counts.clear()
+    s.neg_counts.clear()
+}
+
+priv struct TpDecodeCounters {
+    raw_samples_seen: u64
+    histograms_emitted: u64
+    frag_str_remap: Vec<u32>
+}
+
+priv fn tp_new_counters() -> TpDecodeCounters {
+    TpDecodeCounters {
+        raw_samples_seen: 0u64
+        histograms_emitted: 0u64
+        frag_str_remap: []
+    }
+}
+
+priv fn tp_frag_intern_from_batch(
+    batch_strings: bs_core.StringPool,
+    mut frags: ClassicFragments,
+    mut counters: TpDecodeCounters,
+    batch_id: u32,
+) -> u32 {
+    if batch_id == 0u32 {
+        return 0u32
+    }
+    let idx: u64 = batch_id.to_u64()
+    if counters.frag_str_remap.len() <= idx {
+        let need: u64 = batch_strings.len()
+        if counters.frag_str_remap.len() < need {
+            counters.frag_str_remap.reserve(need - counters.frag_str_remap.len())
+            while counters.frag_str_remap.len() < need {
+                counters.frag_str_remap.push(NO_SYMBOL)
+            }
+        }
+    }
+    let cached: u32 = counters.frag_str_remap[idx]
+    if cached != NO_SYMBOL {
+        return cached
+    }
+    let fid: u32 = frags.strings.intern_bytes(batch_strings.get_bytes(batch_id))
+    counters.frag_str_remap[idx] = fid
+    fid
+}
+
+priv fn tp_frag_intern_vec(
+    batch_strings: bs_core.StringPool,
+    mut frags: ClassicFragments,
+    mut counters: TpDecodeCounters,
+    ids: [u32],
+) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(ids.len)
+    let i: u64 = 0u64
+    while i < ids.len {
+        out.push(tp_frag_intern_from_batch(batch_strings, mut frags, mut counters, ids[i]))
+        i += 1u64
+    }
+    out
+}
+
+priv fn tp_check_sample_limit(counters: TpDecodeCounters, opts: DecodeOptions) fails { DecodeError } {
+    if std.u64.saturating_add(counters.raw_samples_seen, counters.histograms_emitted) >= opts.max_samples {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "too many samples",
+        }
+    }
+}
+
+priv fn tp_check_memory(
+    batch: bs_core.MetricBatch,
+    extra_cost: u64,
+    opts: DecodeOptions,
+) fails { DecodeError } {
+    let total: u64 = std.u64.saturating_add(batch.expanded_bytes(), extra_cost)
+    if total > opts.max_decoded_bytes {
+        fail DecodeError {
+            status_code: 413u16,
+            msg: "decoded batch exceeds memory limit",
+        }
+    }
+}
+
+priv fn tp_start_ns(sample_start_ms: i64, created_ts_ms: i64) -> i64 fails { DecodeError } {
+    if sample_start_ms > 0i64 {
+        ms_to_ns(sample_start_ms)?
+    } else if created_ts_ms > 0i64 {
+        ms_to_ns(created_ts_ms)?
+    } else {
+        0i64
+    }
+}
+
+priv fn tp_bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let min_n: u64 = std.num.min<u64>(a.len, b.len)
+    let i: u64 = 0u64
+    while i < min_n {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+        i += 1u64
+    }
+    if a.len < b.len { -1i32 } else if a.len > b.len { 1i32 } else { 0i32 }
+}
+
+priv fn tp_id_pair_gt(pool: bs_core.StringPool, ak: u32, av: u32, bk: u32, bv: u32) -> bool {
+    let kc: i32 = tp_bytes_cmp(pool.get_bytes(ak), pool.get_bytes(bk))
+    if kc != 0i32 {
+        kc > 0i32
+    } else {
+        tp_bytes_cmp(pool.get_bytes(av), pool.get_bytes(bv)) > 0i32
+    }
+}
+
+priv fn tp_sift_down_id_pairs(
+    pool: bs_core.StringPool,
+    mut keys: Vec<u32>,
+    mut vals: Vec<u32>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap: u64 = root
+        if tp_id_pair_gt(pool, keys[left], vals[left], keys[swap], vals[swap]) {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && tp_id_pair_gt(pool, keys[right], vals[right], keys[swap], vals[swap]) {
+            swap = right
+        }
+        if swap == root {
+            return
+        }
+        let tk: u32 = keys[root]
+        let tv: u32 = vals[root]
+        keys[root] = keys[swap]
+        vals[root] = vals[swap]
+        keys[swap] = tk
+        vals[swap] = tv
+        root = swap
+    }
+}
+
+/// In-place O(n log n) heapsort of `(key_id, val_id)` pairs by lexicographic bytes.
+priv fn tp_sort_id_pairs(
+    pool: bs_core.StringPool,
+    mut keys: Vec<u32>,
+    mut vals: Vec<u32>,
+) {
+    let n: u64 = keys.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_sift_down_id_pairs(pool, mut keys, mut vals, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tk: u32 = keys[0u64]
+        let tv: u32 = vals[0u64]
+        keys[0u64] = keys[end]
+        vals[0u64] = vals[end]
+        keys[end] = tk
+        vals[end] = tv
+        tp_sift_down_id_pairs(pool, mut keys, mut vals, 0u64, end)
+    }
+}
+
+priv fn tp_sift_down_hist_buckets(
+    mut bounds: Vec<f64>,
+    mut counts: Vec<u64>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap: u64 = root
+        if bounds[left] > bounds[swap] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && bounds[right] > bounds[swap] {
+            swap = right
+        }
+        if swap == root {
+            return
+        }
+        let tb: f64 = bounds[root]
+        let tc: u64 = counts[root]
+        bounds[root] = bounds[swap]
+        counts[root] = counts[swap]
+        bounds[swap] = tb
+        counts[swap] = tc
+        root = swap
+    }
+}
+
+/// In-place O(n log n) heapsort of classic histogram `(bound, count)` pairs.
+priv fn tp_sort_hist_buckets(mut bounds: Vec<f64>, mut counts: Vec<u64>) {
+    let n: u64 = bounds.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_sift_down_hist_buckets(mut bounds, mut counts, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tb: f64 = bounds[0u64]
+        let tc: u64 = counts[0u64]
+        bounds[0u64] = bounds[end]
+        counts[0u64] = counts[end]
+        bounds[end] = tb
+        counts[end] = tc
+        tp_sift_down_hist_buckets(mut bounds, mut counts, 0u64, end)
+    }
+}
+
+priv fn tp_sift_down_quantiles(
+    mut qs: Vec<f64>,
+    mut vs: Vec<f64>,
+    start: u64,
+    end: u64,
+) {
+    let root: u64 = start
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap: u64 = root
+        if qs[left] > qs[swap] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && qs[right] > qs[swap] {
+            swap = right
+        }
+        if swap == root {
+            return
+        }
+        let tq: f64 = qs[root]
+        let tv: f64 = vs[root]
+        qs[root] = qs[swap]
+        vs[root] = vs[swap]
+        qs[swap] = tq
+        vs[swap] = tv
+        root = swap
+    }
+}
+
+/// In-place O(n log n) heapsort of summary `(quantile, value)` pairs.
+priv fn tp_sort_quantiles(mut qs: Vec<f64>, mut vs: Vec<f64>) {
+    let n: u64 = qs.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        tp_sift_down_quantiles(mut qs, mut vs, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tq: f64 = qs[0u64]
+        let tv: f64 = vs[0u64]
+        qs[0u64] = qs[end]
+        vs[0u64] = vs[end]
+        qs[end] = tq
+        vs[end] = tv
+        tp_sift_down_quantiles(mut qs, mut vs, 0u64, end)
+    }
+}
+
+priv fn tp_group_key(
+    family_id: u32,
+    service_name_id: u32,
+    instance_id: u32,
+    time_ns: i64,
+    attr_keys: [u32],
+    attr_vals: [u32],
+) -> str {
+    let buf: Vec<u8> = Vec.with_capacity(64u64)
+    let hdr: str = "${family_id}|${service_name_id}|${instance_id}|${time_ns}"
+    let hdr_bytes: [u8] = hdr
+    buf.push_bytes(hdr_bytes)
+    let i: u64 = 0u64
+    while i < attr_keys.len {
+        let part: str = "|${attr_keys[i]}=${attr_vals[i]}"
+        let part_bytes: [u8] = part
+        buf.push_bytes(part_bytes)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn tp_parse_prom_float(raw: [u8]) -> Option<f64> {
+    if raw.len == 0u64 {
+        return .None
+    }
+    match (try std.num.parse_f64_bytes(raw)) {
+        .Ok(val) => .Some(val),
+        .Err(_) => .None,
+    }
+}
+
+priv fn tp_f64_to_count_u64(v: f64) -> u64 {
+    if v <= 0.0f64 || std.f64.is_nan(v) {
+        0u64
+    } else if std.f64.is_infinite(v) || v >= 18_446_744_073_709_551_615.0f64 {
+        18_446_744_073_709_551_615u64
+    } else {
+        v.to_u64()
+    }
+}
+
+priv fn tp_row_str_bytes(
+    pool: bs_core.StringPool,
+    metric_name_id: u32,
+    service_name_id: u32,
+    instance_id: u32,
+    description_id: u32,
+    unit_id: u32,
+    attr_keys: [u32],
+    attr_vals: [u32],
+    res_keys: [u32],
+    res_vals: [u32],
+) -> u64 {
+    let total: u64 = pool.get_len(metric_name_id)
+        + pool.get_len(service_name_id)
+        + pool.get_len(instance_id)
+        + pool.get_len(description_id)
+        + pool.get_len(unit_id)
+    let ai: u64 = 0u64
+    while ai < attr_keys.len {
+        total = std.u64.saturating_add(total, pool.get_len(attr_keys[ai]) + pool.get_len(attr_vals[ai]))
+        ai += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < res_keys.len {
+        total = std.u64.saturating_add(total, pool.get_len(res_keys[ri]) + pool.get_len(res_vals[ri]))
+        ri += 1u64
+    }
+    total
+}
+
+priv fn tp_read_varint_u64(payload: [u8], mut pos: u64) -> u64 fails { DecodeError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let byte_idx: u64 = 0u64
+    while byte_idx < 10u64 {
+        if pos >= payload.len {
+            fail DecodeError {
+                status_code: 400u16,
+                msg: "truncated packed varint",
+            }
+        }
+        let b: u8 = payload[pos]
+        pos += 1u64
+        if byte_idx == 9u64 && b > 1u8 {
+            fail DecodeError {
+                status_code: 400u16,
+                msg: "packed varint overflows u64",
+            }
+        }
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+        byte_idx += 1u64
+    }
+    fail DecodeError {
+        status_code: 400u16,
+        msg: "packed varint exceeds 10 bytes",
+    }
+}
+
+priv fn tp_zigzag_decode_i64(raw: u64) -> i64 {
+    let mag: u64 = raw >> 1u64
+    if (raw & 1u64) == 0u64 {
+        mag.to_i64()
+    } else {
+        -1i64 - mag.to_i64()
+    }
+}
+
+/// Reads packed or unpacked `uint32` label references with a hard element cap.
+priv fn tp_read_uint32_bounded(
+    r: proto.Reader,
+    wire: [u8],
+    f: proto.Field,
+    mut out: Vec<u32>,
+    max_elems: u64,
+) fails { proto.Error, DecodeError } {
+    if f.wire() == proto.WireType.LengthDelimited {
+        let payload: [u8] = r.bytes_view(wire, f)?
+        let pos: u64 = 0u64
+        while pos < payload.len {
+            if out.len() >= max_elems {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "too many labels per series",
+                }
+            }
+            let raw: u64 = tp_read_varint_u64(payload, mut pos)?
+            if raw > TP_U32_MAX {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "label symbol index exceeds u32",
+                }
+            }
+            out.push(raw.to_u32())
+        }
+    } else if f.wire() == proto.WireType.Varint {
+        if out.len() >= max_elems {
+            fail DecodeError {
+                status_code: 400u16,
+                msg: "too many labels per series",
+            }
+        }
+        let v: u32 = r.uint32(wire, f)?
+        out.push(v)
+    } else {
+        let _ = r.uint32(wire, f)?
+    }
+}
+
+/// Reads packed or unpacked `sint64` native histogram deltas with a hard element cap.
+/// Returns `false` if the cap would be exceeded without allocating past `max_elems`.
+priv fn tp_read_sint64_bounded(
+    r: proto.Reader,
+    wire: [u8],
+    f: proto.Field,
+    mut out: Vec<i64>,
+    max_elems: u64,
+) -> bool fails { proto.Error, DecodeError } {
+    if f.wire() == proto.WireType.LengthDelimited {
+        let payload: [u8] = r.bytes_view(wire, f)?
+        let pos: u64 = 0u64
+        while pos < payload.len {
+            if out.len() >= max_elems {
+                return false
+            }
+            let raw: u64 = tp_read_varint_u64(payload, mut pos)?
+            out.push(tp_zigzag_decode_i64(raw))
+        }
+        true
+    } else if f.wire() == proto.WireType.Varint {
+        let v: i64 = r.sint64(wire, f)?
+        if out.len() >= max_elems {
+            return false
+        }
+        out.push(v)
+        true
+    } else {
+        let _ = r.sint64(wire, f)?
+        true
+    }
+}
+
+priv fn tp_emit_hist_group(
+    src_strings: bs_core.StringPool,
+    mut g: TpHistGroup,
+    mut batch: bs_core.MetricBatch,
+) -> u64 {
+    let metric_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.metric_name_id)
+    let service_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.service_name_id)
+    let instance_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.instance_id)
+    let description_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.description_id)
+    let unit_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.unit_id)
+    let attr_keys: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.attr_key_ids.view_of())
+    let attr_vals: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.attr_val_ids.view_of())
+    let res_keys: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.res_key_ids.view_of())
+    let res_vals: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.res_val_ids.view_of())
+    let row_str_bytes: u64 = tp_row_str_bytes(
+        batch.strings,
+        metric_name_id,
+        service_name_id,
+        instance_id,
+        description_id,
+        unit_id,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+    )
+
+    if g.is_stale {
+        let hdr = bs_core.RowHeaderIds {
+            metric_name_id: metric_name_id
+            service_name_id: service_name_id
+            instance_id: instance_id
+            description_id: description_id
+            unit_id: unit_id
+            start_time_ns: g.start_time_ns
+            time_ns: g.time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        }
+        batch.push_histogram_ids(
+            hdr,
+            0u64,
+            bs_core.stale_nan(),
+            [],
+            [],
+            0.0f64,
+            0.0f64,
+            g.temporality,
+            attr_keys.view_of(),
+            attr_vals.view_of(),
+            res_keys.view_of(),
+            res_vals.view_of(),
+            row_str_bytes,
+        )
+        return 0u64
+    }
+
+    let incomplete: u64 = 0u64
+    let has_finite: bool = g.bucket_bounds.len() > 0u64
+    if !has_finite && !g.has_inf {
+        return 1u64
+    }
+    if !g.has_inf && !g.has_count {
+        return 1u64
+    }
+
+    let inf_total: u64 = if g.has_inf {
+        g.inf_count
+    } else {
+        incomplete += 1u64
+        g.count_val
+    }
+    let count_out: u64 = if g.has_count {
+        g.count_val
+    } else {
+        if !g.has_sum {
+            incomplete += 1u64
+        }
+        inf_total
+    }
+    let sum_out: f64 = if g.has_sum { g.sum_val } else { 0.0f64 }
+
+    tp_sort_hist_buckets(mut g.bucket_bounds, mut g.bucket_counts)
+
+    // Deduplicate identical finite bounds (keeping the last occurrence).
+    let explicit_bounds: Vec<f64> = Vec.with_capacity(g.bucket_bounds.len())
+    let per_bucket: Vec<u64> = Vec.with_capacity(g.bucket_bounds.len() + 1u64)
+    let bi: u64 = 0u64
+    while bi < g.bucket_bounds.len() {
+        let b: f64 = g.bucket_bounds[bi]
+        let c: u64 = g.bucket_counts[bi]
+        if explicit_bounds.len() > 0u64 && explicit_bounds[explicit_bounds.len() - 1u64] == b {
+            per_bucket[per_bucket.len() - 1u64] = c
+        } else {
+            explicit_bounds.push(b)
+            per_bucket.push(c)
+        }
+        bi += 1u64
+    }
+
+    // Convert cumulative counts to per-bucket deltas using running max so
+    // non-monotonic dips (e.g. [5, 3, 7]) yield [5, 0, 2] and never exceed count.
+    let prev_max: u64 = 0u64
+    let di: u64 = 0u64
+    while di < per_bucket.len() {
+        let cum: u64 = per_bucket[di]
+        if cum > prev_max {
+            per_bucket[di] = cum - prev_max
+            prev_max = cum
+        } else {
+            per_bucket[di] = 0u64
+        }
+        di += 1u64
+    }
+    let overflow: u64 = if inf_total > prev_max { inf_total - prev_max } else { 0u64 }
+    per_bucket.push(overflow)
+
+    let hdr = bs_core.RowHeaderIds {
+        metric_name_id: metric_name_id
+        service_name_id: service_name_id
+        instance_id: instance_id
+        description_id: description_id
+        unit_id: unit_id
+        start_time_ns: g.start_time_ns
+        time_ns: g.time_ns
+        flags: bs_core.FLAG_NONE
+    }
+    batch.push_histogram_ids(
+        hdr,
+        count_out,
+        sum_out,
+        per_bucket.view_of(),
+        explicit_bounds.view_of(),
+        0.0f64,
+        0.0f64,
+        g.temporality,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        row_str_bytes,
+    )
+    incomplete
+}
+
+priv fn tp_emit_summary_group(
+    src_strings: bs_core.StringPool,
+    mut g: TpSummaryGroup,
+    mut batch: bs_core.MetricBatch,
+) -> u64 {
+    let metric_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.metric_name_id)
+    let service_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.service_name_id)
+    let instance_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.instance_id)
+    let description_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.description_id)
+    let unit_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.unit_id)
+    let attr_keys: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.attr_key_ids.view_of())
+    let attr_vals: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.attr_val_ids.view_of())
+    let res_keys: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.res_key_ids.view_of())
+    let res_vals: Vec<u32> = tp_copy_str_ids_vec(src_strings, mut batch.strings, g.res_val_ids.view_of())
+    let row_str_bytes: u64 = tp_row_str_bytes(
+        batch.strings,
+        metric_name_id,
+        service_name_id,
+        instance_id,
+        description_id,
+        unit_id,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+    )
+
+    if g.is_stale {
+        let hdr = bs_core.RowHeaderIds {
+            metric_name_id: metric_name_id
+            service_name_id: service_name_id
+            instance_id: instance_id
+            description_id: description_id
+            unit_id: unit_id
+            start_time_ns: g.start_time_ns
+            time_ns: g.time_ns
+            flags: bs_core.FLAG_NO_RECORDED_VALUE
+        }
+        batch.push_summary_ids(
+            hdr,
+            0u64,
+            bs_core.stale_nan(),
+            [],
+            [],
+            attr_keys.view_of(),
+            attr_vals.view_of(),
+            res_keys.view_of(),
+            res_vals.view_of(),
+            row_str_bytes,
+        )
+        return 0u64
+    }
+
+    let incomplete: u64 = 0u64
+    let has_q: bool = g.quantiles.len() > 0u64
+    if !has_q && !g.has_count && !g.has_sum {
+        return 1u64
+    }
+    if !g.has_count {
+        incomplete += 1u64
+    }
+    tp_sort_quantiles(mut g.quantiles, mut g.quantile_values)
+
+    let qs: Vec<f64> = Vec.with_capacity(g.quantiles.len())
+    let qvs: Vec<f64> = Vec.with_capacity(g.quantile_values.len())
+    let qi: u64 = 0u64
+    while qi < g.quantiles.len() {
+        let q: f64 = g.quantiles[qi]
+        let v: f64 = g.quantile_values[qi]
+        if qs.len() > 0u64 && qs[qs.len() - 1u64] == q {
+            qvs[qvs.len() - 1u64] = v
+        } else {
+            qs.push(q)
+            qvs.push(v)
+        }
+        qi += 1u64
+    }
+
+    let sum_out: f64 = if g.has_sum { g.sum_val } else { 0.0f64 }
+    let count_out: u64 = if g.has_count { g.count_val } else { 0u64 }
+
+    let hdr = bs_core.RowHeaderIds {
+        metric_name_id: metric_name_id
+        service_name_id: service_name_id
+        instance_id: instance_id
+        description_id: description_id
+        unit_id: unit_id
+        start_time_ns: g.start_time_ns
+        time_ns: g.time_ns
+        flags: bs_core.FLAG_NONE
+    }
+    batch.push_summary_ids(
+        hdr,
+        count_out,
+        sum_out,
+        qs.view_of(),
+        qvs.view_of(),
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        row_str_bytes,
+    )
+    incomplete
+}
+
+priv fn tp_expand_spans(
+    offs: [i32],
+    lens: [u32],
+    deltas: [i64],
+    mut out_counts: Vec<u64>,
+) -> (bool, i32) {
+    if offs.len == 0u64 {
+        return (deltas.len == 0u64, 0i32)
+    }
+    let first_idx: i32 = offs[0u64]
+    if first_idx == TP_I32_MIN {
+        return (false, 0i32)
+    }
+    let otel_offset: i32 = first_idx - 1i32
+    let cur: i64 = 0i64
+    let d_idx: u64 = 0u64
+    let s_idx: u64 = 0u64
+    while s_idx < offs.len {
+        let off: i32 = offs[s_idx]
+        let span_len: u64 = lens[s_idx].to_u64()
+        if s_idx > 0u64 {
+            if off < 0i32 {
+                return (false, 0i32)
+            }
+            let gap: u64 = off.to_u64()
+            if gap > std.u64.saturating_sub(TP_MAX_EXP_BUCKETS, out_counts.len()) {
+                return (false, 0i32)
+            }
+            let gi: u64 = 0u64
+            while gi < gap {
+                out_counts.push(0u64)
+                gi += 1u64
+            }
+        }
+        if span_len > std.u64.saturating_sub(TP_MAX_EXP_BUCKETS, out_counts.len()) {
+            return (false, 0i32)
+        }
+        if span_len > std.u64.saturating_sub(deltas.len, d_idx) {
+            return (false, 0i32)
+        }
+        let k: u64 = 0u64
+        while k < span_len {
+            let d: i64 = deltas[d_idx]
+            d_idx += 1u64
+            if (d > 0i64 && cur > TP_I64_MAX - d) || (d < 0i64 && cur < TP_I64_MIN - d) {
+                return (false, 0i32)
+            }
+            cur += d
+            if cur < 0i64 {
+                return (false, 0i32)
+            }
+            out_counts.push(cur.to_u64())
+            k += 1u64
+        }
+        s_idx += 1u64
+    }
+    if d_idx != deltas.len {
+        return (false, 0i32)
+    }
+    (true, otel_offset)
+}
+
+priv fn tp_decode_native_histogram(
+    wire: [u8],
+    ts_r: proto.Reader,
+    hist_field: proto.Field,
+    meta_type: i32,
+    metric_name_id: u32,
+    service_name_id: u32,
+    instance_id: u32,
+    description_id: u32,
+    unit_id: u32,
+    created_ts_ms: i64,
+    row_str_bytes: u64,
+    base_id_bytes: u64,
+    opts: DecodeOptions,
+    mut scratch: TpSeriesScratch,
+    mut counters: TpDecodeCounters,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, DecodeError } {
+    tp_clear_hist_scratch(mut scratch)
+    let hr = ts_r.child(wire, hist_field)?
+
+    let count_int: u64 = 0u64
+    let has_count_float: bool = false
+    let sum_val: f64 = 0.0f64
+    let schema: i32 = 0i32
+    let zero_count_int: u64 = 0u64
+    let has_zero_count_float: bool = false
+    let has_float_buckets: bool = false
+    let has_custom_values: bool = false
+    let span_overflow: bool = false
+    let reset_hint: i32 = 0i32
+    let ts_ms: i64 = 0i64
+    let start_ts_ms: i64 = 0i64
+
+    while true {
+        let next = hr.next(wire)?
+        let .Some(hf) = next else { break }
+        match hf.number() {
+            1u32 => {
+                count_int = hr.uint64(wire, hf)?
+            },
+            2u32 => {
+                let _ = hr.double(wire, hf)?
+                has_count_float = true
+            },
+            3u32 => {
+                sum_val = hr.double(wire, hf)?
+            },
+            4u32 => {
+                schema = hr.sint32(wire, hf)?
+            },
+            5u32 => {
+                let _ = hr.double(wire, hf)?
+            },
+            6u32 => {
+                zero_count_int = hr.uint64(wire, hf)?
+            },
+            7u32 => {
+                let _ = hr.double(wire, hf)?
+                has_zero_count_float = true
+            },
+            8u32 => {
+                let sr = hr.child(wire, hf)?
+                let off: i32 = 0i32
+                let slen: u32 = 0u32
+                while true {
+                    let snext = sr.next(wire)?
+                    let .Some(sf) = snext else { break }
+                    match sf.number() {
+                        1u32 => { off = sr.sint32(wire, sf)? },
+                        2u32 => { slen = sr.uint32(wire, sf)? },
+                        _ => {},
+                    }
+                }
+                if scratch.neg_spans_off.len() >= TP_MAX_EXP_SPANS {
+                    span_overflow = true
+                } else {
+                    scratch.neg_spans_off.push(off)
+                    scratch.neg_spans_len.push(slen)
+                }
+            },
+            9u32 => {
+                if span_overflow {
+                    tp_expect_wire_or_skip_deltas(hr, wire, hf)?
+                } else if !tp_read_sint64_bounded(hr, wire, hf, mut scratch.neg_deltas, TP_MAX_EXP_BUCKETS)? {
+                    span_overflow = true
+                }
+            },
+            10u32 => {
+                if tp_nonempty_double_field(wire, hr, hf)? {
+                    has_float_buckets = true
+                }
+            },
+            11u32 => {
+                let sr = hr.child(wire, hf)?
+                let off: i32 = 0i32
+                let slen: u32 = 0u32
+                while true {
+                    let snext = sr.next(wire)?
+                    let .Some(sf) = snext else { break }
+                    match sf.number() {
+                        1u32 => { off = sr.sint32(wire, sf)? },
+                        2u32 => { slen = sr.uint32(wire, sf)? },
+                        _ => {},
+                    }
+                }
+                if scratch.pos_spans_off.len() >= TP_MAX_EXP_SPANS {
+                    span_overflow = true
+                } else {
+                    scratch.pos_spans_off.push(off)
+                    scratch.pos_spans_len.push(slen)
+                }
+            },
+            12u32 => {
+                if span_overflow {
+                    tp_expect_wire_or_skip_deltas(hr, wire, hf)?
+                } else if !tp_read_sint64_bounded(hr, wire, hf, mut scratch.pos_deltas, TP_MAX_EXP_BUCKETS)? {
+                    span_overflow = true
+                }
+            },
+            13u32 => {
+                if tp_nonempty_double_field(wire, hr, hf)? {
+                    has_float_buckets = true
+                }
+            },
+            14u32 => {
+                reset_hint = hr.enum_i32(wire, hf)?
+            },
+            15u32 => {
+                ts_ms = hr.int64(wire, hf)?
+            },
+            16u32 => {
+                if tp_nonempty_double_field(wire, hr, hf)? {
+                    has_custom_values = true
+                }
+            },
+            17u32 => {
+                start_ts_ms = hr.int64(wire, hf)?
+            },
+            _ => {},
+        }
+    }
+
+    if span_overflow
+        || has_count_float
+        || has_zero_count_float
+        || has_float_buckets
+        || has_custom_values
+        || schema < TP_MIN_NATIVE_SCHEMA
+        || schema > TP_MAX_NATIVE_SCHEMA
+    {
+        batch.incompatible_native_histograms += 1u64
+        return
+    }
+
+    let is_stale: bool = bs_core.is_stale_nan(sum_val)
+    let pos_offset: i32 = 0i32
+    let neg_offset: i32 = 0i32
+    if !is_stale {
+        let (pos_ok, p_off): (bool, i32) = tp_expand_spans(
+            scratch.pos_spans_off.view_of(),
+            scratch.pos_spans_len.view_of(),
+            scratch.pos_deltas.view_of(),
+            mut scratch.pos_counts,
+        )
+        if !pos_ok {
+            batch.incompatible_native_histograms += 1u64
+            return
+        }
+        let (neg_ok, n_off): (bool, i32) = tp_expand_spans(
+            scratch.neg_spans_off.view_of(),
+            scratch.neg_spans_len.view_of(),
+            scratch.neg_deltas.view_of(),
+            mut scratch.neg_counts,
+        )
+        if !neg_ok {
+            batch.incompatible_native_histograms += 1u64
+            return
+        }
+        pos_offset = p_off
+        neg_offset = n_off
+    }
+
+    tp_check_sample_limit(counters, opts)?
+    let bucket_bytes: u64 = std.u64.saturating_mul(
+        scratch.pos_counts.len() + scratch.neg_counts.len(),
+        8u64,
+    )
+    let row_cost: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(96u64, std.u64.saturating_add(base_id_bytes, bucket_bytes)),
+        row_str_bytes,
+    )
+    tp_check_memory(batch, row_cost, opts)?
+
+    let start_ns: i64 = tp_start_ns(start_ts_ms, created_ts_ms)?
+    let time_ns: i64 = ms_to_ns(ts_ms)?
+    let temporality: i32 = if reset_hint == TP_RESET_HINT_GAUGE || meta_type == TP_TYPE_GAUGEHISTOGRAM {
+        bs_core.TEMPORALITY_UNSPECIFIED
+    } else {
+        bs_core.TEMPORALITY_CUMULATIVE
+    }
+    let flags: u32 = if is_stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+    let final_sum: f64 = if is_stale { bs_core.stale_nan() } else { sum_val }
+    let final_count: u64 = if is_stale { 0u64 } else { count_int }
+    let final_zero: u64 = if is_stale { 0u64 } else { zero_count_int }
+
+    let hdr = bs_core.RowHeaderIds {
+        metric_name_id: metric_name_id
+        service_name_id: service_name_id
+        instance_id: instance_id
+        description_id: description_id
+        unit_id: unit_id
+        start_time_ns: start_ns
+        time_ns: time_ns
+        flags: flags
+    }
+    batch.push_exp_histogram_ids(
+        hdr,
+        final_count,
+        final_sum,
+        schema,
+        final_zero,
+        pos_offset,
+        scratch.pos_counts.view_of(),
+        neg_offset,
+        scratch.neg_counts.view_of(),
+        0.0f64,
+        0.0f64,
+        temporality,
+        scratch.attr_key_ids.view_of(),
+        scratch.attr_val_ids.view_of(),
+        scratch.res_key_ids.view_of(),
+        scratch.res_val_ids.view_of(),
+        row_str_bytes,
+    )
+    counters.histograms_emitted += 1u64
+}
+
+priv fn tp_nonempty_double_field(
+    wire: [u8],
+    r: proto.Reader,
+    f: proto.Field,
+) -> bool fails { proto.Error } {
+    if f.wire() == proto.WireType.LengthDelimited {
+        let payload: [u8] = r.bytes_view(wire, f)?
+        if (payload.len & 7u64) != 0u64 {
+            let tmp: Vec<f64> = []
+            r.read_repeated_double(wire, f, mut tmp)?
+        }
+        payload.len > 0u64
+    } else if f.wire() == proto.WireType.Fixed64 {
+        let _ = r.double(wire, f)?
+        true
+    } else {
+        let _ = r.double(wire, f)?
+        false
+    }
+}
+
+priv fn tp_expect_wire_or_skip_deltas(
+    r: proto.Reader,
+    wire: [u8],
+    f: proto.Field,
+) fails { proto.Error } {
+    if f.wire() == proto.WireType.LengthDelimited {
+        let _ = r.bytes_view(wire, f)?
+    } else {
+        let _ = r.sint64(wire, f)?
+    }
+}
+
+priv fn tp_has_suffix_bytes(pool: bs_core.StringPool, id: u32, suffix: str) -> (bool, u64) {
+    let bytes: [u8] = pool.get_bytes(id)
+    let sb: [u8] = suffix
+    if std.bytes.ends_with(bytes, sb) && bytes.len > sb.len {
+        (true, sb.len)
+    } else {
+        (false, 0u64)
+    }
+}
+
+priv fn tp_intern_stripped(mut pool: bs_core.StringPool, id: u32, suffix_len: u64) -> u32 {
+    let src: [u8] = pool.get_bytes(id)
+    let keep: u64 = src.len - suffix_len
+    let copy: Vec<u8> = Vec.with_capacity_u8(keep)
+    copy.push_bytes(src[0u64..keep])
+    pool.intern_bytes(copy.view_of())
+}
+
+priv fn tp_decode_request(
+    wire: [u8],
+    opts: DecodeOptions,
+) -> (TypedDecodeResult, ClassicFragments) fails { proto.Error, DecodeError } {
+    let ropts = proto.Options {
+        max_message_bytes: opts.max_uncompressed_bytes,
+        max_fields: opts.max_uncompressed_bytes,
+        discard_unknown: true,
+    }
+
+    // Pass 1: intern the symbol table and count field-5 timeseries.
+    // Official io.prometheus.write.v2.Request: reserved 1..3, symbols = 4, timeseries = 5.
+    let strings = bs_core.StringPool.new()
+    let r1 = proto.Reader.new(wire, ropts)?
+    let sym_ids: Vec<u32> = Vec.with_capacity(64u64)
+    let name_pool_id: u32 = NO_SYMBOL
+    let job_pool_id: u32 = NO_SYMBOL
+    let instance_pool_id: u32 = NO_SYMBOL
+    let le_pool_id: u32 = NO_SYMBOL
+    let quantile_pool_id: u32 = NO_SYMBOL
+    let sym_budget_bytes: u64 = 0u64
+    let series_hint: u64 = 0u64
+    while true {
+        let next = r1.next(wire)?
+        let .Some(f) = next else { break }
+        if f.number() == 4u32 {
+            if sym_ids.len() >= opts.max_symbols {
+                fail DecodeError {
+                    status_code: 413u16,
+                    msg: "symbol table exceeds limit",
+                }
+            }
+            let sym_raw: [u8] = r1.bytes_view(wire, f)?
+            if (try std.bytes.validate_utf8(sym_raw)) is .Err(_) {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "symbol table entry is not valid UTF-8",
+                }
+            }
+            if sym_ids.len() == 0u64 && sym_raw.len() != 0u64 {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "PRW 2.0 symbols[0] must be empty string",
+                }
+            }
+            let entry_cost: u64 = std.u64.saturating_add(sym_raw.len(), 72u64)
+            sym_budget_bytes = std.u64.saturating_add(sym_budget_bytes, entry_cost)
+            if sym_budget_bytes > opts.max_decoded_bytes {
+                fail DecodeError {
+                    status_code: 413u16,
+                    msg: "symbol table exceeds memory limit",
+                }
+            }
+            let pool_id: u32 = strings.intern_bytes(sym_raw)
+            if std.bytes.eq(sym_raw, "__name__") {
+                name_pool_id = pool_id
+            } else if std.bytes.eq(sym_raw, "job") {
+                job_pool_id = pool_id
+            } else if std.bytes.eq(sym_raw, "instance") {
+                instance_pool_id = pool_id
+            } else if std.bytes.eq(sym_raw, "le") {
+                le_pool_id = pool_id
+            } else if std.bytes.eq(sym_raw, "quantile") {
+                quantile_pool_id = pool_id
+            }
+            sym_ids.push(pool_id)
+        } else if f.number() == 5u32 {
+            if series_hint >= opts.max_series {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "too many series",
+                }
+            }
+            series_hint += 1u64
+        }
+    }
+
+    let service_name_key_id: u32 = if job_pool_id != NO_SYMBOL {
+        strings.intern("service.name")
+    } else {
+        0u32
+    }
+    let service_instance_key_id: u32 = if instance_pool_id != NO_SYMBOL {
+        strings.intern("service.instance.id")
+    } else {
+        0u32
+    }
+
+    let batch = bs_core.MetricBatch.new()
+    batch.strings = strings
+
+    let syms = TpSymbolMap {
+        sym_ids: sym_ids
+        name_pool_id: name_pool_id
+        job_pool_id: job_pool_id
+        instance_pool_id: instance_pool_id
+        le_pool_id: le_pool_id
+        quantile_pool_id: quantile_pool_id
+        service_name_key_id: service_name_key_id
+        service_instance_key_id: service_instance_key_id
+    }
+    let scratch = tp_new_scratch()
+    let counters = tp_new_counters()
+    let frags = ClassicFragments.empty()
+
+    // Pass 2: decode all timeseries into typed tables / classic fragments.
+    let series_count: u64 = 0u64
+    let r2 = proto.Reader.new(wire, ropts)?
+    while true {
+        let next = r2.next(wire)?
+        let .Some(f) = next else { break }
+        if f.number() == 5u32 {
+            if series_count >= opts.max_series {
+                fail DecodeError {
+                    status_code: 400u16,
+                    msg: "too many series",
+                }
+            }
+            series_count += 1u64
+            tp_decode_timeseries(
+                wire,
+                r2,
+                f,
+                syms,
+                opts,
+                mut scratch,
+                mut counters,
+                mut frags,
+                mut batch,
+            )?
+        }
+    }
+
+    let res = TypedDecodeResult {
+        samples: counters.raw_samples_seen
+        histograms: counters.histograms_emitted
+        exemplars: batch.exemplars_count
+        incompatible_native_histograms: batch.incompatible_native_histograms
+        incomplete_families: batch.incomplete_families
+        batch: batch
+    }
+    (move res, move frags)
+}
+
+priv fn tp_decode_timeseries(
+    wire: [u8],
+    req_r: proto.Reader,
+    ts_field: proto.Field,
+    syms: TpSymbolMap,
+    opts: DecodeOptions,
+    mut scratch: TpSeriesScratch,
+    mut counters: TpDecodeCounters,
+    mut frags: ClassicFragments,
+    mut batch: bs_core.MetricBatch,
+) fails { proto.Error, DecodeError } {
+    scratch.labels.clear()
+    scratch.attr_key_ids.clear()
+    scratch.attr_val_ids.clear()
+    scratch.res_key_ids.clear()
+    scratch.res_val_ids.clear()
+
+    let r1 = req_r.child(wire, ts_field)?
+    let meta_type: i32 = TP_TYPE_UNSPECIFIED
+    let help_ref: u32 = 0u32
+    let unit_ref: u32 = 0u32
+    let created_ts_ms: i64 = 0i64
+    let max_label_refs: u64 = MAX_LABELS_PER_SERIES * 2u64
+
+    // Pass 1: labels, metadata, legacy created_timestamp (field 6 per PRW 2.0 spec).
+    while true {
+        let next = r1.next(wire)?
+        let .Some(f) = next else { break }
+        match f.number() {
+            1u32 => {
+                tp_read_uint32_bounded(r1, wire, f, mut scratch.labels, max_label_refs)?
+            },
+            5u32 => {
+                let mr = r1.child(wire, f)?
+                while true {
+                    let mnext = mr.next(wire)?
+                    let .Some(mf) = mnext else { break }
+                    match mf.number() {
+                        1u32 => { meta_type = mr.enum_i32(wire, mf)? },
+                        3u32 => { help_ref = mr.uint32(wire, mf)? },
+                        4u32 => { unit_ref = mr.uint32(wire, mf)? },
+                        _ => {},
+                    }
+                }
+            },
+            6u32 => {
+                created_ts_ms = r1.int64(wire, f)?
+            },
+            _ => {},
+        }
+    }
+
+    if scratch.labels.len() % 2u64 != 0u64 {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "odd labels_refs length",
+        }
+    }
+
+    let sym_count: u64 = syms.sym_ids.len()
+    if help_ref != 0u32 && help_ref.to_u64() >= sym_count {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "metadata help_ref out of bounds",
+        }
+    }
+    if unit_ref != 0u32 && unit_ref.to_u64() >= sym_count {
+        fail DecodeError {
+            status_code: 400u16,
+            msg: "metadata unit_ref out of bounds",
+        }
+    }
+
+    let description_id: u32 = if help_ref == 0u32 { 0u32 } else { syms.sym_ids[help_ref.to_u64()] }
+    let unit_id: u32 = if unit_ref == 0u32 { 0u32 } else { syms.sym_ids[unit_ref.to_u64()] }
+
+    let metric_name_id: u32 = 0u32
+    let service_name_id: u32 = 0u32
+    let instance_id: u32 = 0u32
+    let le_val_id: u32 = NO_SYMBOL
+    let quantile_val_id: u32 = NO_SYMBOL
+
+    let is_hist_type: bool = meta_type == TP_TYPE_HISTOGRAM || meta_type == TP_TYPE_GAUGEHISTOGRAM
+    let is_summary_type: bool = meta_type == TP_TYPE_SUMMARY
+
+    let pair: u64 = 0u64
+    let label_len: u64 = scratch.labels.len()
+    while pair < label_len {
+        let lk: u64 = scratch.labels[pair].to_u64()
+        let lv: u64 = scratch.labels[pair + 1u64].to_u64()
+        if lk >= sym_count || lv >= sym_count {
+            fail DecodeError {
+                status_code: 400u16,
+                msg: "label symbol index out of bounds",
+            }
+        }
+        let key_id: u32 = syms.sym_ids[lk]
+        let val_id: u32 = syms.sym_ids[lv]
+        if key_id == syms.name_pool_id {
+            metric_name_id = val_id
+        } else if key_id == syms.job_pool_id {
+            service_name_id = val_id
+            scratch.res_key_ids.push(syms.service_name_key_id)
+            scratch.res_val_ids.push(val_id)
+        } else if key_id == syms.instance_pool_id {
+            instance_id = val_id
+            scratch.res_key_ids.push(syms.service_instance_key_id)
+            scratch.res_val_ids.push(val_id)
+        } else if is_hist_type && syms.le_pool_id != NO_SYMBOL && key_id == syms.le_pool_id {
+            le_val_id = val_id
+        } else if is_summary_type && syms.quantile_pool_id != NO_SYMBOL && key_id == syms.quantile_pool_id {
+            quantile_val_id = val_id
+        } else {
+            scratch.attr_key_ids.push(key_id)
+            scratch.attr_val_ids.push(val_id)
+        }
+        pair += 2u64
+    }
+
+    // Determine classic histogram / summary role for scalar samples in this series.
+    // role: 0 = direct scalar (gauge/sum), 1 = hist _bucket, 2 = hist _sum/_gsum,
+    //       3 = hist _count/_gcount, 4 = summary quantile, 5 = summary _sum,
+    //       6 = summary _count, 7 = skip (_created).
+    let scalar_role: u32 = 0u32
+    let family_name_id: u32 = metric_name_id
+    if is_hist_type {
+        let (is_b, len_b): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_bucket")
+        let (is_s, len_s): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_sum")
+        let (is_gs, len_gs): (bool, u64) = if meta_type == TP_TYPE_GAUGEHISTOGRAM {
+            tp_has_suffix_bytes(batch.strings, metric_name_id, "_gsum")
+        } else {
+            (false, 0u64)
+        }
+        let (is_c, len_c): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_count")
+        let (is_gc, len_gc): (bool, u64) = if meta_type == TP_TYPE_GAUGEHISTOGRAM {
+            tp_has_suffix_bytes(batch.strings, metric_name_id, "_gcount")
+        } else {
+            (false, 0u64)
+        }
+        let (is_cr, _): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_created")
+        if is_b && le_val_id != NO_SYMBOL {
+            scalar_role = TP_HIST_ROLE_BUCKET
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_b)
+        } else if is_s {
+            scalar_role = TP_HIST_ROLE_SUM
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_s)
+        } else if is_gs {
+            scalar_role = TP_HIST_ROLE_SUM
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_gs)
+        } else if is_c {
+            scalar_role = TP_HIST_ROLE_COUNT
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_c)
+        } else if is_gc {
+            scalar_role = TP_HIST_ROLE_COUNT
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_gc)
+        } else if is_cr {
+            scalar_role = TP_ROLE_SKIP
+        }
+    } else if is_summary_type {
+        let (is_s, len_s): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_sum")
+        let (is_c, len_c): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_count")
+        let (is_cr, _): (bool, u64) = tp_has_suffix_bytes(batch.strings, metric_name_id, "_created")
+        if is_s {
+            scalar_role = TP_SUM_ROLE_SUM
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_s)
+        } else if is_c {
+            scalar_role = TP_SUM_ROLE_COUNT
+            family_name_id = tp_intern_stripped(mut batch.strings, metric_name_id, len_c)
+        } else if is_cr {
+            scalar_role = TP_ROLE_SKIP
+        } else if quantile_val_id != NO_SYMBOL {
+            scalar_role = TP_SUM_ROLE_QUANTILE
+        }
+    }
+
+    if scalar_role >= TP_HIST_ROLE_BUCKET && scalar_role <= TP_SUM_ROLE_COUNT {
+        tp_sort_id_pairs(batch.strings, mut scratch.attr_key_ids, mut scratch.attr_val_ids)
+    }
+
+    let row_str_bytes: u64 = tp_row_str_bytes(
+        batch.strings,
+        family_name_id,
+        service_name_id,
+        instance_id,
+        description_id,
+        unit_id,
+        scratch.attr_key_ids.view_of(),
+        scratch.attr_val_ids.view_of(),
+        scratch.res_key_ids.view_of(),
+        scratch.res_val_ids.view_of(),
+    )
+    let id_bytes: u64 = std.u64.saturating_mul(
+        scratch.attr_key_ids.len() + scratch.res_key_ids.len(),
+        8u64,
+    )
+    let scalar_row_cost: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(56u64, id_bytes),
+        row_str_bytes,
+    )
+
+    let hist_temporality: i32 = if meta_type == TP_TYPE_GAUGEHISTOGRAM {
+        bs_core.TEMPORALITY_UNSPECIFIED
+    } else {
+        bs_core.TEMPORALITY_CUMULATIVE
+    }
+
+    // Pass 2: samples, native histograms, and exemplars.
+    let r2 = req_r.child(wire, ts_field)?
+    while true {
+        let next = r2.next(wire)?
+        let .Some(f) = next else { break }
+        match f.number() {
+            2u32 => {
+                let sr = r2.child(wire, f)?
+                let value: f64 = 0.0f64
+                let timestamp: i64 = 0i64
+                let start_timestamp: i64 = 0i64
+                while true {
+                    let snext = sr.next(wire)?
+                    let .Some(sf) = snext else { break }
+                    match sf.number() {
+                        1u32 => { value = sr.double(wire, sf)? },
+                        2u32 => { timestamp = sr.int64(wire, sf)? },
+                        3u32 => { start_timestamp = sr.int64(wire, sf)? },
+                        _ => {},
+                    }
+                }
+
+                if scalar_role == TP_ROLE_SKIP {
+                    continue
+                }
+
+                let time_ns: i64 = ms_to_ns(timestamp)?
+                let start_ns: i64 = tp_start_ns(start_timestamp, created_ts_ms)?
+                let is_stale: bool = bs_core.is_stale_nan(value)
+
+                if scalar_role == 0u32 {
+                    tp_check_sample_limit(counters, opts)?
+                    tp_check_memory(batch, scalar_row_cost, opts)?
+                    let flags: u32 = if is_stale { bs_core.FLAG_NO_RECORDED_VALUE } else { bs_core.FLAG_NONE }
+                    let sample_value: f64 = if is_stale { bs_core.stale_nan() } else { value }
+                    let hdr = bs_core.RowHeaderIds {
+                        metric_name_id: metric_name_id
+                        service_name_id: service_name_id
+                        instance_id: instance_id
+                        description_id: description_id
+                        unit_id: unit_id
+                        start_time_ns: start_ns
+                        time_ns: time_ns
+                        flags: flags
+                    }
+                    if meta_type == TP_TYPE_COUNTER {
+                        batch.push_sum_ids(
+                            hdr,
+                            sample_value,
+                            bs_core.TEMPORALITY_CUMULATIVE,
+                            true,
+                            scratch.attr_key_ids.view_of(),
+                            scratch.attr_val_ids.view_of(),
+                            scratch.res_key_ids.view_of(),
+                            scratch.res_val_ids.view_of(),
+                            row_str_bytes,
+                        )
+                    } else {
+                        batch.push_gauge_ids(
+                            hdr,
+                            sample_value,
+                            scratch.attr_key_ids.view_of(),
+                            scratch.attr_val_ids.view_of(),
+                            scratch.res_key_ids.view_of(),
+                            scratch.res_val_ids.view_of(),
+                            row_str_bytes,
+                        )
+                    }
+                    counters.raw_samples_seen += 1u64
+                } else if scalar_role >= TP_HIST_ROLE_BUCKET && scalar_role <= TP_HIST_ROLE_COUNT {
+                    tp_check_sample_limit(counters, opts)?
+                    tp_check_memory(batch, scalar_row_cost, opts)?
+                    counters.raw_samples_seen += 1u64
+                    let bound_v: f64 = 0.0f64
+                    let count_v: u64 = 0u64
+                    let keep: bool = true
+                    if scalar_role == TP_HIST_ROLE_BUCKET {
+                        match tp_parse_prom_float(batch.strings.get_bytes(le_val_id)) {
+                            .Some(le_v) => {
+                                bound_v = le_v
+                                count_v = if is_stale { 0u64 } else { tp_f64_to_count_u64(value) }
+                            },
+                            .None => {
+                                keep = is_stale
+                            },
+                        }
+                    } else if scalar_role == TP_HIST_ROLE_COUNT {
+                        count_v = if is_stale { 0u64 } else { tp_f64_to_count_u64(value) }
+                    }
+                    if keep {
+                        let f_fam: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, family_name_id)
+                        let f_svc: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, service_name_id)
+                        let f_inst: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, instance_id)
+                        let f_desc: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, description_id)
+                        let f_unit: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, unit_id)
+                        let f_ak: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.attr_key_ids.view_of())
+                        let f_av: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.attr_val_ids.view_of())
+                        let f_rk: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.res_key_ids.view_of())
+                        let f_rv: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.res_val_ids.view_of())
+                        frags.hist_frags.push(ClassicHistFrag {
+                            family_name_id: f_fam
+                            service_name_id: f_svc
+                            instance_id: f_inst
+                            description_id: f_desc
+                            unit_id: f_unit
+                            start_time_ns: start_ns
+                            time_ns: time_ns
+                            temporality: hist_temporality
+                            role: scalar_role
+                            is_stale: is_stale
+                            bound: bound_v
+                            value: value
+                            count_val: count_v
+                            attr_key_ids: f_ak
+                            attr_val_ids: f_av
+                            res_key_ids: f_rk
+                            res_val_ids: f_rv
+                        })
+                    }
+                } else {
+                    tp_check_sample_limit(counters, opts)?
+                    tp_check_memory(batch, scalar_row_cost, opts)?
+                    counters.raw_samples_seen += 1u64
+                    let q_v: f64 = 0.0f64
+                    let count_v: u64 = 0u64
+                    let keep: bool = true
+                    if scalar_role == TP_SUM_ROLE_QUANTILE {
+                        match tp_parse_prom_float(batch.strings.get_bytes(quantile_val_id)) {
+                            .Some(parsed_q) => {
+                                q_v = parsed_q
+                            },
+                            .None => {
+                                keep = is_stale
+                            },
+                        }
+                    } else if scalar_role == TP_SUM_ROLE_COUNT {
+                        count_v = if is_stale { 0u64 } else { tp_f64_to_count_u64(value) }
+                    }
+                    if keep {
+                        let f_fam: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, family_name_id)
+                        let f_svc: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, service_name_id)
+                        let f_inst: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, instance_id)
+                        let f_desc: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, description_id)
+                        let f_unit: u32 = tp_frag_intern_from_batch(batch.strings, mut frags, mut counters, unit_id)
+                        let f_ak: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.attr_key_ids.view_of())
+                        let f_av: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.attr_val_ids.view_of())
+                        let f_rk: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.res_key_ids.view_of())
+                        let f_rv: Vec<u32> = tp_frag_intern_vec(batch.strings, mut frags, mut counters, scratch.res_val_ids.view_of())
+                        frags.sum_frags.push(ClassicSumFrag {
+                            family_name_id: f_fam
+                            service_name_id: f_svc
+                            instance_id: f_inst
+                            description_id: f_desc
+                            unit_id: f_unit
+                            start_time_ns: start_ns
+                            time_ns: time_ns
+                            role: scalar_role
+                            is_stale: is_stale
+                            quantile: q_v
+                            value: value
+                            count_val: count_v
+                            attr_key_ids: f_ak
+                            attr_val_ids: f_av
+                            res_key_ids: f_rk
+                            res_val_ids: f_rv
+                        })
+                    }
+                }
+            },
+            3u32 => {
+                tp_decode_native_histogram(
+                    wire,
+                    r2,
+                    f,
+                    meta_type,
+                    metric_name_id,
+                    service_name_id,
+                    instance_id,
+                    description_id,
+                    unit_id,
+                    created_ts_ms,
+                    row_str_bytes,
+                    id_bytes,
+                    opts,
+                    mut scratch,
+                    mut counters,
+                    mut batch,
+                )?
+            },
+            4u32 => {
+                r2.expect_wire(f, proto.WireType.LengthDelimited)?
+                batch.exemplars_count += 1u64
+            },
+            _ => {},
+        }
+    }
+}

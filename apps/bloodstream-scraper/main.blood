@@ -30,12 +30,73 @@ pub struct CaBundleEntry {
     pub pem: Vec<u8>
 }
 
-/// Pre-encoded, pre-compressed batch passed from the batcher to HTTP flush workers.
-pub struct EncodedBatch {
-    pub samples: u64
+/// Pre-encoded, pre-compressed typed metric table batch passed from the batcher to HTTP flush workers.
+pub struct EncodedTypedBatch {
+    pub kind: bs_core.MetricTableKind
+    pub rows: u64
     pub approx_bytes: u64
     pub encode_ns: u64
+    pub compression: bs_clickhouse.Compression
     pub payload: Vec<u8>
+}
+
+/// Thread-safe per-target cumulative counter/staleness state store.
+///
+/// Workers swap a target's state out under the mutex before scraping and swap it back
+/// afterwards so no network I/O ever runs while holding the mutex.
+pub struct TargetStateStore {
+    priv inner: std.sync.Shared<std.sync.Mutex<Vec<bs_scrape.TargetScrapeState>>>
+    priv limits: Vec<u64>
+}
+
+pub fn TargetStateStore.new(targets: [bs_scrape.ScrapeTarget]) -> TargetStateStore {
+    let states: Vec<bs_scrape.TargetScrapeState> = Vec.with_capacity(targets.len())
+    let limits: Vec<u64> = Vec.with_capacity(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        let raw_limit: u64 = targets[i].sample_limit
+        let limit: u64 = if raw_limit == 0u64 {
+            bs_scrape.DEFAULT_SAMPLE_LIMIT
+        } else {
+            raw_limit
+        }
+        states.push(bs_scrape.TargetScrapeState.new(limit))
+        limits.push(limit)
+        i += 1u64
+    }
+    TargetStateStore {
+        inner: std.sync.Shared.new_mutex(move states)
+        limits: limits
+    }
+}
+
+pub fn TargetStateStore.share(s: TargetStateStore) -> TargetStateStore {
+    TargetStateStore {
+        inner: std.sync.Shared.share(s.inner)
+        limits: s.limits.clone()
+    }
+}
+
+pub fn TargetStateStore.close(move s: TargetStateStore) {
+    let TargetStateStore { inner, .. } = move s
+    std.sync.Shared.release_mutex<Vec<bs_scrape.TargetScrapeState>>(move inner)
+}
+
+pub fn TargetStateStore.take(s: TargetStateStore, idx: u64) -> bs_scrape.TargetScrapeState {
+    let placeholder_limit: u64 = if idx < s.limits.len() {
+        s.limits[idx]
+    } else {
+        bs_scrape.DEFAULT_SAMPLE_LIMIT
+    }
+    std.sync.Shared.with_mutex(s.inner, |mut list| {
+        std.mem.replace(mut list[idx], bs_scrape.TargetScrapeState.new(placeholder_limit))
+    })
+}
+
+pub fn TargetStateStore.put(s: TargetStateStore, idx: u64, move state: bs_scrape.TargetScrapeState) {
+    std.sync.Shared.with_mutex(s.inner, |mut list| {
+        let _ = std.mem.replace(mut list[idx], move state)
+    })
 }
 
 const USAGE_TEXT: str = "Usage: bloodstream-scraper [OPTIONS]\n\nOptions:\n  -c, --config <path>          Path to YAML or TOML config file (env: BLOODSTREAM_SCRAPER_CONFIG)\n      --config-format <fmt>    Force config format: yaml or toml (env: BLOODSTREAM_SCRAPER_CONFIG_FORMAT)\n  -h, --help                   Show this help text and exit\n\nEnvironment overrides:\n  BLOODSTREAM_CH_PASSWORD      Override clickhouse.password\n  BLOODSTREAM_LISTEN_ADDR      Override global.listen_addr\n  BLOODSTREAM_LISTEN_PORT      Override global.listen_port\n"
@@ -232,6 +293,11 @@ pub fn validate_runtime_config(cfg: bs_scrape.ScraperConfig) fails { bs_scrape.C
         }
         if !bs_clickhouse.is_valid_sql_ident(cfg.clickhouse.table) {
             fail bs_scrape.ConfigError { msg: "clickhouse.table must be a valid SQL identifier ([A-Za-z_][A-Za-z0-9_]*)" }
+        }
+        let _ = try {
+            bs_clickhouse.resolve_typed_table_names(cfg.clickhouse.table)?
+        } catch {
+            bs_core.SinkError { msg, .. } => fail bs_scrape.ConfigError { msg: msg },
         }
         let _ = parse_ch_format(cfg.clickhouse.format)?
         let _ = parse_ch_compression(cfg.clickhouse.compression)?
@@ -517,65 +583,110 @@ impl http.Handler for ScraperHttpHandler {
     }
 }
 
-priv fn emit_encoded_pending(
-    sink_kind: SinkKind,
-    sink_name: str,
-    ch_cfg: bs_clickhouse.ClickHouseConfig,
-    mut acc: bs_pipeline.BatchAccumulator,
-    mut scratch: bs_clickhouse.EncodeScratch,
-    flush_sink: std.sync.Sink<EncodedBatch>,
-    pm: bs_pipeline.PipelineMetrics,
-) needs { std.sys.Clock, std.sys.Stdio } {
-    let sample_count: u64 = acc.pending.len()
-    if sample_count == 0u64 {
-        acc.clear_pending()
-        return
+priv fn table_approx_bytes(batch: bs_core.MetricBatch, kind: bs_core.MetricTableKind) -> u64 {
+    match kind {
+        bs_core.MetricTableKind.Gauge => batch.gauges.approx_bytes(),
+        bs_core.MetricTableKind.Sum => batch.sums.approx_bytes(),
+        bs_core.MetricTableKind.Histogram => batch.histograms.approx_bytes(),
+        bs_core.MetricTableKind.ExpHistogram => batch.exp_histograms.approx_bytes(),
+        bs_core.MetricTableKind.Summary => batch.summaries.approx_bytes(),
     }
-    let approx: u64 = acc.pending.approx_bytes()
-    let t_enc0: u64 = std.sys.Clock.now()
-    let maybe_item: Option<EncodedBatch> = match sink_kind {
-        SinkKind.Noop => Option<EncodedBatch>.Some(EncodedBatch {
-            samples: sample_count
+}
+
+/// Encodes and compresses a single metric family table from `batch` for ClickHouse or noop flush.
+pub fn encode_metric_table_item(
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    kind: bs_core.MetricTableKind,
+    batch: bs_core.MetricBatch,
+    mut scratch: bs_clickhouse.EncodeScratch,
+) -> EncodedTypedBatch {
+    let rows: u64 = batch.table_rows(kind)
+    let approx: u64 = table_approx_bytes(batch, kind)
+    match sink_kind {
+        SinkKind.Noop => EncodedTypedBatch {
+            kind: kind
+            rows: rows
             approx_bytes: approx
             encode_ns: 0u64
+            compression: bs_clickhouse.Compression.None
             payload: []
-        }),
+        },
         SinkKind.ClickHouse => {
-            let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
-                bs_clickhouse.encode_and_compress_with_scratch(ch_cfg, acc.pending, mut scratch)?
-            }
-            let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
-            match move encoded {
-                .Ok(payload) => Option<EncodedBatch>.Some(EncodedBatch {
-                    samples: sample_count
-                    approx_bytes: approx
-                    encode_ns: enc_ns
-                    payload: move payload
-                }),
-                .Err(bs_core.SinkError { msg, .. }) => {
-                    let enc_sec: f64 = enc_ns.to_f64() / 1_000_000_000.0
-                    pm.record_flush_err(sink_name, sample_count, enc_sec)
-                    std.sys.Stdio.eprintln(
-                        "bloodstream-scraper: sink=$sink_name encode failed (samples=$sample_count): $msg",
-                    )
-                    Option<EncodedBatch>.None
-                },
+            let (compression, payload): (bs_clickhouse.Compression, Vec<u8>) =
+                bs_clickhouse.encode_and_compress_metric_table(kind, batch, ch_cfg, mut scratch)
+            EncodedTypedBatch {
+                kind: kind
+                rows: rows
+                approx_bytes: approx
+                encode_ns: 0u64
+                compression: compression
+                payload: move payload
             }
         },
     }
-    acc.clear_pending()
+}
+
+priv fn emit_table_kind(
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    kind: bs_core.MetricTableKind,
+    batch: bs_core.MetricBatch,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    flush_sink: std.sync.Sink<EncodedTypedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Clock } {
+    if batch.table_rows(kind) == 0u64 {
+        return
+    }
+    let t_enc0: u64 = std.sys.Clock.now()
+    let item: EncodedTypedBatch = encode_metric_table_item(sink_kind, ch_cfg, kind, batch, mut scratch)
+    let enc_ns: u64 = match sink_kind {
+        SinkKind.ClickHouse => std.u64.saturating_sub(std.sys.Clock.now(), t_enc0),
+        SinkKind.Noop => 0u64,
+    }
+    let EncodedTypedBatch { kind: item_kind, rows, approx_bytes, compression, payload, .. } = move item
+    let timed_item: EncodedTypedBatch = EncodedTypedBatch {
+        kind: item_kind
+        rows: rows
+        approx_bytes: approx_bytes
+        encode_ns: enc_ns
+        compression: compression
+        payload: move payload
+    }
+    match flush_sink.send(move timed_item) {
+        .Ok(_) => (),
+        .Err(err) => match move err {
+            .Full { item } | .Closed { item } => pm.record_dropped(item.rows),
+        },
+    }
+}
+
+priv fn emit_encoded_pending(
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    flush_sink: std.sync.Sink<EncodedTypedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+) needs { std.sys.Clock } {
+    let batch: bs_core.MetricBatch = acc.take()
+    if batch.is_empty() {
+        return
+    }
+    let kinds: Vec<bs_core.MetricTableKind> = [
+        bs_core.MetricTableKind.Gauge,
+        bs_core.MetricTableKind.Sum,
+        bs_core.MetricTableKind.Histogram,
+        bs_core.MetricTableKind.ExpHistogram,
+        bs_core.MetricTableKind.Summary,
+    ]
+    let i: u64 = 0u64
+    while i < kinds.len() {
+        emit_table_kind(sink_kind, ch_cfg, kinds[i], batch, mut scratch, flush_sink, pm)
+        i += 1u64
+    }
     scratch.trim_if_oversized(8_388_608u64)
-    match move maybe_item {
-        .Some(item) => {
-            match flush_sink.send(move item) {
-                .Ok(_) => (),
-                .Err(err) => match move err {
-                    .Full { item } | .Closed { item } => pm.record_dropped(item.samples),
-                },
-            }
-        },
-        .None => (),
-    }
 }
 
 priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
@@ -587,35 +698,36 @@ priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
 
 priv fn append_received_batch(
     sink_kind: SinkKind,
-    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    mut acc: bs_pipeline.BatchAccumulator,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
-    incoming: bs_core.SampleBatch,
+    incoming: bs_core.MetricBatch,
     received_at: u64,
-    flush_sink: std.sync.Sink<EncodedBatch>,
+    flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
     mut last_trim_ns: u64,
-) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { std.sys.Clock } {
     if acc.would_exceed(incoming) {
-        emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
         maybe_periodic_trim(received_at, mut last_trim_ns)
     }
-    acc.push_inplace(incoming, received_at)
+    acc.push(incoming, received_at)
+    acc.should_flush(received_at)
 }
 
-/// Drains `ingest_ch`, accumulates samples in place, encodes+compresses with one
-/// reusable `EncodeScratch`, and sends compact `EncodedBatch` payloads to `flush_sink`.
+/// Drains `ingest_ch`, accumulates typed metric batches across all 5 tables, encodes+compresses
+/// each non-empty table with one reusable `EncodeScratch`, and sends compact `EncodedTypedBatch`
+/// payloads to `flush_sink`.
 pub fn run_encoded_batcher(
     cfg: bs_pipeline.PipelineConfig,
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    ingest_ch: std.sync.Channel<bs_core.SampleBatch>,
-    flush_sink: std.sync.Sink<EncodedBatch>,
+    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
-) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+) needs { std.tasks.Tasks, std.sys.Clock } {
     let _ = std.tasks.Tasks.width()
-    let acc: bs_pipeline.BatchAccumulator = bs_pipeline.BatchAccumulator.new(
+    let acc: bs_pipeline.MetricBatchAccumulator = bs_pipeline.MetricBatchAccumulator.new(
         cfg.batch_max_rows,
         cfg.batch_max_bytes,
         cfg.batch_flush_ms,
@@ -626,8 +738,8 @@ pub fn run_encoded_batcher(
     pm.set_queue_size(ingest_ch.len().to_i64())
     while running {
         let now: u64 = std.sys.Clock.now()
-        if acc.is_due(now) {
-            emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        if acc.should_flush(now) {
+            emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
             maybe_periodic_trim(now, mut last_trim_ns)
         }
         if acc.is_empty() {
@@ -637,7 +749,6 @@ pub fn run_encoded_batcher(
                         let received_at: u64 = std.sys.Clock.now()
                         append_received_batch(
                             sink_kind,
-                            cfg.sink_name,
                             ch_cfg,
                             mut acc,
                             mut scratch,
@@ -655,14 +766,14 @@ pub fn run_encoded_batcher(
                 }
             }
             if ready {
-                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
             pm.set_queue_size(ingest_ch.len().to_i64())
         } else {
             let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
             if wait_ms == 0u64 {
-                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(now, mut last_trim_ns)
                 pm.set_queue_size(ingest_ch.len().to_i64())
             } else {
@@ -673,7 +784,6 @@ pub fn run_encoded_batcher(
                             let received_at: u64 = std.sys.Clock.now()
                             append_received_batch(
                                 sink_kind,
-                                cfg.sink_name,
                                 ch_cfg,
                                 mut acc,
                                 mut scratch,
@@ -692,7 +802,7 @@ pub fn run_encoded_batcher(
                     }
                 }
                 if ready {
-                    emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                     maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
                 pm.set_queue_size(ingest_ch.len().to_i64())
@@ -700,7 +810,7 @@ pub fn run_encoded_batcher(
         }
     }
     if !acc.is_empty() {
-        emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
     }
     let _ = std.mem.trim_heap()
     pm.set_queue_size(0i64)
@@ -736,7 +846,7 @@ priv fn load_deadline_ns(deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>) -> 
     std.sync.Shared.with(deadline_ns, |a| { a.load(std.sync.Ordering.Acquire) })
 }
 
-/// Worker loop draining compact pre-compressed `EncodedBatch` payloads to the active sink.
+/// Worker loop draining compact pre-compressed `EncodedTypedBatch` payloads to the active sink.
 ///
 /// When `stop_flag` is set during graceful shutdown, ClickHouse sends disable retries and
 /// cap per-request timeouts to the remaining `drain_deadline_ns` budget so a stalled
@@ -745,26 +855,26 @@ pub fn run_flush_worker(
     sink_kind: SinkKind,
     sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    flush_ch: std.sync.Channel<EncodedBatch>,
+    flush_ch: std.sync.Channel<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    let prepared: Option<bs_clickhouse.PreparedInsert> = match sink_kind {
-        SinkKind.ClickHouse => match (try bs_clickhouse.PreparedInsert.for_metrics(ch_cfg)) {
+    let prepared: Option<bs_clickhouse.PreparedTypedInserts> = match sink_kind {
+        SinkKind.ClickHouse => match (try bs_clickhouse.PreparedTypedInserts.new(ch_cfg)) {
             .Ok(p) => Option.Some(p),
             .Err(_) => Option.None,
         },
         SinkKind.Noop => Option.None,
     }
     while true {
-        let next_batch: Result<EncodedBatch, std.sync.ChannelClosed> = try {
+        let next_batch: Result<EncodedTypedBatch, std.sync.ChannelClosed> = try {
             flush_ch.recv()?
         }
         match move next_batch {
             .Err(_) => return,
-            .Ok(EncodedBatch { samples, approx_bytes, encode_ns, payload }) => {
-                if samples == 0u64 {
+            .Ok(EncodedTypedBatch { kind: table_kind, rows, approx_bytes, encode_ns, compression, payload }) => {
+                if rows == 0u64 {
                     continue
                 }
                 let stopping: bool = is_stopped(stop_flag)
@@ -772,18 +882,18 @@ pub fn run_flush_worker(
                     let deadline: u64 = load_deadline_ns(drain_deadline_ns)
                     let now_ns: u64 = std.sys.Clock.now()
                     if now_ns >= deadline {
-                        pm.record_dropped(samples)
+                        pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (samples=$samples)",
+                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (table=${table_kind.as_str()}, rows=$rows)",
                         )
                         continue
                     }
                     let left_ns: u64 = deadline - now_ns
                     let left_ms: u64 = left_ns / 1_000_000u64
                     if left_ms == 0u64 {
-                        pm.record_dropped(samples)
+                        pm.record_dropped(rows)
                         std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (samples=$samples)",
+                            "bloodstream-scraper: sink=$sink_name drain deadline reached; dropping remaining batch (table=${table_kind.as_str()}, rows=$rows)",
                         )
                         continue
                     }
@@ -796,18 +906,24 @@ pub fn run_flush_worker(
                 let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
                     SinkKind.Noop => Result.Ok {
                         value: bs_core.WriteStats {
-                            samples: samples
+                            samples: rows
                             bytes_sent: approx_bytes
                         },
                     },
                     SinkKind.ClickHouse => {
                         if stopping {
                             let drain_cfg: bs_clickhouse.ClickHouseConfig = build_drain_ch_config(ch_cfg, rem_ms)
-                            try { bs_clickhouse.send_compressed(drain_cfg, samples, move payload)? }
+                            match (try bs_clickhouse.PreparedTypedInserts.new(drain_cfg)) {
+                                .Ok(drain_p) => try { drain_p.send(table_kind, rows, compression, move payload)? },
+                                .Err(err) => Result.Err { error: err },
+                            }
                         } else {
                             match prepared {
-                                .Some(p) => try { p.send(samples, ch_cfg.compression, move payload)? },
-                                .None => try { bs_clickhouse.send_compressed(ch_cfg, samples, move payload)? },
+                                .Some(p) => try { p.send(table_kind, rows, compression, move payload)? },
+                                .None => match (try bs_clickhouse.PreparedTypedInserts.new(ch_cfg)) {
+                                    .Ok(p) => try { p.send(table_kind, rows, compression, move payload)? },
+                                    .Err(err) => Result.Err { error: err },
+                                },
                             }
                         }
                     },
@@ -822,7 +938,7 @@ pub fn run_flush_worker(
                         pm.record_flush_ok(sink_name, stats.samples, stats.bytes_sent, elapsed_sec)
                     },
                     .Err(bs_core.SinkError { kind, status_code, msg }) => {
-                        pm.record_flush_err(sink_name, samples, elapsed_sec)
+                        pm.record_flush_err(sink_name, rows, elapsed_sec)
                         let kind_str: str = match kind {
                             .Retryable => "retryable",
                             .Permanent => "permanent",
@@ -830,7 +946,7 @@ pub fn run_flush_worker(
                             .Closed => "closed",
                         }
                         std.sys.Stdio.eprintln(
-                            "bloodstream-scraper: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$samples): $msg",
+                            "bloodstream-scraper: sink=$sink_name flush failed ($kind_str, status=$status_code, table=${table_kind.as_str()}, rows=$rows): $msg",
                         )
                     },
                 }
@@ -865,10 +981,11 @@ priv fn scrape_with_ca_bundle(
     target_idx: u64,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
+    mut state: bs_scrape.TargetScrapeState,
     ca_pem: Vec<u8>,
     registry: bs_scrape.TargetRegistry,
     sm: bs_scrape.ScraperMetrics,
-) -> bs_core.SampleBatch needs {
+) -> bs_core.MetricBatch needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Net,
@@ -883,11 +1000,12 @@ priv fn scrape_with_ca_bundle(
         http.DnsLookup,
         http.Client.Reactor(rc),
     } {
-        bs_scrape.scrape_and_record(
+        bs_scrape.scrape_and_record_typed(
             target,
             target_idx,
             mut fetch_scratch,
             mut parse_scratch,
+            mut state,
             registry,
             sm,
         )
@@ -903,9 +1021,10 @@ priv fn scrape_with_public_reactor(
     target_idx: u64,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
+    mut state: bs_scrape.TargetScrapeState,
     registry: bs_scrape.TargetRegistry,
     sm: bs_scrape.ScraperMetrics,
-) -> bs_core.SampleBatch needs {
+) -> bs_core.MetricBatch needs {
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Net,
@@ -920,11 +1039,12 @@ priv fn scrape_with_public_reactor(
         http.DnsLookup,
         http.Client.Reactor(pub_rc),
     } {
-        bs_scrape.scrape_and_record(
+        bs_scrape.scrape_and_record_typed(
             target,
             target_idx,
             mut fetch_scratch,
             mut parse_scratch,
+            mut state,
             registry,
             sm,
         )
@@ -936,11 +1056,12 @@ priv fn execute_target_scrape(
     target_idx: u64,
     mut fetch_scratch: bs_scrape.ScrapeScratch,
     mut parse_scratch: bs_scrape.ScrapeScratch,
+    mut state: bs_scrape.TargetScrapeState,
     ca_bundles: [CaBundleEntry],
     default_outer_allows_private: bool,
     registry: bs_scrape.TargetRegistry,
     sm: bs_scrape.ScraperMetrics,
-) -> bs_core.SampleBatch needs {
+) -> bs_core.MetricBatch needs {
     http.Client,
     std.sys.Fs,
     std.sys.Clock,
@@ -959,13 +1080,14 @@ priv fn execute_target_scrape(
                     target_idx,
                     mut fetch_scratch,
                     mut parse_scratch,
+                    mut state,
                     ca_pem,
                     registry,
                     sm,
                 )
             },
             .None => {
-                let fail_batch: bs_core.SampleBatch = bs_core.SampleBatch.with_capacity(0u64)
+                let fail_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
                 let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
                 registry.record_failure(target_idx, scrape_wall_ns, 0.0f64, "missing preloaded CA bundle")
                 sm.record_failure(target.job_name, bs_scrape.ScrapeErrorKind.TlsConfig, 0.0f64)
@@ -980,16 +1102,18 @@ priv fn execute_target_scrape(
             target_idx,
             mut fetch_scratch,
             mut parse_scratch,
+            mut state,
             registry,
             sm,
         )
     }
 
-    bs_scrape.scrape_and_record(
+    bs_scrape.scrape_and_record_typed(
         target,
         target_idx,
         mut fetch_scratch,
         mut parse_scratch,
+        mut state,
         registry,
         sm,
     )
@@ -997,20 +1121,21 @@ priv fn execute_target_scrape(
 
 priv fn submit_scraped_batch(
     target: bs_scrape.ScrapeTarget,
-    move batch: bs_core.SampleBatch,
-    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    move batch: bs_core.MetricBatch,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
     pm: bs_pipeline.PipelineMetrics,
-) needs { std.sys.Stdio } {
-    let sample_count: u64 = batch.len()
-    if sample_count == 0u64 {
-        return
+) -> bool needs { std.sys.Stdio } {
+    let row_count: u64 = batch.total_rows()
+    if row_count == 0u64 {
+        return true
     }
     let submitted: Result<(), bs_core.SinkError> = try {
-        bs_pipeline.submit_nonblocking(ingest_sink, move batch, pm)?
+        bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
     }
     match move submitted {
         .Ok(()) => {
-            pm.record_request(200u16, sample_count)
+            pm.record_request(200u16, row_count)
+            true
         },
         .Err(bs_core.SinkError { kind, status_code, msg }) => {
             pm.record_request(status_code, 0u64)
@@ -1021,8 +1146,9 @@ priv fn submit_scraped_batch(
                 .Permanent => "permanent",
             }
             std.sys.Stdio.eprintln(
-                "bloodstream-scraper: dropped batch ($kind_str, samples=$sample_count, job=${target.job_name}, instance=${target.instance}): $msg",
+                "bloodstream-scraper: dropped batch ($kind_str, rows=$row_count, job=${target.job_name}, instance=${target.instance}): $msg",
             )
+            false
         },
     }
 }
@@ -1033,7 +1159,8 @@ priv fn run_scrape_worker(
     default_outer_allows_private: bool,
     job_ch: std.sync.Channel<bs_scrape.ScrapeJobToken>,
     done_sink: std.sync.Sink<u64>,
-    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    target_states: TargetStateStore,
     registry: bs_scrape.TargetRegistry,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
@@ -1060,17 +1187,23 @@ priv fn run_scrape_worker(
                 let idx: u64 = token.target_idx
                 if idx < targets.len() {
                     let target: bs_scrape.ScrapeTarget = targets[idx]
-                    let batch: bs_core.SampleBatch = execute_target_scrape(
+                    let state: bs_scrape.TargetScrapeState = target_states.take(idx)
+                    let batch: bs_core.MetricBatch = execute_target_scrape(
                         target,
                         idx,
                         mut scratch.fetch,
                         mut scratch.parse,
+                        mut state,
                         ca_bundles,
                         default_outer_allows_private,
                         registry,
                         sm,
                     )
-                    submit_scraped_batch(target, move batch, ingest_sink, pm)
+                    let submitted_ok: bool = submit_scraped_batch(target, move batch, ingest_sink, pm)
+                    if !submitted_ok {
+                        state.rearm_last_stale()
+                    }
+                    target_states.put(idx, move state)
                 }
                 let _ = done_sink.try_send(idx)
             },
@@ -1107,7 +1240,8 @@ priv fn run_scheduler(
     ca_bundles: [CaBundleEntry],
     max_concurrent: u64,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
-    ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    ingest_sink: std.sync.Sink<bs_core.MetricBatch>,
+    target_states: TargetStateStore,
     registry: bs_scrape.TargetRegistry,
     sm: bs_scrape.ScraperMetrics,
     pm: bs_pipeline.PipelineMetrics,
@@ -1161,7 +1295,8 @@ priv fn run_scheduler(
             while w < worker_count {
                 let t = fork {
                     let w_done_sink: std.sync.Sink<u64> = done_sink.share()
-                    let w_ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+                    let w_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
+                    let w_target_states: TargetStateStore = target_states.share()
                     let w_registry: bs_scrape.TargetRegistry = registry.share()
                     let w_sm: bs_scrape.ScraperMetrics = sm.share()
                     let w_pm: bs_pipeline.PipelineMetrics = pm.share()
@@ -1172,12 +1307,14 @@ priv fn run_scheduler(
                         job_ch,
                         w_done_sink,
                         w_ingest_sink,
+                        w_target_states,
                         w_registry,
                         w_sm,
                         w_pm,
                     )
                     w_done_sink.release()
                     w_ingest_sink.release()
+                    w_target_states.close()
                     w_registry.close()
                     w_sm.close()
                     w_pm.close()
@@ -1353,14 +1490,15 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         http.DnsLookup,
         http.Client.Reactor(ch_reactor_cfg),
     } {
-        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> =
-            std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
-        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
+        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> =
+            std.sync.Channel.new<bs_core.MetricBatch>(pipe_cfg.queue_size)
+        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
 
-        let flush_ch: std.sync.Channel<EncodedBatch> =
-            std.sync.Channel.new<EncodedBatch>(pipe_cfg.queue_size)
-        let flush_sink: std.sync.Sink<EncodedBatch> = flush_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedTypedBatch> =
+            std.sync.Channel.new<EncodedTypedBatch>(pipe_cfg.queue_size)
+        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
 
+        let target_states: TargetStateStore = TargetStateStore.new(targets.view_of())
         let registry: bs_scrape.TargetRegistry = bs_scrape.TargetRegistry.new(targets.view_of())
         let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
         sm.set_targets_active(target_count)
@@ -1376,10 +1514,11 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         let handler_pm: bs_pipeline.PipelineMetrics = pm.share()
         let handler_ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(ready_flag)
 
+        let sched_target_states: TargetStateStore = target_states.share()
         let sched_registry: bs_scrape.TargetRegistry = registry.share()
         let sched_sm: bs_scrape.ScraperMetrics = sm.share()
         let sched_pm: bs_pipeline.PipelineMetrics = pm.share()
-        let sched_ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+        let sched_ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_sink.share()
         let sched_stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.share(stop_flag)
 
         let sink_name: str = pipe_cfg.sink_name.clone()
@@ -1418,6 +1557,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
                     cfg.max_concurrent_scrapes,
                     sched_stop_flag,
                     sched_ingest_sink,
+                    sched_target_states,
                     sched_registry,
                     sched_sm,
                     sched_pm,
@@ -1471,6 +1611,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
             )
         }
 
+        sched_target_states.close()
         sched_registry.close()
         sched_sm.close()
         sched_pm.close()
@@ -1480,11 +1621,12 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
         batcher_pm.close()
         ingest_sink.release()
         flush_sink.release()
-        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
-        std.sync.Channel.release<EncodedBatch>(move flush_ch)
+        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
         std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
         std.sync.Shared.release_atomic<bool>(move stop_flag)
         std.sync.Shared.release_atomic<bool>(move ready_flag)
+        target_states.close()
         registry.close()
         sm.close()
         pm.close()

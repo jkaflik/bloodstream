@@ -192,7 +192,7 @@ pub struct ScrapeJobConfig {
     pub honor_timestamps: bool = true
     pub body_size_limit: u64 = DEFAULT_BODY_SIZE_LIMIT
     pub sample_limit: u64 = DEFAULT_SAMPLE_LIMIT
-    pub include_untyped_as_gauge: bool = false
+    pub include_untyped_as_gauge: bool = true
     pub compression: bool = true
     pub bearer_token: str = ""
     pub bearer_token_file: str = ""
@@ -309,6 +309,13 @@ pub struct TargetStatus {
     pub last_error: str = ""
 }
 
+/// Negotiated text exposition format for a scrape response.
+@derive(Copy, Eq, Show)
+pub enum ExpositionFormat {
+    PrometheusText
+    OpenMetrics
+}
+
 /// Per-scrape parse and transfer counters.
 @derive(Eq, Show)
 pub struct ScrapeStats {
@@ -321,6 +328,10 @@ pub struct ScrapeStats {
     pub unsupported_other: u64 = 0u64
     pub wire_bytes: u64 = 0u64
     pub decoded_bytes: u64 = 0u64
+    pub counter_resets: u64 = 0u64
+    pub stale_markers: u64 = 0u64
+    pub incomplete_families: u64 = 0u64
+    pub exemplars_seen: u64 = 0u64
 }
 
 pub fn ScrapeStats.empty() -> ScrapeStats {
@@ -397,7 +408,7 @@ pub struct ParseTargetContext {
     pub honor_timestamps: bool = true
     pub sample_limit: u64 = DEFAULT_SAMPLE_LIMIT
     pub max_expanded_bytes: u64 = DEFAULT_MAX_EXPANDED_BYTES
-    pub include_untyped_as_gauge: bool = false
+    pub include_untyped_as_gauge: bool = true
 }
 
 /// Resolves canonical `(effective_job, effective_instance)` from target metadata and labels,
@@ -806,6 +817,10 @@ pub struct ScraperMetrics {
     priv unsupported_metrics_total: metrics.CounterVec
     priv bytes_wire_total: metrics.CounterVec
     priv bytes_decoded_total: metrics.CounterVec
+    priv counter_resets_total: metrics.CounterVec
+    priv stale_markers_total: metrics.CounterVec
+    priv incomplete_families_total: metrics.CounterVec
+    priv exemplars_seen_total: metrics.CounterVec
 }
 
 priv fn build_scraper_metrics() -> ScraperMetrics fails { metrics.Error } {
@@ -870,6 +885,30 @@ priv fn build_scraper_metrics() -> ScraperMetrics fails { metrics.Error } {
         ["job"],
     )?
     errdefer bytes_decoded_total.close()
+    let counter_resets_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_counter_resets_total",
+        "Total cumulative counter/histogram/summary resets detected during scrapes",
+        ["job"],
+    )?
+    errdefer counter_resets_total.close()
+    let stale_markers_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_stale_markers_total",
+        "Total staleness marker rows emitted for disappeared series or down targets",
+        ["job"],
+    )?
+    errdefer stale_markers_total.close()
+    let incomplete_families_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_incomplete_families_total",
+        "Total incomplete classic histogram or summary families encountered during scrapes",
+        ["job"],
+    )?
+    errdefer incomplete_families_total.close()
+    let exemplars_seen_total: metrics.CounterVec = reg.counter_vec(
+        "bloodstream_scrape_exemplars_seen_total",
+        "Total OpenMetrics exemplars seen during scrapes",
+        ["job"],
+    )?
+    errdefer exemplars_seen_total.close()
     ScraperMetrics {
         registry: move reg
         targets_active: move targets_active
@@ -882,6 +921,10 @@ priv fn build_scraper_metrics() -> ScraperMetrics fails { metrics.Error } {
         unsupported_metrics_total: move unsupported_metrics_total
         bytes_wire_total: move bytes_wire_total
         bytes_decoded_total: move bytes_decoded_total
+        counter_resets_total: move counter_resets_total
+        stale_markers_total: move stale_markers_total
+        incomplete_families_total: move incomplete_families_total
+        exemplars_seen_total: move exemplars_seen_total
     }
 }
 
@@ -909,6 +952,10 @@ pub fn ScraperMetrics.share(m: ScraperMetrics) -> ScraperMetrics {
         unsupported_metrics_total: m.unsupported_metrics_total.share()
         bytes_wire_total: m.bytes_wire_total.share()
         bytes_decoded_total: m.bytes_decoded_total.share()
+        counter_resets_total: m.counter_resets_total.share()
+        stale_markers_total: m.stale_markers_total.share()
+        incomplete_families_total: m.incomplete_families_total.share()
+        exemplars_seen_total: m.exemplars_seen_total.share()
     }
 }
 
@@ -925,6 +972,10 @@ pub fn ScraperMetrics.close(move m: ScraperMetrics) {
         unsupported_metrics_total,
         bytes_wire_total,
         bytes_decoded_total,
+        counter_resets_total,
+        stale_markers_total,
+        incomplete_families_total,
+        exemplars_seen_total,
     } = move m
     targets_active.close()
     in_flight.close()
@@ -936,6 +987,10 @@ pub fn ScraperMetrics.close(move m: ScraperMetrics) {
     unsupported_metrics_total.close()
     bytes_wire_total.close()
     bytes_decoded_total.close()
+    counter_resets_total.close()
+    stale_markers_total.close()
+    incomplete_families_total.close()
+    exemplars_seen_total.close()
     registry.close()
 }
 
@@ -981,12 +1036,30 @@ pub fn ScraperMetrics.record_success(m: ScraperMetrics, job: str, duration_sec: 
     if stats.unsupported_other > 0u64 {
         let _ = m.unsupported_metrics_total.add(["other"], stats.unsupported_other) ?? ()
     }
+    if stats.counter_resets > 0u64 {
+        let _ = m.counter_resets_total.add([job.clone()], stats.counter_resets) ?? ()
+    }
+    if stats.stale_markers > 0u64 {
+        let _ = m.stale_markers_total.add([job.clone()], stats.stale_markers) ?? ()
+    }
+    if stats.incomplete_families > 0u64 {
+        let _ = m.incomplete_families_total.add([job.clone()], stats.incomplete_families) ?? ()
+    }
+    if stats.exemplars_seen > 0u64 {
+        let _ = m.exemplars_seen_total.add([job.clone()], stats.exemplars_seen) ?? ()
+    }
 }
 
 pub fn ScraperMetrics.record_failure(m: ScraperMetrics, job: str, kind: ScrapeErrorKind, duration_sec: f64) {
     let _ = m.attempts_total.add([job.clone(), "error"], 1u64) ?? ()
     let _ = m.failures_total.add([job.clone(), kind.reason_label()], 1u64) ?? ()
     let _ = m.duration_seconds.observe([job.clone()], duration_sec) ?? ()
+}
+
+pub fn ScraperMetrics.record_stale_markers(m: ScraperMetrics, job: str, count: u64) {
+    if count > 0u64 {
+        let _ = m.stale_markers_total.add([job.clone()], count) ?? ()
+    }
 }
 
 pub fn ScraperMetrics.export_prometheus(m: ScraperMetrics) -> str {

@@ -38,6 +38,8 @@ pub struct PipelineMetrics {
     priv in_flight_flushes: metrics.Gauge,
     priv flush_duration_seconds: metrics.HistogramVec,
     priv batch_samples: metrics.Histogram,
+    priv incompatible_native_histograms_total: metrics.Counter,
+    priv incomplete_families_total: metrics.Counter,
 }
 
 priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { metrics.Error } {
@@ -118,6 +120,18 @@ priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { m
     )?
     errdefer batch_samples_hist.close()
 
+    let incompatible_native_histograms_total: metrics.Counter = registry.counter(
+        "incompatible_native_histograms_total",
+        "Total native histograms skipped due to incompatible schema or float counts",
+    )?
+    errdefer incompatible_native_histograms_total.close()
+
+    let incomplete_families_total: metrics.Counter = registry.counter(
+        "incomplete_families_total",
+        "Total incomplete classic histogram or summary families encountered",
+    )?
+    errdefer incomplete_families_total.close()
+
     PipelineMetrics {
         registry,
         received_requests_total,
@@ -131,6 +145,8 @@ priv fn build_pipeline_metrics(queue_capacity: u64) -> PipelineMetrics fails { m
         in_flight_flushes: in_flight_flushes_gauge,
         flush_duration_seconds,
         batch_samples: batch_samples_hist,
+        incompatible_native_histograms_total,
+        incomplete_families_total,
     }
 }
 
@@ -161,6 +177,8 @@ pub fn PipelineMetrics.share(m: PipelineMetrics) -> PipelineMetrics {
         in_flight_flushes: m.in_flight_flushes.share(),
         flush_duration_seconds: m.flush_duration_seconds.share(),
         batch_samples: m.batch_samples.share(),
+        incompatible_native_histograms_total: m.incompatible_native_histograms_total.share(),
+        incomplete_families_total: m.incomplete_families_total.share(),
     }
 }
 
@@ -179,6 +197,8 @@ pub fn PipelineMetrics.close(move m: PipelineMetrics) {
         in_flight_flushes,
         flush_duration_seconds,
         batch_samples,
+        incompatible_native_histograms_total,
+        incomplete_families_total,
     } = move m
     received_requests_total.close()
     received_samples_total.close()
@@ -191,6 +211,8 @@ pub fn PipelineMetrics.close(move m: PipelineMetrics) {
     in_flight_flushes.close()
     flush_duration_seconds.close()
     batch_samples.close()
+    incompatible_native_histograms_total.close()
+    incomplete_families_total.close()
     registry.close()
 }
 
@@ -214,6 +236,20 @@ pub fn PipelineMetrics.record_request(m: PipelineMetrics, status: u16, samples: 
 /// Records samples rejected by ingest backpressure or shutdown.
 pub fn PipelineMetrics.record_dropped(m: PipelineMetrics, samples: u64) {
     m.dropped_samples_total.add(samples)
+}
+
+/// Records skipped native histograms with incompatible schemas or float counts.
+pub fn PipelineMetrics.record_incompatible_native_histograms(m: PipelineMetrics, count: u64) {
+    if count > 0u64 {
+        m.incompatible_native_histograms_total.add(count)
+    }
+}
+
+/// Records incomplete classic histogram or summary families encountered during reconstruction.
+pub fn PipelineMetrics.record_incomplete_families(m: PipelineMetrics, count: u64) {
+    if count > 0u64 {
+        m.incomplete_families_total.add(count)
+    }
 }
 
 /// Increments the ingest queue depth gauge on enqueue.

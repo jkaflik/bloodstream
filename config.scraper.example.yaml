@@ -49,7 +49,7 @@ scrape_configs:
     honor_timestamps: true
     body_size_limit: 32MiB
     sample_limit: 100000
-    include_untyped_as_gauge: false
+    include_untyped_as_gauge: true
     compression: true
     allow_private_ips: true
     static_configs:

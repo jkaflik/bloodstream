@@ -7,6 +7,7 @@ const SCRAPE_DECOMP_STEP_BYTES: u64 = 65_536u64
 const SCRAPE_ZSTD_MAX_WINDOW_BYTES: u64 = 8_388_608u64
 const SCRAPE_MAX_EMPTY_READS: u32 = 64u32
 const SCRAPE_ACCEPT_HEADER: str = "text/plain;version=0.0.4;q=1.0,*/*;q=0.1"
+const SCRAPE_TYPED_ACCEPT_HEADER: str = "application/openmetrics-text;version=1.0.0;escaping=underscores;q=0.6,application/openmetrics-text;version=0.0.1;q=0.5,text/plain;version=0.0.4;q=0.4,*/*;q=0.1"
 const SCRAPE_USER_AGENT: str = "bloodstream-scraper/0.1.0"
 
 /// Custom TLS trust layer pinning outbound HTTPS scrapes strictly to a PEM CA bundle
@@ -103,7 +104,18 @@ priv fn effective_timeout_ms(target: ScrapeTarget) -> u64 {
 /// Note: Blood 0.0.25 `http.ClientRequest` does not expose a per-request TLS SNI override;
 /// if `target.tls_config.server_name` is non-empty and differs from the URL host, this
 /// function fails closed with `ScrapeErrorKind.TlsConfig`.
+/// Builds a fully configured HTTP scrape request for `target` negotiating OpenMetrics 1.0
+/// and Prometheus text exposition 0.0.4.
+pub fn build_typed_scrape_request(target: ScrapeTarget) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    build_scrape_request_with_accept(target, SCRAPE_TYPED_ACCEPT_HEADER)?
+}
+
+/// Builds a fully configured HTTP scrape request for `target` (legacy M1 0.0.4 Accept header).
 pub fn build_scrape_request(target: ScrapeTarget) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
+    build_scrape_request_with_accept(target, SCRAPE_ACCEPT_HEADER)?
+}
+
+priv fn build_scrape_request_with_accept(target: ScrapeTarget, accept_header: str) -> http.ClientRequest needs { std.sys.Fs } fails { ScrapeError } {
     validate_tls_config(target.tls_config, target.job_name) catch {
         ConfigError { msg } => fail ScrapeError {
             kind: ScrapeErrorKind.TlsConfig,
@@ -140,7 +152,7 @@ pub fn build_scrape_request(target: ScrapeTarget) -> http.ClientRequest needs { 
         .with_max_response_bytes(limit)
 
     req = try {
-        req.with_header("Accept", SCRAPE_ACCEPT_HEADER)?
+        req.with_header("Accept", accept_header)?
             .with_header("Accept-Encoding", accept_encoding)?
             .with_header("User-Agent", SCRAPE_USER_AGENT)?
             .with_header("X-Prometheus-Scrape-Timeout-Seconds", timeout_hdr)?
@@ -216,6 +228,27 @@ priv enum ScrapeContentEncoding {
     Identity
     Gzip
     Zstd
+}
+
+/// Negotiates the text exposition format (`PrometheusText` or `OpenMetrics`) from HTTP response headers.
+pub fn negotiate_exposition_format(headers: http.ClientHeaders) -> ExpositionFormat fails { ScrapeError } {
+    let ct_opt: Option<str> = headers.get("Content-Type")
+    let .Some(ct) = ct_opt else { return ExpositionFormat.PrometheusText }
+    let media_raw: str = match (try std.text.find(ct, ";")) {
+        .Ok(semi_pos) => ct[0u64..semi_pos].clone(),
+        .Err(_) => ct.clone(),
+    }
+    let media: str = media_raw.trim()
+    if media.is_empty() || std.text.eq_ignore_ascii_case(media, "text/plain") {
+        return ExpositionFormat.PrometheusText
+    }
+    if std.text.eq_ignore_ascii_case(media, "application/openmetrics-text") {
+        return ExpositionFormat.OpenMetrics
+    }
+    fail ScrapeError {
+        kind: ScrapeErrorKind.Parse,
+        msg: "unsupported scrape Content-Type `$media`",
+    }
 }
 
 priv fn validate_content_type(headers: http.ClientHeaders) fails { ScrapeError } {
@@ -687,6 +720,204 @@ pub fn fetch_and_stream_scrape(
         .Ok(counts) => counts,
         .Err(err) => fail err,
     }
+}
+
+/// Fetches a Prometheus or OpenMetrics scrape target over `http.Client`, negotiates the
+/// exposition format (`OpenMetrics` vs `PrometheusText`) from `Content-Type`, enforces HTTP 200,
+/// wire/decompressed body size limits, streams decoded chunks to `on_chunk(fmt, chunk)`, and
+/// closes the linear `http.BodyHandle` on every exit path.
+///
+/// Returns `(format, wire_bytes, decoded_bytes)`.
+pub fn fetch_and_stream_scrape_typed(
+    target: ScrapeTarget,
+    mut scratch: ScrapeScratch,
+    on_chunk: |ExpositionFormat, [u8]| -> Result<(), ScrapeError> from { on_chunk },
+) -> (ExpositionFormat, u64, u64) needs { http.Client, std.sys.Fs } fails { ScrapeError } {
+    let req: http.ClientRequest = build_typed_scrape_request(target)?
+    let limit: u64 = effective_body_limit(target)
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        http.ClientError.Request { kind: http.RequestError.InvalidUrl { .. }, .. } => fail ScrapeError {
+            kind: ScrapeErrorKind.InvalidTarget,
+            msg: "invalid scrape target URL `${redact_url_for_display(target.url)}`",
+        },
+        err => fail map_client_error(err),
+    }
+    let (status, headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+
+    if status != 200u16 {
+        close_body_quiet(move handle)
+        fail ScrapeError {
+            kind: ScrapeErrorKind.HttpStatus,
+            msg: "scrape target `${redact_url_for_display(target.url)}` returned HTTP $status",
+            status_code: status,
+        }
+    }
+
+    let neg_res: Result<(ExpositionFormat, ScrapeContentEncoding), ScrapeError> = try {
+        let fmt: ExpositionFormat = negotiate_exposition_format(headers)?
+        let enc: ScrapeContentEncoding = parse_content_encoding(headers)?
+        .Ok((fmt, enc))
+    } catch {
+        err => .Err(err),
+    }
+    let (fmt, encoding): (ExpositionFormat, ScrapeContentEncoding) = match neg_res {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            close_body_quiet(move handle)
+            fail err
+        },
+    }
+
+    scratch.decomp_buf.clear()
+    let stream_res: Result<(u64, u64), ScrapeError> = try {
+        let counts: (u64, u64) = match encoding {
+            ScrapeContentEncoding.Identity => stream_identity(mut handle, limit, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+            ScrapeContentEncoding.Gzip => stream_gzip(mut handle, limit, mut scratch, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+            ScrapeContentEncoding.Zstd => stream_zstd(mut handle, limit, mut scratch, |c: [u8]| -> Result<(), ScrapeError> {
+                on_chunk(fmt, c)
+            })?,
+        }
+        .Ok(counts)
+    } catch {
+        err => .Err(err),
+    }
+    scratch.decomp_buf.clear()
+    close_body_quiet(move handle)
+
+    match stream_res {
+        .Ok((wire_bytes, decoded_bytes)) => (fmt, wire_bytes, decoded_bytes),
+        .Err(err) => fail err,
+    }
+}
+
+/// Emits the four standard Prometheus synthetic scrape metrics (`up`,
+/// `scrape_duration_seconds`, `scrape_samples_scraped`, and
+/// `scrape_samples_post_metric_relabeling`) as gauges into a typed `bs_core.MetricBatch`.
+pub fn emit_synthetic_scrape_metrics_typed(
+    target: ScrapeTarget,
+    scrape_time_ns: i64,
+    up: bool,
+    duration_sec: f64,
+    samples_scraped: u64,
+    samples_emitted: u64,
+    mut batch: bs_core.MetricBatch,
+) {
+    let (eff_job, eff_instance): (str, str) =
+        resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
+    let svc_id: u32 = batch.strings.intern(eff_job)
+    let inst_id: u32 = batch.strings.intern(eff_instance)
+
+    let attr_keys: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let attr_vals: Vec<u32> = Vec.with_capacity(target.labels.len())
+    let base_attr_bytes: u64 = eff_job.len() + eff_instance.len()
+    for i in 0u64..target.labels.len() {
+        let (lk, lv): (str, str) = target.labels[i]
+        if lk == "job" || lk == "instance" {
+            continue
+        }
+        attr_keys.push(batch.strings.intern(lk))
+        attr_vals.push(batch.strings.intern(lv))
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, lk.len() + lv.len())
+    }
+    let res_keys: Vec<u32> = Vec.with_capacity(2u64)
+    let res_vals: Vec<u32> = Vec.with_capacity(2u64)
+    if !eff_job.is_empty() {
+        res_keys.push(batch.strings.intern("service.name"))
+        res_vals.push(svc_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 12u64 + eff_job.len())
+    }
+    if !eff_instance.is_empty() {
+        res_keys.push(batch.strings.intern("service.instance.id"))
+        res_vals.push(inst_id)
+        base_attr_bytes = std.u64.saturating_add(base_attr_bytes, 19u64 + eff_instance.len())
+    }
+
+    let up_id: u32 = batch.strings.intern("up")
+    let dur_id: u32 = batch.strings.intern("scrape_duration_seconds")
+    let sec_id: u32 = batch.strings.intern("s")
+    let scraped_id: u32 = batch.strings.intern("scrape_samples_scraped")
+    let post_id: u32 = batch.strings.intern("scrape_samples_post_metric_relabeling")
+    let up_val: f64 = if up { 1.0 } else { 0.0 }
+
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: up_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        up_val,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 2u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: dur_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: sec_id
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        duration_sec,
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 24u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: scraped_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        samples_scraped.to_f64(),
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 22u64),
+    )
+    batch.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: post_id
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: 0u32
+            unit_id: 0u32
+            start_time_ns: 0i64
+            time_ns: scrape_time_ns
+            flags: bs_core.FLAG_NONE
+        },
+        samples_emitted.to_f64(),
+        attr_keys.view_of(),
+        attr_vals.view_of(),
+        res_keys.view_of(),
+        res_vals.view_of(),
+        std.u64.saturating_add(base_attr_bytes, 37u64),
+    )
 }
 
 /// Emits the four standard Prometheus synthetic scrape metrics (`up`,

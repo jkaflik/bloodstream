@@ -48,19 +48,50 @@ pub fn to_clickhouse_config(cfg: AppConfig) -> bs_clickhouse.ClickHouseConfig {
     }
 }
 
+/// One decoded PRW 2.0 request item sent from HTTP handlers to the single-threaded batcher.
+pub struct IngestItem {
+    pub batch: bs_core.MetricBatch
+    pub fragments: bs_prw.ClassicFragments
+}
+
+priv fn submit_ingest_item_nonblocking(
+    sink: std.sync.Sink<IngestItem>,
+    move item: IngestItem,
+    pm: bs_pipeline.PipelineMetrics,
+) fails { bs_core.SinkError } {
+    item.batch.freeze()
+    match sink.try_send(move item) {
+        .Ok(()) => {
+            pm.inc_queue_size()
+        },
+        .Err(err) => match move err {
+            .Full { item: dropped } => {
+                pm.record_dropped(std.u64.saturating_add(dropped.batch.total_rows(), dropped.fragments.len()))
+                fail bs_core.SinkError.retryable(503u16, "metric ingest queue full")
+            },
+            .Closed { item: dropped } => {
+                pm.record_dropped(std.u64.saturating_add(dropped.batch.total_rows(), dropped.fragments.len()))
+                fail bs_core.SinkError.permanent(503u16, "metric pipeline shutting down")
+            },
+        },
+    }
+}
+
 /// Linear HTTP/1.1 handler serving `/api/v1/write`, `/metrics`, `/healthz`, and `/readyz`.
 pub struct BloodstreamHandler {
-    priv ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    priv ingest_sink: std.sync.Sink<IngestItem>,
     priv pm: bs_pipeline.PipelineMetrics,
     priv decode_opts: bs_prw.DecodeOptions,
     priv max_body_bytes: u64,
+    priv gauge_only: bool,
     priv ready: bool,
 }
 
 pub fn BloodstreamHandler.new(
-    move ingest_sink: std.sync.Sink<bs_core.SampleBatch>,
+    move ingest_sink: std.sync.Sink<IngestItem>,
     move pm: bs_pipeline.PipelineMetrics,
     max_body_bytes: u64,
+    gauge_only: bool,
 ) -> BloodstreamHandler {
     let max_uncompressed: u64 = std.num.max<u64>(
         std.u64.saturating_mul(max_body_bytes, 4u64),
@@ -74,6 +105,7 @@ pub fn BloodstreamHandler.new(
             ..bs_prw.DecodeOptions.default()
         },
         max_body_bytes: max_body_bytes,
+        gauge_only: gauge_only,
         ready: true,
     }
 }
@@ -102,6 +134,58 @@ priv fn check_content_encoding_snappy(encoding: Option<str>) -> bool {
         .Some(raw) => {
             let trimmed: str = raw.trim()
             trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "snappy")
+        },
+    }
+}
+
+priv fn enqueue_decoded_item(
+    h: BloodstreamHandler,
+    move batch: bs_core.MetricBatch,
+    move fragments: bs_prw.ClassicFragments,
+    samples: u64,
+    histograms: u64,
+) -> http.Response {
+    let accepted: u64 = std.u64.saturating_add(samples, histograms)
+    if batch.total_rows() == 0u64 && fragments.is_empty() {
+        h.pm.record_request(204u16, accepted)
+        return add_prw_headers(
+            http.Response.no_content(),
+            samples,
+            histograms,
+            0u64,
+        )
+    }
+
+    let item: IngestItem = IngestItem {
+        batch: move batch
+        fragments: move fragments
+    }
+    let submitted: Result<(), bs_core.SinkError> = try {
+        submit_ingest_item_nonblocking(h.ingest_sink, move item, h.pm)?
+    }
+    match move submitted {
+        .Ok(()) => {
+            h.pm.record_request(204u16, accepted)
+            add_prw_headers(
+                http.Response.no_content(),
+                samples,
+                histograms,
+                0u64,
+            )
+        },
+        .Err(bs_core.SinkError { kind, status_code, msg }) => {
+            let http_status: u16 = match kind {
+                .Retryable | .QueueFull => 429u16,
+                .Permanent | .Closed => status_code,
+            }
+            h.pm.record_request(http_status, 0u64)
+            add_prw_headers(
+                http.Response.text(http_status, "$msg\n")
+                    .with_header("Retry-After", "1"),
+                0u64,
+                0u64,
+                0u64,
+            )
         },
     }
 }
@@ -173,8 +257,35 @@ pub fn BloodstreamHandler.dispatch(
             )
         }
 
-        let decoded: Result<bs_prw.DecodeResult, bs_prw.DecodeError> = try {
-            bs_prw.decode_snappy_v2(body, h.decode_opts)?
+        if h.gauge_only {
+            let legacy: Result<bs_prw.DecodeResult, bs_prw.DecodeError> = try {
+                bs_prw.decode_snappy_v2(body, h.decode_opts)?
+            }
+            match move legacy {
+                .Err(bs_prw.DecodeError { status_code, msg }) => {
+                    h.pm.record_request(status_code, 0u64)
+                    return add_prw_headers(
+                        http.Response.text(status_code, "$msg\n"),
+                        0u64,
+                        0u64,
+                        0u64,
+                    )
+                },
+                .Ok(bs_prw.DecodeResult { batch: sbatch, stats }) => {
+                    let mbatch: bs_core.MetricBatch = bs_core.MetricBatch.from_sample_batch(sbatch)
+                    return enqueue_decoded_item(
+                        h,
+                        move mbatch,
+                        bs_prw.ClassicFragments.empty(),
+                        stats.samples,
+                        stats.histograms,
+                    )
+                },
+            }
+        }
+
+        let decoded: Result<(bs_prw.TypedDecodeResult, bs_prw.ClassicFragments), bs_prw.DecodeError> = try {
+            bs_prw.decode_snappy_v2_typed_with_fragments(body, h.decode_opts)?
         }
         match move decoded {
             .Err(bs_prw.DecodeError { status_code, msg }) => {
@@ -186,41 +297,17 @@ pub fn BloodstreamHandler.dispatch(
                     0u64,
                 )
             },
-            .Ok(bs_prw.DecodeResult { batch, stats }) => {
-                if batch.is_empty() {
-                    h.pm.record_request(204u16, 0u64)
-                    return add_prw_headers(
-                        http.Response.no_content(),
-                        0u64,
-                        0u64,
-                        0u64,
-                    )
-                }
-
-                let submitted: Result<(), bs_core.SinkError> = try {
-                    bs_pipeline.submit_nonblocking(h.ingest_sink, move batch, h.pm)?
-                }
-                match move submitted {
-                    .Ok(()) => {
-                        h.pm.record_request(204u16, stats.samples)
-                        return add_prw_headers(
-                            http.Response.no_content(),
-                            stats.samples,
-                            0u64,
-                            0u64,
-                        )
-                    },
-                    .Err(bs_core.SinkError { status_code, msg, .. }) => {
-                        h.pm.record_request(status_code, 0u64)
-                        return add_prw_headers(
-                            http.Response.text(status_code, "$msg\n")
-                                .with_header("Retry-After", "1"),
-                            0u64,
-                            0u64,
-                            0u64,
-                        )
-                    },
-                }
+            .Ok((bs_prw.TypedDecodeResult {
+                batch,
+                samples,
+                histograms,
+                incompatible_native_histograms,
+                incomplete_families,
+                ..
+            }, fragments)) => {
+                h.pm.record_incompatible_native_histograms(incompatible_native_histograms)
+                h.pm.record_incomplete_families(incomplete_families)
+                return enqueue_decoded_item(h, move batch, move fragments, samples, histograms)
             },
         }
     }
@@ -279,78 +366,87 @@ impl http.Handler for BloodstreamHandler {
     }
 }
 
-/// Pre-encoded, pre-compressed batch passed from the batcher to HTTP flush workers.
+/// Pre-encoded, pre-compressed single-table batch passed from the batcher to HTTP flush workers.
 ///
 /// Encoding and compressing on the single batcher thread lets the pipeline reuse
-/// one `SampleBatch` and one wire buffer instead of N concurrent multi-MB buffers,
+/// one `MetricBatch` and one wire buffer instead of N concurrent multi-MB buffers,
 /// so `flush_ch` and all in-flight HTTP workers only retain tiny compressed payloads.
 pub struct EncodedBatch {
-    pub samples: u64
+    pub kind: bs_core.MetricTableKind
+    pub rows: u64
     pub approx_bytes: u64
+    pub compression: bs_clickhouse.Compression
     pub encode_ns: u64
     pub payload: Vec<u8>
 }
 
+priv fn table_approx_bytes(batch: bs_core.MetricBatch, kind: bs_core.MetricTableKind) -> u64 {
+    match kind {
+        bs_core.MetricTableKind.Gauge => batch.gauges.approx_bytes(),
+        bs_core.MetricTableKind.Sum => batch.sums.approx_bytes(),
+        bs_core.MetricTableKind.Histogram => batch.histograms.approx_bytes(),
+        bs_core.MetricTableKind.ExpHistogram => batch.exp_histograms.approx_bytes(),
+        bs_core.MetricTableKind.Summary => batch.summaries.approx_bytes(),
+    }
+}
+
 priv fn emit_encoded_pending(
     sink_kind: SinkKind,
-    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    mut acc: bs_pipeline.BatchAccumulator,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
-) needs { std.sys.Clock, std.sys.Stdio } {
-    let sample_count: u64 = acc.pending.len()
-    if sample_count == 0u64 {
-        acc.clear_pending()
+) needs { std.sys.Clock } {
+    if acc.is_empty() {
         return
     }
-    let approx: u64 = acc.pending.approx_bytes()
-    let t_enc0: u64 = std.sys.Clock.now()
-    let maybe_item: Option<EncodedBatch> = match sink_kind {
-        SinkKind.Noop => Option<EncodedBatch>.Some(EncodedBatch {
-            samples: sample_count
-            approx_bytes: approx
-            encode_ns: 0u64
-            payload: []
-        }),
-        SinkKind.ClickHouse => {
-            let encoded: Result<Vec<u8>, bs_core.SinkError> = try {
-                bs_clickhouse.encode_and_compress_with_scratch(ch_cfg, acc.pending, mut scratch)?
-            }
-            let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
-            match move encoded {
-                .Ok(payload) => Option<EncodedBatch>.Some(EncodedBatch {
-                    samples: sample_count
+    let batch: bs_core.MetricBatch = acc.take()
+    let kinds: [bs_core.MetricTableKind] = [
+        bs_core.MetricTableKind.Gauge,
+        bs_core.MetricTableKind.Sum,
+        bs_core.MetricTableKind.Histogram,
+        bs_core.MetricTableKind.ExpHistogram,
+        bs_core.MetricTableKind.Summary,
+    ]
+    for kind in kinds {
+        let rows: u64 = batch.table_rows(kind)
+        if rows == 0u64 {
+            continue
+        }
+        let approx: u64 = table_approx_bytes(batch, kind)
+        let item: EncodedBatch = match sink_kind {
+            SinkKind.Noop => EncodedBatch {
+                kind: kind
+                rows: rows
+                approx_bytes: approx
+                compression: bs_clickhouse.Compression.None
+                encode_ns: 0u64
+                payload: []
+            },
+            SinkKind.ClickHouse => {
+                let t_enc0: u64 = std.sys.Clock.now()
+                let (compression, payload): (bs_clickhouse.Compression, Vec<u8>) =
+                    bs_clickhouse.encode_and_compress_metric_table(kind, batch, ch_cfg, mut scratch)
+                let enc_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t_enc0)
+                EncodedBatch {
+                    kind: kind
+                    rows: rows
                     approx_bytes: approx
+                    compression: compression
                     encode_ns: enc_ns
                     payload: move payload
-                }),
-                .Err(bs_core.SinkError { msg, .. }) => {
-                    let enc_sec: f64 = enc_ns.to_f64() / 1_000_000_000.0
-                    pm.record_flush_err(sink_name, sample_count, enc_sec)
-                    std.sys.Stdio.eprintln(
-                        "bloodstream: sink=$sink_name encode failed (samples=$sample_count): $msg",
-                    )
-                    Option<EncodedBatch>.None
-                },
-            }
-        },
+                }
+            },
+        }
+        match flush_sink.send(move item) {
+            .Ok(_) => (),
+            .Err(err) => match move err {
+                .Full { item } | .Closed { item } => pm.record_dropped(item.rows),
+            },
+        }
     }
-    acc.clear_pending()
-    // Cap reusable scratch buffers after an unusually large burst.
     scratch.trim_if_oversized(8_388_608u64)
-    match move maybe_item {
-        .Some(item) => {
-            match flush_sink.send(move item) {
-                .Ok(_) => (),
-                .Err(err) => match move err {
-                    .Full { item } | .Closed { item } => pm.record_dropped(item.samples),
-                },
-            }
-        },
-        .None => (),
-    }
 }
 
 priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
@@ -360,42 +456,146 @@ priv fn maybe_periodic_trim(now_ns: u64, mut last_trim_ns: u64) {
     }
 }
 
-/// Handles one received batch: flushes pending first if combining would exceed the
-/// row or expanded-wire byte budget, then appends `incoming` and reports whether
-/// the updated pending buffer is ready to encode and emit (after the caller drops `incoming`).
 priv fn append_received_batch(
     sink_kind: SinkKind,
-    sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    mut acc: bs_pipeline.BatchAccumulator,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
-    incoming: bs_core.SampleBatch,
+    incoming: bs_core.MetricBatch,
     received_at: u64,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
     mut last_trim_ns: u64,
-) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+) -> bool needs { std.sys.Clock } {
+    if incoming.is_empty() {
+        return acc.should_flush(received_at)
+    }
     if acc.would_exceed(incoming) {
-        emit_encoded_pending(sink_kind, sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
         maybe_periodic_trim(received_at, mut last_trim_ns)
     }
-    acc.push_inplace(incoming, received_at)
+    acc.push(incoming, received_at)
+    acc.should_flush(received_at)
 }
 
-/// Drains `ingest_ch`, accumulates samples in place, encodes+compresses with one
-/// reusable `EncodeScratch`, and sends compact `EncodedBatch` payloads to `flush_sink`.
+priv fn handle_ingest_item(
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    mut assembler: bs_prw.ClassicFamilyAssembler,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    item: IngestItem,
+    received_at: u64,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    mut last_trim_ns: u64,
+) -> bool needs { std.sys.Clock } {
+    let ready: bool = false
+    if !item.fragments.is_empty() {
+        let evicted: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let incomplete: u64 = assembler.ingest(item.fragments, received_at, mut evicted)
+        pm.record_incomplete_families(incomplete)
+        if !evicted.is_empty() {
+            ready = append_received_batch(
+                sink_kind,
+                ch_cfg,
+                mut acc,
+                mut scratch,
+                evicted,
+                received_at,
+                flush_sink,
+                pm,
+                mut last_trim_ns,
+            )
+        }
+    }
+    if !item.batch.is_empty() {
+        let r2: bool = append_received_batch(
+            sink_kind,
+            ch_cfg,
+            mut acc,
+            mut scratch,
+            item.batch,
+            received_at,
+            flush_sink,
+            pm,
+            mut last_trim_ns,
+        )
+        ready = ready || r2
+    }
+    ready
+}
+
+priv fn drain_expired_fragments(
+    sink_kind: SinkKind,
+    ch_cfg: bs_clickhouse.ClickHouseConfig,
+    mut acc: bs_pipeline.MetricBatchAccumulator,
+    mut assembler: bs_prw.ClassicFamilyAssembler,
+    mut scratch: bs_clickhouse.EncodeScratch,
+    now: u64,
+    flush_sink: std.sync.Sink<EncodedBatch>,
+    pm: bs_pipeline.PipelineMetrics,
+    mut last_trim_ns: u64,
+) needs { std.sys.Clock } {
+    if assembler.next_expiry_ms(now) == .Some(0u64) {
+        let expired: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let incomplete: u64 = assembler.drain_expired(now, mut expired)
+        pm.record_incomplete_families(incomplete)
+        if !expired.is_empty() {
+            let ready: bool = append_received_batch(
+                sink_kind,
+                ch_cfg,
+                mut acc,
+                mut scratch,
+                expired,
+                now,
+                flush_sink,
+                pm,
+                mut last_trim_ns,
+            )
+            if ready {
+                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                maybe_periodic_trim(now, mut last_trim_ns)
+            }
+        }
+    }
+}
+
+priv fn min_optional_ms(a: Option<u64>, b: Option<u64>) -> u64 {
+    match a {
+        .Some(av) => match b {
+            .Some(bv) => std.num.min<u64>(av, bv),
+            .None => av,
+        },
+        .None => match b {
+            .Some(bv) => bv,
+            .None => 0u64,
+        },
+    }
+}
+
+const DEFAULT_MAX_CLASSIC_GROUPS: u64 = 16_384u64
+
+/// Drains `ingest_ch`, merges classic histogram/summary fragments in a bounded
+/// single-threaded `ClassicFamilyAssembler`, accumulates typed metrics in place,
+/// encodes+compresses each non-empty family table with one reusable `EncodeScratch`,
+/// and sends compact `EncodedBatch` payloads to `flush_sink`.
 pub fn run_encoded_batcher(
     cfg: bs_pipeline.PipelineConfig,
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    ingest_ch: std.sync.Channel<bs_core.SampleBatch>,
+    ingest_ch: std.sync.Channel<IngestItem>,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
-) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+) needs { std.tasks.Tasks, std.sys.Clock } {
     let _ = std.tasks.Tasks.width()
-    let acc: bs_pipeline.BatchAccumulator = bs_pipeline.BatchAccumulator.new(
+    let acc: bs_pipeline.MetricBatchAccumulator = bs_pipeline.MetricBatchAccumulator.new(
         cfg.batch_max_rows,
         cfg.batch_max_bytes,
+        cfg.batch_flush_ms,
+    )
+    let assembler: bs_prw.ClassicFamilyAssembler = bs_prw.ClassicFamilyAssembler.new(
+        DEFAULT_MAX_CLASSIC_GROUPS,
         cfg.batch_flush_ms,
     )
     let scratch: bs_clickhouse.EncodeScratch = bs_clickhouse.EncodeScratch.new()
@@ -404,22 +604,33 @@ pub fn run_encoded_batcher(
     pm.set_queue_size(ingest_ch.len().to_i64())
     while running {
         let now: u64 = std.sys.Clock.now()
-        if acc.is_due(now) {
-            emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        drain_expired_fragments(
+            sink_kind,
+            ch_cfg,
+            mut acc,
+            mut assembler,
+            mut scratch,
+            now,
+            flush_sink,
+            pm,
+            mut last_trim_ns,
+        )
+        if acc.should_flush(now) {
+            emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
             maybe_periodic_trim(now, mut last_trim_ns)
         }
-        if acc.is_empty() {
+        if acc.is_empty() && assembler.pending_groups() == 0u64 {
             let ready: bool = {
                 match (try ingest_ch.recv()) {
-                    .Ok(batch) => {
+                    .Ok(item) => {
                         let received_at: u64 = std.sys.Clock.now()
-                        append_received_batch(
+                        handle_ingest_item(
                             sink_kind,
-                            cfg.sink_name,
                             ch_cfg,
                             mut acc,
+                            mut assembler,
                             mut scratch,
-                            batch,
+                            item,
                             received_at,
                             flush_sink,
                             pm,
@@ -433,29 +644,45 @@ pub fn run_encoded_batcher(
                 }
             }
             if ready {
-                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                 maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
             }
             pm.set_queue_size(ingest_ch.len().to_i64())
         } else {
-            let wait_ms: u64 = acc.remaining_wait_ms(now) ?? 0u64
+            let wait_ms: u64 = min_optional_ms(
+                acc.remaining_wait_ms(now),
+                assembler.next_expiry_ms(now),
+            )
             if wait_ms == 0u64 {
-                emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
-                maybe_periodic_trim(now, mut last_trim_ns)
+                drain_expired_fragments(
+                    sink_kind,
+                    ch_cfg,
+                    mut acc,
+                    mut assembler,
+                    mut scratch,
+                    now,
+                    flush_sink,
+                    pm,
+                    mut last_trim_ns,
+                )
+                if acc.should_flush(now) {
+                    emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    maybe_periodic_trim(now, mut last_trim_ns)
+                }
                 pm.set_queue_size(ingest_ch.len().to_i64())
             } else {
                 let wait_ns: u64 = std.u64.saturating_mul(wait_ms, 1_000_000u64)
                 let ready: bool = {
                     match ingest_ch.recv_timeout(wait_ns) {
-                        .Ok(batch) => {
+                        .Ok(item) => {
                             let received_at: u64 = std.sys.Clock.now()
-                            append_received_batch(
+                            handle_ingest_item(
                                 sink_kind,
-                                cfg.sink_name,
                                 ch_cfg,
                                 mut acc,
+                                mut assembler,
                                 mut scratch,
-                                batch,
+                                item,
                                 received_at,
                                 flush_sink,
                                 pm,
@@ -470,33 +697,77 @@ pub fn run_encoded_batcher(
                     }
                 }
                 if ready {
-                    emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+                    emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
                     maybe_periodic_trim(std.sys.Clock.now(), mut last_trim_ns)
                 }
                 pm.set_queue_size(ingest_ch.len().to_i64())
             }
         }
     }
+    let tail: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let tail_incomplete: u64 = assembler.drain_all(mut tail)
+    pm.record_incomplete_families(tail_incomplete)
+    if !tail.is_empty() {
+        let now_end: u64 = std.sys.Clock.now()
+        let _ = append_received_batch(
+            sink_kind,
+            ch_cfg,
+            mut acc,
+            mut scratch,
+            tail,
+            now_end,
+            flush_sink,
+            pm,
+            mut last_trim_ns,
+        )
+    }
     if !acc.is_empty() {
-        emit_encoded_pending(sink_kind, cfg.sink_name, ch_cfg, mut acc, mut scratch, flush_sink, pm)
+        emit_encoded_pending(sink_kind, ch_cfg, mut acc, mut scratch, flush_sink, pm)
     }
     let _ = std.mem.trim_heap()
     pm.set_queue_size(0i64)
     flush_sink.close()
 }
 
-/// Worker loop draining compact pre-compressed `EncodedBatch` payloads to the active sink.
+/// Worker loop draining compact pre-compressed `EncodedBatch` payloads to either typed tables
+/// or a single gauge table when `gauge_only` is true.
 pub fn run_flush_worker(
     sink_kind: SinkKind,
     sink_name: str,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     flush_ch: std.sync.Channel<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
+    gauge_only: bool,
 ) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
-    let prepared: Option<bs_clickhouse.PreparedInsert> = match sink_kind {
-        SinkKind.ClickHouse => match (try bs_clickhouse.PreparedInsert.for_metrics(ch_cfg)) {
-            .Ok(p) => Option.Some(p),
-            .Err(_) => Option.None,
+    let prepared_typed: Option<bs_clickhouse.PreparedTypedInserts> = match sink_kind {
+        SinkKind.ClickHouse => if gauge_only {
+            Option.None
+        } else {
+            match (try bs_clickhouse.PreparedTypedInserts.new(ch_cfg)) {
+                .Ok(p) => Option.Some(p),
+                .Err(bs_core.SinkError { msg, .. }) => {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream: sink=$sink_name failed to prepare typed inserts: $msg",
+                    )
+                    Option.None
+                },
+            }
+        },
+        SinkKind.Noop => Option.None,
+    }
+    let prepared_single: Option<bs_clickhouse.PreparedInsert> = match sink_kind {
+        SinkKind.ClickHouse => if !gauge_only {
+            Option.None
+        } else {
+            match (try bs_clickhouse.PreparedInsert.for_metrics(ch_cfg)) {
+                .Ok(p) => Option.Some(p),
+                .Err(bs_core.SinkError { msg, .. }) => {
+                    std.sys.Stdio.eprintln(
+                        "bloodstream: sink=$sink_name failed to prepare gauge-only insert: $msg",
+                    )
+                    Option.None
+                },
+            }
         },
         SinkKind.Noop => Option.None,
     }
@@ -506,8 +777,8 @@ pub fn run_flush_worker(
         }
         match move next_batch {
             .Err(_) => return,
-            .Ok(EncodedBatch { samples, approx_bytes, encode_ns, payload }) => {
-                if samples == 0u64 {
+            .Ok(EncodedBatch { kind, rows, approx_bytes, compression, encode_ns, payload }) => {
+                if rows == 0u64 {
                     continue
                 }
                 pm.inc_in_flight()
@@ -515,13 +786,28 @@ pub fn run_flush_worker(
                 let outcome: Result<bs_core.WriteStats, bs_core.SinkError> = match sink_kind {
                     SinkKind.Noop => Result.Ok {
                         value: bs_core.WriteStats {
-                            samples: samples
+                            samples: rows
                             bytes_sent: approx_bytes
                         },
                     },
-                    SinkKind.ClickHouse => match prepared {
-                        .Some(p) => try { p.send(samples, ch_cfg.compression, move payload)? },
-                        .None => try { bs_clickhouse.send_compressed(ch_cfg, samples, move payload)? },
+                    SinkKind.ClickHouse => if gauge_only {
+                        match prepared_single {
+                            .Some(p) => try {
+                                p.send(rows, compression, move payload)?
+                            },
+                            .None => Result.Err {
+                                error: bs_core.SinkError.permanent(0u16, "ClickHouse gauge-only insert not prepared"),
+                            },
+                        }
+                    } else {
+                        match prepared_typed {
+                            .Some(p) => try {
+                                bs_clickhouse.PreparedTypedInserts.send(p, kind, rows, compression, move payload)?
+                            },
+                            .None => Result.Err {
+                                error: bs_core.SinkError.permanent(0u16, "ClickHouse typed inserts not prepared"),
+                            },
+                        }
                     },
                 }
                 let send_ns: u64 = std.u64.saturating_sub(std.sys.Clock.now(), t0)
@@ -533,16 +819,17 @@ pub fn run_flush_worker(
                     .Ok(stats) => {
                         pm.record_flush_ok(sink_name, stats.samples, stats.bytes_sent, elapsed_sec)
                     },
-                    .Err(bs_core.SinkError { kind, status_code, msg }) => {
-                        pm.record_flush_err(sink_name, samples, elapsed_sec)
-                        let kind_str: str = match kind {
+                    .Err(bs_core.SinkError { kind: err_kind, status_code, msg }) => {
+                        pm.record_flush_err(sink_name, rows, elapsed_sec)
+                        let kind_str: str = match err_kind {
                             .Retryable => "retryable",
                             .Permanent => "permanent",
                             .QueueFull => "queue_full",
                             .Closed => "closed",
                         }
+                        let table_kind: str = kind.as_str()
                         std.sys.Stdio.eprintln(
-                            "bloodstream: sink=$sink_name flush failed ($kind_str, status=$status_code, samples=$samples): $msg",
+                            "bloodstream: sink=$sink_name table=$table_kind flush failed ($kind_str, status=$status_code, rows=$rows): $msg",
                         )
                     },
                 }
@@ -583,6 +870,21 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         },
     }
 
+    let pipe_cfg: bs_pipeline.PipelineConfig = to_pipeline_config(cfg)
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(cfg)
+    match cfg.sink {
+        SinkKind.ClickHouse => if !cfg.gauge_only {
+            let validated: Result<bs_clickhouse.TypedTableNames, bs_core.SinkError> = try {
+                bs_clickhouse.resolve_typed_table_names(ch_cfg.table)?
+            }
+            if validated is .Err(bs_core.SinkError { msg, .. }) {
+                std.sys.Stdio.eprintln("bloodstream: config error: $msg")
+                return 2u8
+            }
+        },
+        SinkKind.Noop => (),
+    }
+
     let listener: std.os.Fd = try {
         http.listen_on(listen_ip, cfg.listen_port)?
     } catch {
@@ -602,12 +904,10 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         },
     }
 
-    let pipe_cfg: bs_pipeline.PipelineConfig = to_pipeline_config(cfg)
-    let ch_cfg: bs_clickhouse.ClickHouseConfig = to_clickhouse_config(cfg)
     let reactor_cfg: http.ClientReactorConfig = build_reactor_config(cfg)
 
     std.sys.Stdio.eprintln(
-        "bloodstream: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size} batch_rows=${pipe_cfg.batch_max_rows}",
+        "bloodstream: listening on ${cfg.listen_addr}:${cfg.listen_port} sink=${pipe_cfg.sink_name} gauge_only=${cfg.gauge_only} workers=${pipe_cfg.workers} queue=${pipe_cfg.queue_size} batch_rows=${pipe_cfg.batch_max_rows}",
     )
 
     let exit_code: u8 = 0u8
@@ -615,9 +915,9 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         http.DnsLookup,
         http.Client.Reactor(reactor_cfg),
     } {
-        let ingest_ch: std.sync.Channel<bs_core.SampleBatch> = std.sync.Channel.new<bs_core.SampleBatch>(pipe_cfg.queue_size)
-        let ingest_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_ch.sink()
-        let handler_sink: std.sync.Sink<bs_core.SampleBatch> = ingest_sink.share()
+        let ingest_ch: std.sync.Channel<IngestItem> = std.sync.Channel.new<IngestItem>(pipe_cfg.queue_size)
+        let ingest_sink: std.sync.Sink<IngestItem> = ingest_ch.sink()
+        let handler_sink: std.sync.Sink<IngestItem> = ingest_sink.share()
 
         let flush_ch: std.sync.Channel<EncodedBatch> = std.sync.Channel.new<EncodedBatch>(pipe_cfg.queue_size)
         let flush_sink: std.sync.Sink<EncodedBatch> = flush_ch.sink()
@@ -628,6 +928,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
 
         let sink_kind: SinkKind = cfg.sink
         let sink_name: str = pipe_cfg.sink_name.clone()
+        let gauge_only: bool = cfg.gauge_only
         let batcher_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
             sink_name: pipe_cfg.sink_name.clone(),
             ..pipe_cfg
@@ -643,7 +944,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
             while w < pipe_cfg.workers {
                 let t = fork {
                     let w_pm: bs_pipeline.PipelineMetrics = pm.share()
-                    run_flush_worker(sink_kind, sink_name, ch_cfg, flush_ch, w_pm)
+                    run_flush_worker(sink_kind, sink_name, ch_cfg, flush_ch, w_pm, gauge_only)
                     w_pm.close()
                 }
                 worker_tasks.push(move t)
@@ -654,6 +955,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
                 move handler_sink,
                 move handler_pm,
                 cfg.max_body_bytes,
+                gauge_only,
             )
 
             let serve_opts: http.ServeOptions = http.ServeOptions {
@@ -691,7 +993,7 @@ priv fn run_server(cfg: AppConfig) -> u8 needs {
         batcher_pm.close()
         ingest_sink.release()
         flush_sink.release()
-        std.sync.Channel.release<bs_core.SampleBatch>(move ingest_ch)
+        std.sync.Channel.release<IngestItem>(move ingest_ch)
         std.sync.Channel.release<EncodedBatch>(move flush_ch)
         pm.close()
     }

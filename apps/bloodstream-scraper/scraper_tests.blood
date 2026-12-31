@@ -214,3 +214,313 @@ test "load_runtime_config rejects localhost ClickHouse URL when allow_private_ip
         assert runtime.targets.len() == 1u64
     }
 }
+
+priv fn build_multitable_test_batch() -> bs_core.MetricBatch {
+    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let svc_id: u32 = b.strings.intern("api")
+    let inst_id: u32 = b.strings.intern("127.0.0.1:9100")
+    let desc_id: u32 = b.strings.intern("desc")
+    let unit_id: u32 = b.strings.intern("1")
+    let attr_k: u32 = b.strings.intern("env")
+    let attr_v: u32 = b.strings.intern("prod")
+
+    let g_name: u32 = b.strings.intern("cpu_usage")
+    b.push_gauge_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: g_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 0i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        0.42f64,
+        [attr_k],
+        [attr_v],
+        [attr_k],
+        [attr_v],
+        32u64,
+    )
+
+    let s_name: u32 = b.strings.intern("requests_total")
+    b.push_sum_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: s_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        123.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        true,
+        [attr_k],
+        [attr_v],
+        [],
+        [],
+        32u64,
+    )
+
+    let h_name: u32 = b.strings.intern("req_duration_seconds")
+    b.push_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: h_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        3u64,
+        1.5f64,
+        [1u64, 2u64],
+        [0.5f64],
+        0.1f64,
+        1.0f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    let e_name: u32 = b.strings.intern("req_latency_exp")
+    b.push_exp_histogram_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: e_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        2u64,
+        0.8f64,
+        0i32,
+        1u64,
+        0i32,
+        [1u64],
+        0i32,
+        [],
+        0.2f64,
+        0.6f64,
+        bs_core.TEMPORALITY_CUMULATIVE,
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    let m_name: u32 = b.strings.intern("req_summary")
+    b.push_summary_ids(
+        bs_core.RowHeaderIds {
+            metric_name_id: m_name
+            service_name_id: svc_id
+            instance_id: inst_id
+            description_id: desc_id
+            unit_id: unit_id
+            start_time_ns: 1_699_999_990_000_000_000i64
+            time_ns: 1_700_000_000_000_000_000i64
+            flags: bs_core.FLAG_NONE
+        },
+        4u64,
+        2.0f64,
+        [0.5f64, 0.99f64],
+        [0.4f64, 0.9f64],
+        [],
+        [],
+        [],
+        [],
+        48u64,
+    )
+
+    b.freeze()
+    move b
+}
+
+test "load_runtime_config validates derived typed ClickHouse table names" {
+    let long_prefix: str = "a".repeat(115u64)
+    let bad_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  table: \"$long_prefix\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/bad_table.yaml", std.bytes.of_str(bad_yaml))?
+        let msg: str = load_error(["--config", "/bad_table.yaml"])
+        assert msg.contains("invalid ClickHouse table SQL identifier")
+    }
+
+    let ok_yaml: str = "global:\n  sink: clickhouse\nclickhouse:\n  url: \"https://ch.example.com:8443\"\n  table: \"otel_metrics_gauge\"\n  allow_private_ips: false\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"api-1:8080\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/ok_table.yaml", std.bytes.of_str(ok_yaml))?
+        let runtime: RuntimeConfig = load_runtime_config(["-c", "/ok_table.yaml"])?
+        let names: bs_clickhouse.TypedTableNames = bs_clickhouse.resolve_typed_table_names(runtime.cfg.clickhouse.table)?
+        assert names.gauge == "otel_metrics_gauge"
+        assert names.sum == "otel_metrics_sum"
+        assert names.histogram == "otel_metrics_histogram"
+        assert names.exp_histogram == "otel_metrics_exponential_histogram"
+        assert names.summary == "otel_metrics_summary"
+    }
+}
+
+test "run_encoded_batcher emits encoded items for all 5 typed metric tables" {
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        url: "https://ch.example.com:8443"
+        database: "metrics"
+        table: "otel_metrics_gauge"
+        username: "scraper"
+        password: ""
+        scope_name: "bloodstream-scraper"
+        scope_version: "0.1.0"
+        format: bs_clickhouse.WireFormat.Native
+        compression: bs_clickhouse.Compression.Zstd
+        async_insert: true
+        wait_for_async_insert: true
+        timeout_ms: 5_000u64
+        allow_private_ips: false
+        retry_max_attempts: 1u64
+        retry_initial_ms: 0u64
+        retry_max_ms: 0u64
+    }
+    let pipe_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+        sink_name: "clickhouse"
+        workers: 1u64
+        queue_size: 16u64
+        batch_max_rows: 100u64
+        batch_max_bytes: 1_048_576u64
+        batch_flush_ms: 1_000u64
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        assert batch.total_rows() == 5u64
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_encoded_batcher(pipe_cfg, SinkKind.ClickHouse, ch_cfg, ingest_ch, flush_sink, pm)
+
+        let emitted: Vec<EncodedTypedBatch> = []
+        while true {
+            match (try flush_ch.recv()) {
+                .Ok(item) => emitted.push(move item),
+                .Err(_) => break,
+            }
+        }
+        assert emitted.len() == 5u64
+        assert emitted[0u64].kind == bs_core.MetricTableKind.Gauge
+        assert emitted[1u64].kind == bs_core.MetricTableKind.Sum
+        assert emitted[2u64].kind == bs_core.MetricTableKind.Histogram
+        assert emitted[3u64].kind == bs_core.MetricTableKind.ExpHistogram
+        assert emitted[4u64].kind == bs_core.MetricTableKind.Summary
+        let i: u64 = 0u64
+        while i < emitted.len() {
+            assert emitted[i].rows == 1u64
+            assert emitted[i].approx_bytes > 0u64
+            assert emitted[i].payload.len() > 0u64
+            assert emitted[i].compression == bs_clickhouse.Compression.Zstd
+            i += 1u64
+        }
+
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+        pm.close()
+    }
+}
+
+test "run_encoded_batcher emits empty None-compressed items for noop sink and TargetStateStore swaps cleanly" {
+    let target_zero: bs_scrape.ScrapeTarget = bs_scrape.ScrapeTarget {
+        sample_limit: 0u64
+        ..make_test_target("api", "127.0.0.1:9100", "http://127.0.0.1:9100/metrics")
+    }
+    let targets: Vec<bs_scrape.ScrapeTarget> = [target_zero]
+    let states: TargetStateStore = TargetStateStore.new(targets.view_of())
+    let states_shared: TargetStateStore = states.share()
+    let st: bs_scrape.TargetScrapeState = states_shared.take(0u64)
+    assert st.active_count() == 0u64
+    states_shared.put(0u64, move st)
+    states_shared.close()
+    states.close()
+
+    let ch_cfg: bs_clickhouse.ClickHouseConfig = bs_clickhouse.ClickHouseConfig {
+        url: "https://ch.example.com:8443"
+        database: "metrics"
+        table: "otel_metrics_gauge"
+        username: "scraper"
+        password: ""
+        scope_name: "bloodstream-scraper"
+        scope_version: "0.1.0"
+        format: bs_clickhouse.WireFormat.Native
+        compression: bs_clickhouse.Compression.Zstd
+        async_insert: true
+        wait_for_async_insert: true
+        timeout_ms: 5_000u64
+        allow_private_ips: false
+        retry_max_attempts: 1u64
+        retry_initial_ms: 0u64
+        retry_max_ms: 0u64
+    }
+    let pipe_cfg: bs_pipeline.PipelineConfig = bs_pipeline.PipelineConfig {
+        sink_name: "noop"
+        workers: 1u64
+        queue_size: 16u64
+        batch_max_rows: 100u64
+        batch_max_bytes: 1_048_576u64
+        batch_flush_ms: 1_000u64
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
+        let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+
+        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        let submitted: Result<(), bs_core.SinkError> = try {
+            bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
+        }
+        assert submitted is .Ok(())
+        ingest_sink.close()
+
+        run_encoded_batcher(pipe_cfg, SinkKind.Noop, ch_cfg, ingest_ch, flush_sink, pm)
+
+        let count: u64 = 0u64
+        while true {
+            match (try flush_ch.recv()) {
+                .Ok(item) => {
+                    assert item.rows == 1u64
+                    assert item.compression == bs_clickhouse.Compression.None
+                    assert item.payload.len() == 0u64
+                    count += 1u64
+                },
+                .Err(_) => break,
+            }
+        }
+        assert count == 5u64
+
+        ingest_sink.release()
+        flush_sink.release()
+        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
+        pm.close()
+    }
+}
