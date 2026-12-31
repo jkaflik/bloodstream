@@ -40,6 +40,41 @@ retry_max_attempts = 5
 retry_initial_ms = 1000
 retry_max_ms = 15000
 
+# --- Horizontal scaling, Target Allocator & HA replica identity (uncomment to enable) ---
+# Shard ownership (mode / shard_id / total_shards / target_allocator_url) is strictly
+# separated from replica_id so active-active HA pairs can scrape the exact same shard
+# while emitting distinct replica labels for downstream deduplication.
+# Env overrides: BLOODSTREAM_SHARDING_MODE, BLOODSTREAM_SHARD_ID,
+#   BLOODSTREAM_TOTAL_SHARDS, BLOODSTREAM_REPLICA_ID, BLOODSTREAM_COLLECTOR_ID
+#
+# Option A: Deterministic Rendezvous (HRW) hash sharding across N shards
+# [sharding]
+# mode = "hash"
+# shard_id = 0
+# total_shards = 4
+# replica_id = "replica-a"
+# replica_label = "replica"
+# cluster = "prod-us-east-1"
+# cluster_label = "cluster"
+# external_labels = { environment = "prod", region = "us-east-1" }
+#
+# Option B: External OTel Operator Target Allocator (single source of truth for assignments)
+# [sharding]
+# mode = "target_allocator"
+# target_allocator_url = "https://target-allocator.monitoring.svc:8443"
+# collector_id = "scraper-0"
+# refresh_interval = "30s"
+# timeout = "10s"
+# # bearer_token_file = "/etc/bloodstream/secrets/ta.token"
+# allow_private_ips = false
+# replica_id = "replica-a"
+# replica_label = "replica"
+# cluster = "prod-us-east-1"
+# cluster_label = "cluster"
+# external_labels = { environment = "prod", region = "us-east-1" }
+# # [sharding.tls_config]
+# # ca_file = "/etc/bloodstream/certs/ca.pem"
+
 [[scrape_configs]]
 job_name = "bloodstream-scraper"
 scrape_interval = "15s"

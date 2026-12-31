@@ -377,6 +377,70 @@ pub fn ClickHouseDestConfig.default() -> ClickHouseDestConfig {
     ClickHouseDestConfig {}
 }
 
+/// Target sharding / allocation mode for horizontal scaling and HA.
+@derive(Copy, Eq, Show)
+pub enum ShardingMode {
+    None
+    Hash
+    TargetAllocator
+}
+
+pub fn ShardingMode.as_str(m: ShardingMode) -> str {
+    match m {
+        ShardingMode.None => "none",
+        ShardingMode.Hash => "hash",
+        ShardingMode.TargetAllocator => "target_allocator",
+    }
+}
+
+/// Parses a sharding mode string (`none`, `hash`, `target_allocator`).
+pub fn parse_sharding_mode(raw: str) -> ShardingMode fails { ConfigError } {
+    let s: str = raw.trim()
+    if s.is_empty() || std.text.eq_ignore_ascii_case(s, "none") {
+        ShardingMode.None
+    } else if std.text.eq_ignore_ascii_case(s, "hash") {
+        ShardingMode.Hash
+    } else if std.text.eq_ignore_ascii_case(s, "target_allocator") || std.text.eq_ignore_ascii_case(s, "target-allocator") {
+        ShardingMode.TargetAllocator
+    } else {
+        fail ConfigError { msg: "unknown sharding mode `$raw` (expected none, hash, or target_allocator)" }
+    }
+}
+
+/// Default external Target Allocator refresh interval (30s).
+pub const DEFAULT_TA_REFRESH_MS: u64 = 30_000u64
+
+/// Horizontal scaling, external Target Allocator, and HA replica identity configuration.
+///
+/// Shard ownership (`mode`, `shard_id`, `total_shards`, `target_allocator_url`) is configured
+/// strictly separately from `replica_id` so active-active HA pairs can own the exact same shard
+/// while exporting distinct replica labels for downstream deduplication.
+/// Intentionally omits `Show` because Target Allocator auth may hold credentials.
+@derive(Eq)
+pub struct ShardingConfig {
+    pub mode: ShardingMode = ShardingMode.None
+    pub shard_id: u64 = 0u64
+    pub total_shards: u64 = 1u64
+    pub target_allocator_url: str = ""
+    pub collector_id: str = ""
+    pub refresh_interval_ms: u64 = DEFAULT_TA_REFRESH_MS
+    pub timeout_ms: u64 = 10_000u64
+    pub bearer_token: str = ""
+    pub bearer_token_file: str = ""
+    pub basic_auth: Option<BasicAuthConfig> = .None
+    pub tls_config: TlsClientConfig = TlsClientConfig {}
+    pub allow_private_ips: bool = true
+    pub replica_id: str = ""
+    pub replica_label: str = "replica"
+    pub cluster: str = ""
+    pub cluster_label: str = "cluster"
+    pub external_labels: Vec<(str, str)> = []
+}
+
+pub fn ShardingConfig.default() -> ShardingConfig {
+    ShardingConfig {}
+}
+
 /// Canonical top-level scraper configuration shared by YAML and TOML loaders.
 /// Intentionally omits `Show` so credentials cannot be formatted into logs.
 @derive(Eq)
@@ -394,6 +458,7 @@ pub struct ScraperConfig {
     pub batch_flush_ms: u64 = 2_000u64
     pub sink: str = "clickhouse"
     pub clickhouse: ClickHouseDestConfig = ClickHouseDestConfig {}
+    pub sharding: ShardingConfig = ShardingConfig {}
     pub scrape_configs: Vec<ScrapeJobConfig> = []
 }
 
@@ -830,6 +895,90 @@ pub fn validate_scraper_config(cfg: ScraperConfig) fails { ConfigError } {
         validate_relabel_list(job.relabel_configs.view_of(), "${job.job_name}.relabel_configs")?
         validate_relabel_list(job.metric_relabel_configs.view_of(), "${job.job_name}.metric_relabel_configs")?
         ji += 1u64
+    }
+    validate_sharding_config(cfg.sharding)?
+}
+
+priv fn is_valid_prom_ext_label_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("__") {
+        return false
+    }
+    let raw: [u8] = name
+    let i: u64 = 0u64
+    while i < raw.len {
+        let b: u8 = raw[i]
+        let is_alpha: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+        let is_digit: bool = b >= 48u8 && b <= 57u8
+        if i == 0u64 {
+            if !is_alpha { return false }
+        } else {
+            if !is_alpha && !is_digit { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates horizontal sharding, Target Allocator, and HA replica identity settings.
+pub fn validate_sharding_config(s: ShardingConfig) fails { ConfigError } {
+    if !s.replica_id.is_empty() && !is_valid_prom_ext_label_name(s.replica_label) {
+        fail ConfigError { msg: "sharding.replica_label `${s.replica_label}` is not a valid Prometheus label name" }
+    }
+    if !s.cluster.is_empty() && !is_valid_prom_ext_label_name(s.cluster_label) {
+        fail ConfigError { msg: "sharding.cluster_label `${s.cluster_label}` is not a valid Prometheus label name" }
+    }
+    let ei: u64 = 0u64
+    while ei < s.external_labels.len() {
+        let (ek, _): (str, str) = s.external_labels[ei]
+        if !is_valid_prom_ext_label_name(ek) {
+            fail ConfigError { msg: "sharding.external_labels key `$ek` is not a valid Prometheus label name" }
+        }
+        ei += 1u64
+    }
+    match s.mode {
+        ShardingMode.None => {},
+        ShardingMode.Hash => {
+            if s.total_shards == 0u64 || s.total_shards > 4_096u64 {
+                fail ConfigError { msg: "sharding.total_shards must be between 1 and 4096" }
+            }
+            if s.shard_id >= s.total_shards {
+                fail ConfigError { msg: "sharding.shard_id (${s.shard_id}) must be < total_shards (${s.total_shards})" }
+            }
+        },
+        ShardingMode.TargetAllocator => {
+            if s.target_allocator_url.trim().is_empty() {
+                fail ConfigError { msg: "sharding.target_allocator_url is required when mode is target_allocator" }
+            }
+            if !(s.target_allocator_url.starts_with("http://") || s.target_allocator_url.starts_with("https://")) {
+                fail ConfigError { msg: "sharding.target_allocator_url must start with http:// or https://" }
+            }
+            let se: u64 = if s.target_allocator_url.starts_with("https://") { 8u64 } else { 7u64 }
+            if authority_has_userinfo(s.target_allocator_url, se) {
+                fail ConfigError { msg: "sharding.target_allocator_url must not contain embedded credentials" }
+            }
+            let eff_cid: str = if !s.collector_id.is_empty() { s.collector_id } else { s.replica_id }
+            if eff_cid.trim().is_empty() {
+                fail ConfigError { msg: "sharding.collector_id (or replica_id) is required when mode is target_allocator" }
+            }
+            if s.refresh_interval_ms == 0u64 {
+                fail ConfigError { msg: "sharding.refresh_interval must be > 0" }
+            }
+            if s.timeout_ms == 0u64 {
+                fail ConfigError { msg: "sharding.timeout must be > 0" }
+            }
+            if !s.bearer_token.is_empty() && !s.bearer_token_file.is_empty() {
+                fail ConfigError { msg: "sharding: bearer_token and bearer_token_file are mutually exclusive" }
+            }
+            if s.basic_auth is .Some(ba) {
+                if !ba.password.is_empty() && !ba.password_file.is_empty() {
+                    fail ConfigError { msg: "sharding: basic_auth password and password_file are mutually exclusive" }
+                }
+                if !s.bearer_token.is_empty() || !s.bearer_token_file.is_empty() {
+                    fail ConfigError { msg: "sharding: basic_auth and bearer_token are mutually exclusive" }
+                }
+            }
+            validate_tls_config(s.tls_config, "sharding")?
+        },
     }
 }
 

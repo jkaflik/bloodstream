@@ -805,3 +805,187 @@ test "M3 YAML regex coercion rejects null and float scalars" {
     )?
     assert cfg_neg.scrape_configs[0u64].relabel_configs[0u64].regex == "false"
 }
+
+test "M4 sharding hash mode YAML and TOML parity with replica, cluster, and sorted external_labels" {
+    let y: str = ""
+    y.push("sharding:\n")
+    y.push("  mode: hash\n")
+    y.push("  shard_id: 2\n")
+    y.push("  total_shards: 5\n")
+    y.push("  replica_id: scraper-b\n")
+    y.push("  replica_label: ha_replica\n")
+    y.push("  cluster: prod-eu\n")
+    y.push("  cluster_label: ha_cluster\n")
+    y.push("  external_labels:\n")
+    y.push("    zone: eu-west-1\n")
+    y.push("    env: prod\n")
+    y.push("    datacenter: fra1\n")
+
+    let t: str = ""
+    t.push("[sharding]\n")
+    t.push("mode = \"hash\"\n")
+    t.push("shard_id = 2\n")
+    t.push("total_shards = 5\n")
+    t.push("replica_id = \"scraper-b\"\n")
+    t.push("replica_label = \"ha_replica\"\n")
+    t.push("cluster = \"prod-eu\"\n")
+    t.push("cluster_label = \"ha_cluster\"\n")
+    t.push("\n")
+    t.push("[sharding.external_labels]\n")
+    t.push("env = \"prod\"\n")
+    t.push("zone = \"eu-west-1\"\n")
+    t.push("datacenter = \"fra1\"\n")
+
+    let yaml_cfg: ScraperConfig = parse_config_yaml(y)?
+    let toml_cfg: ScraperConfig = parse_config_toml(t)?
+    assert yaml_cfg == toml_cfg
+    assert yaml_cfg.sharding.mode == ShardingMode.Hash
+    assert yaml_cfg.sharding.shard_id == 2u64
+    assert yaml_cfg.sharding.total_shards == 5u64
+    assert yaml_cfg.sharding.replica_id == "scraper-b"
+    assert yaml_cfg.sharding.replica_label == "ha_replica"
+    assert yaml_cfg.sharding.cluster == "prod-eu"
+    assert yaml_cfg.sharding.cluster_label == "ha_cluster"
+    assert yaml_cfg.sharding.external_labels == [
+        ("datacenter", "fra1"),
+        ("env", "prod"),
+        ("zone", "eu-west-1"),
+    ]
+}
+
+test "M4 sharding target_allocator mode YAML and TOML parity with auth, TLS, and collector_id" {
+    let y_ba: str = ""
+    y_ba.push("sharding:\n")
+    y_ba.push("  mode: target_allocator\n")
+    y_ba.push("  target_allocator_url: https://ta.internal.example:8443\n")
+    y_ba.push("  collector_id: scraper-pod-0\n")
+    y_ba.push("  refresh_interval: 15s\n")
+    y_ba.push("  timeout: 8000\n")
+    y_ba.push("  allow_private_ips: false\n")
+    y_ba.push("  basic_auth:\n")
+    y_ba.push("    username: ta-user\n")
+    y_ba.push("    password_file: /run/secrets/ta-pass\n")
+    y_ba.push("  tls_config:\n")
+    y_ba.push("    ca_file: /etc/ssl/ta-ca.pem\n")
+    y_ba.push("    server_name: ta.internal.example\n")
+
+    let t_ba: str = ""
+    t_ba.push("[sharding]\n")
+    t_ba.push("mode = \"target_allocator\"\n")
+    t_ba.push("target_allocator_url = \"https://ta.internal.example:8443\"\n")
+    t_ba.push("collector_id = \"scraper-pod-0\"\n")
+    t_ba.push("refresh_interval = \"15s\"\n")
+    t_ba.push("timeout = 8000\n")
+    t_ba.push("allow_private_ips = false\n")
+    t_ba.push("\n")
+    t_ba.push("[sharding.basic_auth]\n")
+    t_ba.push("username = \"ta-user\"\n")
+    t_ba.push("password_file = \"/run/secrets/ta-pass\"\n")
+    t_ba.push("\n")
+    t_ba.push("[sharding.tls_config]\n")
+    t_ba.push("ca_file = \"/etc/ssl/ta-ca.pem\"\n")
+    t_ba.push("server_name = \"ta.internal.example\"\n")
+
+    let yaml_ba: ScraperConfig = parse_config_yaml(y_ba)?
+    let toml_ba: ScraperConfig = parse_config_toml(t_ba)?
+    assert yaml_ba == toml_ba
+    assert yaml_ba.sharding.mode == ShardingMode.TargetAllocator
+    assert yaml_ba.sharding.target_allocator_url == "https://ta.internal.example:8443"
+    assert yaml_ba.sharding.collector_id == "scraper-pod-0"
+    assert yaml_ba.sharding.refresh_interval_ms == 15_000u64
+    assert yaml_ba.sharding.timeout_ms == 8_000u64
+    assert !yaml_ba.sharding.allow_private_ips
+    assert yaml_ba.sharding.basic_auth == .Some(BasicAuthConfig {
+        username: "ta-user",
+        password: "",
+        password_file: "/run/secrets/ta-pass",
+    })
+    assert yaml_ba.sharding.tls_config.ca_file == "/etc/ssl/ta-ca.pem"
+    assert yaml_ba.sharding.tls_config.server_name == "ta.internal.example"
+
+    let y_tok: str = ""
+    y_tok.push("sharding:\n")
+    y_tok.push("  mode: target-allocator\n")
+    y_tok.push("  target_allocator_url: https://ta.internal.example:8443\n")
+    y_tok.push("  collector_id: scraper-pod-1\n")
+    y_tok.push("  bearer_token_file: /run/secrets/ta-token\n")
+    y_tok.push("  tls_config:\n")
+    y_tok.push("    ca_file: /etc/ssl/ta-ca.pem\n")
+
+    let t_tok: str = ""
+    t_tok.push("[sharding]\n")
+    t_tok.push("mode = \"target-allocator\"\n")
+    t_tok.push("target_allocator_url = \"https://ta.internal.example:8443\"\n")
+    t_tok.push("collector_id = \"scraper-pod-1\"\n")
+    t_tok.push("bearer_token_file = \"/run/secrets/ta-token\"\n")
+    t_tok.push("[sharding.tls_config]\n")
+    t_tok.push("ca_file = \"/etc/ssl/ta-ca.pem\"\n")
+
+    let yaml_tok: ScraperConfig = parse_config_yaml(y_tok)?
+    let toml_tok: ScraperConfig = parse_config_toml(t_tok)?
+    assert yaml_tok == toml_tok
+    assert yaml_tok.sharding.bearer_token_file == "/run/secrets/ta-token"
+}
+
+test "M4 sharding rejects unknown keys in YAML and TOML" {
+    assert expect_yaml_err(
+        "sharding:\n  mode: hash\n  bogus_key: 1\n",
+    ).msg.contains("unknown config key")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"hash\"\nbogus_key = 1\n",
+    ).msg.contains("unknown config key")
+}
+
+test "M4 sharding validation rejects invalid configurations in YAML and TOML" {
+    // shard_id >= total_shards
+    assert expect_yaml_err(
+        "sharding:\n  mode: hash\n  shard_id: 2\n  total_shards: 2\n",
+    ).msg.contains("shard_id")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"hash\"\nshard_id = 2\ntotal_shards = 2\n",
+    ).msg.contains("shard_id")
+
+    // target_allocator missing URL
+    assert expect_yaml_err(
+        "sharding:\n  mode: target_allocator\n  collector_id: c1\n",
+    ).msg.contains("target_allocator_url")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"target_allocator\"\ncollector_id = \"c1\"\n",
+    ).msg.contains("target_allocator_url")
+
+    // target_allocator missing collector_id and replica_id
+    assert expect_yaml_err(
+        "sharding:\n  mode: target_allocator\n  target_allocator_url: https://ta.example.com\n",
+    ).msg.contains("collector_id")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"target_allocator\"\ntarget_allocator_url = \"https://ta.example.com\"\n",
+    ).msg.contains("collector_id")
+
+    // embedded credentials in target_allocator_url
+    let e_cred_y: ConfigError = expect_yaml_err(
+        "sharding:\n  mode: target_allocator\n  target_allocator_url: https://user:secretpass@ta.example.com\n  collector_id: c1\n",
+    )
+    assert e_cred_y.msg.contains("embedded credentials")
+    assert !e_cred_y.msg.contains("secretpass")
+    let e_cred_t: ConfigError = expect_toml_err(
+        "[sharding]\nmode = \"target_allocator\"\ntarget_allocator_url = \"https://user:secretpass@ta.example.com\"\ncollector_id = \"c1\"\n",
+    )
+    assert e_cred_t.msg.contains("embedded credentials")
+    assert !e_cred_t.msg.contains("secretpass")
+
+    // invalid replica_label (__bad)
+    assert expect_yaml_err(
+        "sharding:\n  replica_id: r1\n  replica_label: __bad\n",
+    ).msg.contains("replica_label")
+    assert expect_toml_err(
+        "[sharding]\nreplica_id = \"r1\"\nreplica_label = \"__bad\"\n",
+    ).msg.contains("replica_label")
+
+    // insecure_skip_verify: true in sharding.tls_config
+    assert expect_yaml_err(
+        "sharding:\n  mode: target_allocator\n  target_allocator_url: https://ta.example.com\n  collector_id: c1\n  tls_config:\n    insecure_skip_verify: true\n",
+    ).msg.contains("insecure_skip_verify")
+    assert expect_toml_err(
+        "[sharding]\nmode = \"target_allocator\"\ntarget_allocator_url = \"https://ta.example.com\"\ncollector_id = \"c1\"\n[sharding.tls_config]\ninsecure_skip_verify = true\n",
+    ).msg.contains("insecure_skip_verify")
+}

@@ -372,6 +372,57 @@ priv fn yaml_parse_labels(doc: yaml.Doc, map_id: yaml.NodeId) -> Vec<(str, str)>
     labels
 }
 
+priv fn yaml_apply_sharding(doc: yaml.Doc, root: yaml.NodeId, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = yaml_opt_map(doc, root, "sharding")? else { return }
+    yaml_check_allowed_keys(
+        doc,
+        t,
+        "sharding",
+        [
+            "mode",
+            "shard_id",
+            "total_shards",
+            "target_allocator_url",
+            "collector_id",
+            "refresh_interval",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "replica_id",
+            "replica_label",
+            "cluster",
+            "cluster_label",
+            "external_labels",
+        ],
+    )?
+    if yaml_str(doc, t, "mode")? is .Some(v) { cfg.sharding.mode = parse_sharding_mode(v)? }
+    if yaml_u64(doc, t, "shard_id")? is .Some(v) { cfg.sharding.shard_id = v }
+    if yaml_u64(doc, t, "total_shards")? is .Some(v) { cfg.sharding.total_shards = v }
+    if yaml_str(doc, t, "target_allocator_url")? is .Some(v) { cfg.sharding.target_allocator_url = v }
+    if yaml_str(doc, t, "collector_id")? is .Some(v) { cfg.sharding.collector_id = v }
+    if yaml_duration_ms(doc, t, "refresh_interval")? is .Some(v) { cfg.sharding.refresh_interval_ms = v }
+    if yaml_duration_ms(doc, t, "timeout")? is .Some(v) { cfg.sharding.timeout_ms = v }
+    if yaml_str(doc, t, "bearer_token")? is .Some(v) { cfg.sharding.bearer_token = v }
+    if yaml_str(doc, t, "bearer_token_file")? is .Some(v) { cfg.sharding.bearer_token_file = v }
+    if yaml_opt_map(doc, t, "basic_auth")? is .Some(ba_id) {
+        cfg.sharding.basic_auth = .Some(yaml_parse_basic_auth(doc, ba_id, "sharding.basic_auth")?)
+    }
+    if yaml_opt_map(doc, t, "tls_config")? is .Some(tls_id) {
+        cfg.sharding.tls_config = yaml_parse_tls_config(doc, tls_id, "sharding.tls_config")?
+    }
+    if yaml_bool(doc, t, "allow_private_ips")? is .Some(v) { cfg.sharding.allow_private_ips = v }
+    if yaml_str(doc, t, "replica_id")? is .Some(v) { cfg.sharding.replica_id = v }
+    if yaml_str(doc, t, "replica_label")? is .Some(v) { cfg.sharding.replica_label = v }
+    if yaml_str(doc, t, "cluster")? is .Some(v) { cfg.sharding.cluster = v }
+    if yaml_str(doc, t, "cluster_label")? is .Some(v) { cfg.sharding.cluster_label = v }
+    if yaml_opt_map(doc, t, "external_labels")? is .Some(ext_id) {
+        cfg.sharding.external_labels = yaml_parse_labels(doc, ext_id)?
+    }
+}
+
 priv fn yaml_parse_static_group(doc: yaml.Doc, map_id: yaml.NodeId, section: str) -> StaticTargetGroup fails { ConfigError } {
     yaml_check_allowed_keys(doc, map_id, section, ["targets", "labels"])?
     let group: StaticTargetGroup = StaticTargetGroup {}
@@ -745,9 +796,10 @@ pub fn parse_config_yaml(input: str) -> ScraperConfig fails { ConfigError } {
             if doc.kind(root) != .Map {
                 fail ConfigError { msg: "YAML config root must be a mapping" }
             }
-            yaml_check_allowed_keys(doc, root, "root", ["global", "clickhouse", "scrape_configs"])?
+            yaml_check_allowed_keys(doc, root, "root", ["global", "clickhouse", "sharding", "scrape_configs"])?
             yaml_apply_global(doc, root, mut cfg)?
             yaml_apply_clickhouse(doc, root, mut cfg)?
+            yaml_apply_sharding(doc, root, mut cfg)?
             yaml_apply_scrape_configs(doc, root, mut cfg)?
         }
     }

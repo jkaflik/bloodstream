@@ -95,6 +95,7 @@ test "ScraperHttpHandler.dispatch serves healthz, readyz, metrics, targets, 404,
         move sm,
         move pm,
         move handler_ready_flag,
+        move ShardingSummary {},
     )
 
     let health_get = handler.dispatch(http.Method.Get, "/healthz")
@@ -584,6 +585,7 @@ test "SharedPool dynamic /targets JSON reflects added and removed targets across
         move sm,
         move pm,
         move ready_flag,
+        move ShardingSummary {},
     )
 
     let empty_body: str = resp_body_text(handler.dispatch(http.Method.Get, "/targets"))
@@ -675,4 +677,179 @@ test "load_runtime_config fails fast on invalid regex in relabel_configs or metr
         let msg2: str = load_error(["--config", "/bad_metric_relabel.yaml"])
         assert msg2.contains("invalid regex")
     }
+}
+
+test "load_runtime_config applies sharding env overrides and rejects invalid shard_id" {
+    let yaml_src: str = "global:\n  sink: noop\nscrape_configs:\n  - job_name: \"api\"\n    static_configs:\n      - targets: [\"127.0.0.1:9100\"]\n"
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.write("/shard.yaml", std.bytes.of_str(yaml_src))?
+        std.sys.Env.Test.set("BLOODSTREAM_SHARDING_MODE", "hash")
+        std.sys.Env.Test.set("BLOODSTREAM_SHARD_ID", "1")
+        std.sys.Env.Test.set("BLOODSTREAM_TOTAL_SHARDS", "4")
+        std.sys.Env.Test.set("BLOODSTREAM_REPLICA_ID", "rep-b")
+        std.sys.Env.Test.set("BLOODSTREAM_COLLECTOR_ID", "col-1")
+
+        let runtime: RuntimeConfig = load_runtime_config(["--config", "/shard.yaml"])?
+        assert runtime.cfg.sharding.mode == bs_scrape.ShardingMode.Hash
+        assert runtime.cfg.sharding.shard_id == 1u64
+        assert runtime.cfg.sharding.total_shards == 4u64
+        assert runtime.cfg.sharding.replica_id == "rep-b"
+        assert runtime.cfg.sharding.collector_id == "col-1"
+
+        std.sys.Env.Test.set("BLOODSTREAM_SHARD_ID", "9")
+        let err_msg: str = load_error(["--config", "/shard.yaml"])
+        assert err_msg.contains("shard_id")
+    }
+}
+
+test "apply_source_groups_at shards deterministically by hash independently of replica_id" {
+    let job: bs_scrape.ScrapeJobConfig = bs_scrape.ScrapeJobConfig {
+        scrape_interval_ms: 15_000u64
+        scrape_timeout_ms: 10_000u64
+        ..bs_scrape.ScrapeJobConfig.default("fleet")
+    }
+    let relabel: bs_scrape.CompiledRelabelSet = bs_scrape.CompiledRelabelSet.empty()
+    let groups: Vec<bs_scrape.DiscoveredGroup> = [
+        bs_scrape.DiscoveredGroup {
+            source: "static"
+            targets: [
+                "10.0.0.1:9100",
+                "10.0.0.2:9100",
+                "10.0.0.3:9100",
+                "10.0.0.4:9100",
+                "10.0.0.5:9100",
+                "10.0.0.6:9100",
+                "10.0.0.7:9100",
+                "10.0.0.8:9100",
+            ]
+            labels: [("env", "prod")]
+        },
+    ]
+
+    let total_owned: u64 = 0u64
+    let shard0_json_a: str = ""
+    let shard0_json_b: str = ""
+
+    let s: u64 = 0u64
+    while s < 4u64 {
+        let sharding: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+            mode: bs_scrape.ShardingMode.Hash
+            shard_id: s
+            total_shards: 4u64
+            replica_id: "rep-a"
+            ..bs_scrape.ShardingConfig.default()
+        }
+        let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+        let pool: SharedPool = SharedPool.new(move mgr)
+        let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+        let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+        let ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+        let sink: std.sync.Sink<bs_core.MetricBatch> = ch.sink()
+        let errs: Vec<str> = []
+
+        let ok: bool = apply_source_groups_at(
+            pool,
+            0u64,
+            job,
+            "static",
+            groups.view_of(),
+            relabel,
+            sharding,
+            1_000_000_000u64,
+            1_700_000_000_000_000_000i64,
+            sink,
+            sm,
+            pm,
+            mut errs,
+        )
+        assert ok
+        assert errs.is_empty()
+        total_owned += pool.active_target_count()
+        if s == 0u64 {
+            shard0_json_a = pool.render_targets_json()
+        }
+        sink.close()
+        sink.release()
+        std.sync.Channel.release<bs_core.MetricBatch>(move ch)
+        sm.close()
+        pm.close()
+        pool.close()
+        s += 1u64
+    }
+    assert total_owned == 8u64
+
+    // Replica B on shard 0 owns the exact same targets as Replica A on shard 0.
+    let sharding_b: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+        mode: bs_scrape.ShardingMode.Hash
+        shard_id: 0u64
+        total_shards: 4u64
+        replica_id: "rep-b"
+        ..bs_scrape.ShardingConfig.default()
+    }
+    let mgr_b: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool_b: SharedPool = SharedPool.new(move mgr_b)
+    let sm_b: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm_b: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+    let sink_b: std.sync.Sink<bs_core.MetricBatch> = ch_b.sink()
+    let errs_b: Vec<str> = []
+
+    let ok_b: bool = apply_source_groups_at(
+        pool_b,
+        0u64,
+        job,
+        "static",
+        groups.view_of(),
+        relabel,
+        sharding_b,
+        1_000_000_000u64,
+        1_700_000_000_000_000_000i64,
+        sink_b,
+        sm_b,
+        pm_b,
+        mut errs_b,
+    )
+    assert ok_b
+    shard0_json_b = pool_b.render_targets_json()
+    assert shard0_json_a == shard0_json_b
+
+    sink_b.close()
+    sink_b.release()
+    std.sync.Channel.release<bs_core.MetricBatch>(move ch_b)
+    sm_b.close()
+    pm_b.close()
+    pool_b.close()
+}
+
+test "ScraperHttpHandler /targets includes sharding metadata cleanly" {
+    let mgr: bs_scrape.TargetPoolManager = bs_scrape.TargetPoolManager.new(1u64, 4u64)
+    let pool: SharedPool = SharedPool.new(move mgr)
+    let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
+    let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
+    let ready_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(true)
+    let sharding_cfg: bs_scrape.ShardingConfig = bs_scrape.ShardingConfig {
+        mode: bs_scrape.ShardingMode.Hash
+        shard_id: 2u64
+        total_shards: 4u64
+        replica_id: "rep-b"
+        cluster: "prod-eu"
+        ..bs_scrape.ShardingConfig.default()
+    }
+    let handler: ScraperHttpHandler = ScraperHttpHandler.new(
+        move pool,
+        move sm,
+        move pm,
+        move ready_flag,
+        move ShardingSummary.from_config(sharding_cfg),
+    )
+
+    let resp = handler.dispatch(http.Method.Get, "/targets")
+    assert resp.status == 200u16
+    let body: str = resp_body_text(move resp)
+    assert body.contains("\"status\":\"success\"")
+    assert body.contains("\"activeTargets\":[]")
+    assert body.contains("\"droppedTargetsCount\":0")
+    assert body.contains("\"sharding\":{\"mode\":\"hash\",\"shardId\":2,\"totalShards\":4,\"replicaId\":\"rep-b\",\"collectorId\":\"rep-b\",\"cluster\":\"prod-eu\"}")
+
+    handler.close()
 }

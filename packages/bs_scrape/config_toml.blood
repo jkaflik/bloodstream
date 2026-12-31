@@ -296,6 +296,56 @@ priv fn toml_parse_labels(tbl: toml.Value) -> Vec<(str, str)> fails { ConfigErro
     labels
 }
 
+priv fn toml_apply_sharding(root: toml.Value, mut cfg: ScraperConfig) fails { ConfigError } {
+    let .Some(t) = toml_opt_table(root, "sharding")? else { return }
+    toml_check_allowed_keys(
+        t,
+        "sharding",
+        [
+            "mode",
+            "shard_id",
+            "total_shards",
+            "target_allocator_url",
+            "collector_id",
+            "refresh_interval",
+            "timeout",
+            "bearer_token",
+            "bearer_token_file",
+            "basic_auth",
+            "tls_config",
+            "allow_private_ips",
+            "replica_id",
+            "replica_label",
+            "cluster",
+            "cluster_label",
+            "external_labels",
+        ],
+    )?
+    if toml_str(t, "mode")? is .Some(v) { cfg.sharding.mode = parse_sharding_mode(v)? }
+    if toml_u64(t, "shard_id")? is .Some(v) { cfg.sharding.shard_id = v }
+    if toml_u64(t, "total_shards")? is .Some(v) { cfg.sharding.total_shards = v }
+    if toml_str(t, "target_allocator_url")? is .Some(v) { cfg.sharding.target_allocator_url = v }
+    if toml_str(t, "collector_id")? is .Some(v) { cfg.sharding.collector_id = v }
+    if toml_duration_ms(t, "refresh_interval")? is .Some(v) { cfg.sharding.refresh_interval_ms = v }
+    if toml_duration_ms(t, "timeout")? is .Some(v) { cfg.sharding.timeout_ms = v }
+    if toml_str(t, "bearer_token")? is .Some(v) { cfg.sharding.bearer_token = v }
+    if toml_str(t, "bearer_token_file")? is .Some(v) { cfg.sharding.bearer_token_file = v }
+    if toml_opt_table(t, "basic_auth")? is .Some(ba_tbl) {
+        cfg.sharding.basic_auth = .Some(toml_parse_basic_auth(ba_tbl, "sharding.basic_auth")?)
+    }
+    if toml_opt_table(t, "tls_config")? is .Some(tls_tbl) {
+        cfg.sharding.tls_config = toml_parse_tls_config(tls_tbl, "sharding.tls_config")?
+    }
+    if toml_bool(t, "allow_private_ips")? is .Some(v) { cfg.sharding.allow_private_ips = v }
+    if toml_str(t, "replica_id")? is .Some(v) { cfg.sharding.replica_id = v }
+    if toml_str(t, "replica_label")? is .Some(v) { cfg.sharding.replica_label = v }
+    if toml_str(t, "cluster")? is .Some(v) { cfg.sharding.cluster = v }
+    if toml_str(t, "cluster_label")? is .Some(v) { cfg.sharding.cluster_label = v }
+    if toml_opt_table(t, "external_labels")? is .Some(ext_tbl) {
+        cfg.sharding.external_labels = toml_parse_labels(ext_tbl)?
+    }
+}
+
 priv fn toml_parse_static_group(t: toml.Value, section: str) -> StaticTargetGroup fails { ConfigError } {
     toml_check_allowed_keys(t, section, ["targets", "labels"])?
     let group: StaticTargetGroup = StaticTargetGroup {}
@@ -598,10 +648,11 @@ pub fn parse_config_toml(input: str) -> ScraperConfig fails { ConfigError } {
     if !(root is toml.Value.Table { .. }) {
         fail ConfigError { msg: "TOML config root must be a table" }
     }
-    toml_check_allowed_keys(root, "root", ["global", "clickhouse", "scrape_configs"])?
+    toml_check_allowed_keys(root, "root", ["global", "clickhouse", "sharding", "scrape_configs"])?
     let cfg: ScraperConfig = ScraperConfig.default()
     toml_apply_global(root, mut cfg)?
     toml_apply_clickhouse(root, mut cfg)?
+    toml_apply_sharding(root, mut cfg)?
     toml_apply_scrape_configs(root, mut cfg)?
     validate_scraper_config(cfg)?
     cfg
