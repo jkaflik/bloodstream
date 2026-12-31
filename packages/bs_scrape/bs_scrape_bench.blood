@@ -196,7 +196,7 @@ pub fn bench_parse_typed_mixed_1k(mut b: std.perf.Bencher) -> u64 {
     let scratch: ScrapeScratch = ScrapeScratch.new()
 
     // Sanity-check fixture and exact per-table row counts before timing.
-    let probe_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let probe_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let probe_state: TargetScrapeState = TargetScrapeState.default()
     let probe_parser: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
     let probe_stats: ScrapeStats = try {
@@ -219,7 +219,7 @@ pub fn bench_parse_typed_mixed_1k(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         scratch.reset()
-        let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
         let state: TargetScrapeState = TargetScrapeState.default()
         let parser: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
         let res: Result<ScrapeStats, ScrapeError> = try {

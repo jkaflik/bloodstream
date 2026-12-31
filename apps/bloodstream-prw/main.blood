@@ -50,7 +50,7 @@ pub fn to_clickhouse_config(cfg: AppConfig) -> bs_clickhouse.ClickHouseConfig {
 
 /// One decoded PRW 2.0 request item sent from HTTP handlers to the single-threaded batcher.
 pub struct IngestItem {
-    pub batch: bs_core.MetricBatch
+    pub batch: bs_core.TypedMetricBatch
     pub fragments: bs_prw.ClassicFragments
 }
 
@@ -140,7 +140,7 @@ priv fn check_content_encoding_snappy(encoding: Option<str>) -> bool {
 
 priv fn enqueue_decoded_item(
     h: BloodstreamHandler,
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     move fragments: bs_prw.ClassicFragments,
     samples: u64,
     histograms: u64,
@@ -272,7 +272,7 @@ pub fn BloodstreamHandler.dispatch(
                     )
                 },
                 .Ok(bs_prw.DecodeResult { batch: sbatch, stats }) => {
-                    let mbatch: bs_core.MetricBatch = bs_core.MetricBatch.from_sample_batch(sbatch)
+                    let mbatch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.from_sample_batch(sbatch)
                     return enqueue_decoded_item(
                         h,
                         move mbatch,
@@ -369,7 +369,7 @@ impl http.Handler for BloodstreamHandler {
 /// Pre-encoded, pre-compressed single-table batch passed from the batcher to HTTP flush workers.
 ///
 /// Encoding and compressing on the single batcher thread lets the pipeline reuse
-/// one `MetricBatch` and one wire buffer instead of N concurrent multi-MB buffers,
+/// one `TypedMetricBatch` and one wire buffer instead of N concurrent multi-MB buffers,
 /// so `flush_ch` and all in-flight HTTP workers only retain tiny compressed payloads.
 pub struct EncodedBatch {
     pub kind: bs_core.MetricTableKind
@@ -380,7 +380,7 @@ pub struct EncodedBatch {
     pub payload: Vec<u8>
 }
 
-priv fn table_approx_bytes(batch: bs_core.MetricBatch, kind: bs_core.MetricTableKind) -> u64 {
+priv fn table_approx_bytes(batch: bs_core.TypedMetricBatch, kind: bs_core.MetricTableKind) -> u64 {
     match kind {
         bs_core.MetricTableKind.Gauge => batch.gauges.approx_bytes(),
         bs_core.MetricTableKind.Sum => batch.sums.approx_bytes(),
@@ -401,7 +401,7 @@ priv fn emit_encoded_pending(
     if acc.is_empty() {
         return
     }
-    let batch: bs_core.MetricBatch = acc.take()
+    let batch: bs_core.TypedMetricBatch = acc.take()
     let kinds: [bs_core.MetricTableKind] = [
         bs_core.MetricTableKind.Gauge,
         bs_core.MetricTableKind.Sum,
@@ -461,7 +461,7 @@ priv fn append_received_batch(
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
-    incoming: bs_core.MetricBatch,
+    incoming: bs_core.TypedMetricBatch,
     received_at: u64,
     flush_sink: std.sync.Sink<EncodedBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -492,7 +492,7 @@ priv fn handle_ingest_item(
 ) -> bool needs { std.sys.Clock } {
     let ready: bool = false
     if !item.fragments.is_empty() {
-        let evicted: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let evicted: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
         let incomplete: u64 = assembler.ingest(item.fragments, received_at, mut evicted)
         pm.record_incomplete_families(incomplete)
         if !evicted.is_empty() {
@@ -538,7 +538,7 @@ priv fn drain_expired_fragments(
     mut last_trim_ns: u64,
 ) needs { std.sys.Clock } {
     if assembler.next_expiry_ms(now) == .Some(0u64) {
-        let expired: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let expired: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
         let incomplete: u64 = assembler.drain_expired(now, mut expired)
         pm.record_incomplete_families(incomplete)
         if !expired.is_empty() {
@@ -704,7 +704,7 @@ pub fn run_encoded_batcher(
             }
         }
     }
-    let tail: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let tail: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let tail_incomplete: u64 = assembler.drain_all(mut tail)
     pm.record_incomplete_families(tail_incomplete)
     if !tail.is_empty() {

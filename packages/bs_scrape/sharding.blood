@@ -385,9 +385,9 @@ pub fn build_effective_external_labels(cfg: ShardingConfig) -> Vec<(str, str)> {
 /// same name so HA deduplication identity cannot be spoofed by scraped targets. Other external
 /// labels follow standard Prometheus semantics (added only when absent).
 pub fn apply_external_labels_to_batch(
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     cfg: ShardingConfig,
-) -> bs_core.MetricBatch {
+) -> bs_core.TypedMetricBatch {
     let ext: Vec<(str, str)> = build_effective_external_labels(cfg)
     let res_ext: Vec<(str, str)> = []
     if !cfg.cluster.is_empty() {
@@ -402,7 +402,7 @@ pub fn apply_external_labels_to_batch(
         return move batch
     }
 
-    let out: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     out.strings = std.mem.replace(mut batch.strings, bs_core.StringPool.new())
     out.expanded_str_bytes = batch.expanded_str_bytes
     out.incompatible_native_histograms = batch.incompatible_native_histograms

@@ -37,7 +37,7 @@ priv fn rl_test_expect_compile_err(rules: [RelabelConfig]) -> ConfigError {
 }
 
 priv fn rl_test_row_attrs(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
 ) -> Vec<(str, str)> {
@@ -55,7 +55,7 @@ priv fn rl_test_row_attrs(
 }
 
 priv fn rl_test_row_res_attrs(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
 ) -> Vec<(str, str)> {
@@ -73,7 +73,7 @@ priv fn rl_test_row_res_attrs(
 }
 
 priv fn rl_test_push_hdr(
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     inst: str,
@@ -437,7 +437,7 @@ test "relabel target k8s pod scenario" {
 }
 
 test "relabel metric batch all families and empty fast path" {
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
 
     // Gauge 1: kept, renamed, high-card label dropped, job/instance relabeled
     let g1_hdr: bs_core.RowHeaderIds = rl_test_push_hdr(
@@ -500,7 +500,7 @@ test "relabel metric batch all families and empty fast path" {
     batch.exemplars_count = 4u64
 
     // Empty rules fast path preserves exact batch & counts
-    let (fast_batch, fast_count): (bs_core.MetricBatch, u64) = relabel_metric_batch(
+    let (fast_batch, fast_count): (bs_core.TypedMetricBatch, u64) = relabel_metric_batch(
         move batch,
         CompiledRelabelSet.empty(),
     )
@@ -543,7 +543,7 @@ test "relabel metric batch all families and empty fast path" {
         },
     ]) catch { ConfigError { .. } => { assert false; CompiledRelabelSet.empty() } }
 
-    let (out, post_count): (bs_core.MetricBatch, u64) = relabel_metric_batch(move fast_batch, rules)
+    let (out, post_count): (bs_core.TypedMetricBatch, u64) = relabel_metric_batch(move fast_batch, rules)
     assert post_count == 5u64
     assert out.gauges.common.rows == 1u64
     assert out.sums.common.rows == 1u64

@@ -45,7 +45,7 @@ priv fn tp_test_ctx_untyped(
 }
 
 priv fn tp_test_find_attr(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
     key: str,
@@ -62,7 +62,7 @@ priv fn tp_test_find_attr(
 }
 
 priv fn tp_test_find_res_attr(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
     key: str,
@@ -78,7 +78,7 @@ priv fn tp_test_find_res_attr(
     .None
 }
 
-priv fn tp_test_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
+priv fn tp_test_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
     let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bucket_offsets[row - 1u64].to_u64() }
     let end: u64 = batch.histograms.bucket_offsets[row].to_u64()
     let out: Vec<u64> = []
@@ -90,7 +90,7 @@ priv fn tp_test_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
     out
 }
 
-priv fn tp_test_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
+priv fn tp_test_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
     let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bounds_offsets[row - 1u64].to_u64() }
     let end: u64 = batch.histograms.bounds_offsets[row].to_u64()
     let out: Vec<f64> = []
@@ -102,7 +102,7 @@ priv fn tp_test_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
     out
 }
 
-priv fn tp_test_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+priv fn tp_test_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
     let start: u64 = if row == 0u64 { 0u64 } else { batch.summaries.quantile_offsets[row - 1u64].to_u64() }
     let end: u64 = batch.summaries.quantile_offsets[row].to_u64()
     let qs: Vec<f64> = []
@@ -116,7 +116,7 @@ priv fn tp_test_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<
     (qs, vs)
 }
 
-priv fn tp_test_find_gauge_row(batch: bs_core.MetricBatch, metric_name: str) -> Option<u64> {
+priv fn tp_test_find_gauge_row(batch: bs_core.TypedMetricBatch, metric_name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < batch.gauges.common.rows {
         if batch.strings.get_str(batch.gauges.common.metric_name_ids[i]) == metric_name {
@@ -133,7 +133,7 @@ priv fn tp_test_assert_fails(
     format: ExpositionFormat,
     expected: ScrapeErrorKind,
 ) {
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
     let res: Result<ScrapeStats, ScrapeError> = try parse_exposition_typed(payload, ctx, format, mut batch, mut scratch, mut state)
@@ -143,7 +143,7 @@ priv fn tp_test_assert_fails(
     }
 }
 
-priv fn tp_test_assert_batches_equal(a: bs_core.MetricBatch, b: bs_core.MetricBatch) {
+priv fn tp_test_assert_batches_equal(a: bs_core.TypedMetricBatch, b: bs_core.TypedMetricBatch) {
     assert a.gauges.common.rows == b.gauges.common.rows
     assert a.sums.common.rows == b.sums.common.rows
     assert a.histograms.common.rows == b.histograms.common.rows
@@ -246,7 +246,7 @@ test "parser_typed OpenMetrics 1.0 full fixture with exemplars, UNIT, _created, 
         0u64,
         DEFAULT_MAX_EXPANDED_BYTES,
     )
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
 
@@ -354,12 +354,12 @@ test "parser_typed 1-byte chunked streaming parity for OpenMetrics and Prometheu
     let ctx: ParseTargetContext = tp_test_ctx("app", "127.0.0.1:8080", [], 5_000_000_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
 
     // OpenMetrics single vs 1-byte
-    let om_single: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let om_single: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let om_s1: ScrapeScratch = ScrapeScratch.new()
     let om_st1: TargetScrapeState = TargetScrapeState.default()
     let _ = parse_exposition_typed(om_payload, ctx, ExpositionFormat.OpenMetrics, mut om_single, mut om_s1, mut om_st1) catch { _ => { assert false; ScrapeStats.empty() } }
 
-    let om_chunked: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let om_chunked: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let om_s2: ScrapeScratch = ScrapeScratch.new()
     let om_st2: TargetScrapeState = TargetScrapeState.default()
     let om_p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.OpenMetrics)
@@ -373,12 +373,12 @@ test "parser_typed 1-byte chunked streaming parity for OpenMetrics and Prometheu
     tp_test_assert_batches_equal(om_single, om_chunked)
 
     // Prometheus 0.0.4 single vs 1-byte (no trailing newline, CRLF)
-    let pr_single: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let pr_single: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let pr_s1: ScrapeScratch = ScrapeScratch.new()
     let pr_st1: TargetScrapeState = TargetScrapeState.default()
     let _ = parse_exposition_typed(prom_payload, ctx, ExpositionFormat.PrometheusText, mut pr_single, mut pr_s1, mut pr_st1) catch { _ => { assert false; ScrapeStats.empty() } }
 
-    let pr_chunked: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let pr_chunked: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let pr_s2: ScrapeScratch = ScrapeScratch.new()
     let pr_st2: TargetScrapeState = TargetScrapeState.default()
     let pr_p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.PrometheusText)
@@ -409,7 +409,7 @@ test "parser_typed classic histogram sorting, multi-label, and incomplete family
     payload.push("req_dur_count{route=\"/c\"} 2 3000\n")
 
     let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 99_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
     let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -447,7 +447,7 @@ test "parser_typed summary reconstruction sorting and multiple label sets" {
     payload.push("job_sec_count{q=\"a\"} 10\n")
 
     let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 50_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
     let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -474,7 +474,7 @@ test "parser_typed counter reset detection and _created override across consecut
 
     // Scrape 1: val=10 at t1
     let t1: i64 = 1_700_000_010_000_000_000i64
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("api", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st1: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total{code=\"200\"} 10\n# EOF\n",
@@ -489,7 +489,7 @@ test "parser_typed counter reset detection and _created override across consecut
 
     // Scrape 2: val=25 at t2 -> monotonic increase, preserves start=t1
     let t2: i64 = 1_700_000_025_000_000_000i64
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c2: ParseTargetContext = tp_test_ctx("api", "h:1", [], t2, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st2: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total{code=\"200\"} 25\n# EOF\n",
@@ -504,7 +504,7 @@ test "parser_typed counter reset detection and _created override across consecut
 
     // Scrape 3: val=3 at t3 -> counter reset detected, start updated to t3
     let t3: i64 = 1_700_000_040_000_000_000i64
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c3: ParseTargetContext = tp_test_ctx("api", "h:1", [], t3, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st3: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total{code=\"200\"} 3\n# EOF\n",
@@ -519,7 +519,7 @@ test "parser_typed counter reset detection and _created override across consecut
 
     // Scrape 4: explicit _created overrides start_time_ns and triggers reset detection
     let t4: i64 = 1_700_000_055_000_000_000i64
-    let b4: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c4: ParseTargetContext = tp_test_ctx("api", "h:1", [], t4, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st4: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total{code=\"200\"} 5\nreqs_created{code=\"200\"} 1700000050.5\n# EOF\n",
@@ -543,7 +543,7 @@ test "parser_typed staleness semantics on series disappearance and target down t
     p1.push("# TYPE temp gauge\ntemp 10\n")
     p1.push("# TYPE reqs counter\nreqs_total 5\n")
     p1.push("# TYPE lat histogram\nlat_bucket{le=\"1\"} 1\nlat_bucket{le=\"+Inf\"} 2\nlat_sum 1.5\nlat_count 2\n")
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st1.stale_markers == 0u64
@@ -551,7 +551,7 @@ test "parser_typed staleness semantics on series disappearance and target down t
 
     // Scrape 2: temp & lat disappear, only reqs_total remains -> 2 staleness markers emitted
     let t2: i64 = 2_000_000_000i64
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t2, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st2: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total 8\n",
@@ -575,7 +575,7 @@ test "parser_typed staleness semantics on series disappearance and target down t
 
     // Scrape 3: still only reqs_total -> NO repeated staleness markers
     let t3: i64 = 3_000_000_000i64
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t3, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st3: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total 9\n",
@@ -591,7 +591,7 @@ test "parser_typed staleness semantics on series disappearance and target down t
 
     // Target Down transition: emit_stale_all marks remaining active series once and clears state
     let t4: i64 = 4_000_000_000i64
-    let b4: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let down_count: u64 = state.emit_stale_all(t4, mut b4)
     assert down_count == 1u64
     assert state.active_count() == 0u64
@@ -602,13 +602,13 @@ test "parser_typed staleness semantics on series disappearance and target down t
     assert b4.sums.common.time_ns[0u64] == t4
 
     // Second emit_stale_all while still Down emits nothing
-    let b5: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b5: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(5_000_000_000i64, mut b5) == 0u64
 }
 
 test "parser_typed missing metadata defaults to gauge and enforces safety bounds" {
     let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let p: TypedTextParser = TypedTextParser.new(ctx, ExpositionFormat.PrometheusText)
     p.feed("mystery_metric{k=\"v\"} 7.25\n", mut batch, mut scratch) catch { _ => assert false }
@@ -635,7 +635,7 @@ test "parser_typed missing metadata defaults to gauge and enforces safety bounds
         i += 1u64
     }
     bytes.push_byte(10u8)
-    let lb_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let lb_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let lb_scratch: ScrapeScratch = ScrapeScratch.new()
     let lb_state: TargetScrapeState = TargetScrapeState.default()
     let lb_res: Result<ScrapeStats, ScrapeError> = try parse_exposition_typed(
@@ -713,7 +713,7 @@ test "parser_typed exported_ renaming, fingerprint parity, and bounded TargetScr
         0u64,
         DEFAULT_MAX_EXPANDED_BYTES,
     )
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.new(2u64)
     let _ = parse_exposition_typed(
@@ -743,7 +743,7 @@ test "parser_typed H2 honor_labels distinguishes job and instance in fingerprint
     p1.push("# TYPE reqs counter\n")
     p1.push("reqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 100\n")
     p1.push("reqs_total{job=\"svc_b\",instance=\"h:2\",env=\"prod\"} 5\n")
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("default", "d:0", [], t1, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st1: ScrapeStats = parse_exposition_typed(p1, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st1.counter_resets == 0u64
@@ -757,7 +757,7 @@ test "parser_typed H2 honor_labels distinguishes job and instance in fingerprint
     p2.push("# TYPE reqs counter\n")
     p2.push("reqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 110\n")
     p2.push("reqs_total{job=\"svc_b\",instance=\"h:2\",env=\"prod\"} 9\n")
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c2: ParseTargetContext = tp_test_ctx("default", "d:0", [], t2, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st2: ScrapeStats = parse_exposition_typed(p2, c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st2.counter_resets == 0u64
@@ -767,7 +767,7 @@ test "parser_typed H2 honor_labels distinguishes job and instance in fingerprint
 
     // Scrape 3: only svc_a remains -> svc_b emits staleness independently
     let t3: i64 = 3_000_000_000i64
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c3: ParseTargetContext = tp_test_ctx("default", "d:0", [], t3, true, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st3: ScrapeStats = parse_exposition_typed(
         "# TYPE reqs counter\nreqs_total{job=\"svc_a\",instance=\"h:1\",env=\"prod\"} 120\n",
@@ -801,7 +801,7 @@ test "parser_typed M1 parity defaults, bucket dip, and H4 bucket cap & dedup" {
     payload.push("rpc_count 4\n")
 
     let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
     let _ = parse_exposition_typed(payload, ctx, ExpositionFormat.PrometheusText, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -818,7 +818,7 @@ test "parser_typed M1 parity defaults, bucket dip, and H4 bucket cap & dedup" {
     assert batch.summaries.sums[0u64] == 0.0f64
 
     // Stale histogram has empty arrays and min/max == 0.0
-    let b_stale: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b_stale: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(200i64, mut b_stale) == 2u64
     assert b_stale.histograms.common.rows == 1u64
     assert b_stale.histograms.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
@@ -852,7 +852,7 @@ test "parser_typed M2 OpenMetrics gaugehistogram with _gsum and _gcount" {
     payload.push("# EOF\n")
 
     let ctx: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let state: TargetScrapeState = TargetScrapeState.default()
     let stats: ScrapeStats = parse_exposition_typed(payload, ctx, ExpositionFormat.OpenMetrics, mut batch, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -874,23 +874,23 @@ test "parser_typed M3 Up->Down->Up preserves counter start_time_ns and evicts af
     let state: TargetScrapeState = TargetScrapeState.default()
     let scratch: ScrapeScratch = ScrapeScratch.new()
     let t1: i64 = 1_000_000_000i64
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t1, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let _ = parse_exposition_typed("# TYPE reqs counter\nreqs_total 10\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert state.active_count() == 1u64
 
     // Down #1 -> emits staleness once, retains tombstone
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(2_000_000_000i64, mut b2) == 1u64
     assert state.active_count() == 0u64
 
     // Down #2 -> no duplicate marker, tombstone still retained (stale_age == 2)
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(3_000_000_000i64, mut b3) == 0u64
 
     // Target returns Up with higher value -> start_time_ns preserved (ZERO false reset!)
     let t4: i64 = 4_000_000_000i64
-    let b4: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t4, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st4: ScrapeStats = parse_exposition_typed("# TYPE reqs counter\nreqs_total 15\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st4.counter_resets == 0u64
@@ -898,16 +898,16 @@ test "parser_typed M3 Up->Down->Up preserves counter start_time_ns and evicts af
     assert b4.sums.common.start_time_ns[0u64] == t1
 
     // Now stay Down for 3 cycles so stale_age > 2 evicts the tombstone
-    let d1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let d1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(5_000_000_000i64, mut d1) == 1u64 // age = 1
-    let d2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let d2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(6_000_000_000i64, mut d2) == 0u64 // age = 2
-    let d3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let d3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(7_000_000_000i64, mut d3) == 0u64 // age = 3 -> evicted
 
     // Returning after eviction starts fresh with start_time_ns == t8
     let t8: i64 = 8_000_000_000i64
-    let b8: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b8: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c8: ParseTargetContext = tp_test_ctx("svc", "h:1", [], t8, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st8: ScrapeStats = parse_exposition_typed("# TYPE reqs counter\nreqs_total 20\n", c8, ExpositionFormat.PrometheusText, mut b8, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st8.counter_resets == 0u64
@@ -917,21 +917,21 @@ test "parser_typed M3 Up->Down->Up preserves counter start_time_ns and evicts af
 test "parser_typed M4 rearm_last_stale re-emits staleness after dropped batch" {
     let state: TargetScrapeState = TargetScrapeState.default()
     let scratch: ScrapeScratch = ScrapeScratch.new()
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let _ = parse_exposition_typed("# TYPE up gauge\nup 1\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
 
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(200i64, mut b2) == 1u64
     // Simulate downstream enqueue drop -> re-arm
     state.rearm_last_stale()
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(300i64, mut b3) == 1u64
     assert b3.gauges.common.rows == 1u64
     assert b3.gauges.common.flags[0u64] == bs_core.FLAG_NO_RECORDED_VALUE
 
     // Without rearm, next emit_stale_all emits 0
-    let b4: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     assert state.emit_stale_all(400i64, mut b4) == 0u64
 }
 
@@ -951,7 +951,7 @@ test "parser_typed M6 deduplicates family HELP metadata and enforces max_state_b
     payload.push("big_m{id=\"1\"} 1\n")
     payload.push("big_m{id=\"2\"} 2\n")
     payload.push("big_m{id=\"3\"} 3\n")
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 100i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let _ = parse_exposition_typed(payload, c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
 
@@ -967,7 +967,7 @@ test "parser_typed M6 deduplicates family HELP metadata and enforces max_state_b
         p2.push("big_m{id=\"$j\"} $j\n")
         j += 1u64
     }
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 200i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let _ = parse_exposition_typed(p2, c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert state.approx_bytes() <= 3_000u64
@@ -981,7 +981,7 @@ test "parser_typed M7 include_untyped_as_gauge=false skips untyped samples" {
     payload.push("implicit_u 5\n")
 
     let ctx_skip: ParseTargetContext = tp_test_ctx_untyped("svc", "h:1", 100i64, false)
-    let b_skip: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b_skip: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let s_skip: ScrapeScratch = ScrapeScratch.new()
     let st_skip: TargetScrapeState = TargetScrapeState.default()
     let stats_skip: ScrapeStats = parse_exposition_typed(payload, ctx_skip, ExpositionFormat.PrometheusText, mut b_skip, mut s_skip, mut st_skip) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -990,7 +990,7 @@ test "parser_typed M7 include_untyped_as_gauge=false skips untyped samples" {
     assert stats_skip.unsupported_untyped == 2u64
 
     let ctx_inc: ParseTargetContext = tp_test_ctx_untyped("svc", "h:1", 100i64, true)
-    let b_inc: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b_inc: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let s_inc: ScrapeScratch = ScrapeScratch.new()
     let st_inc: TargetScrapeState = TargetScrapeState.default()
     let stats_inc: ScrapeStats = parse_exposition_typed(payload, ctx_inc, ExpositionFormat.PrometheusText, mut b_inc, mut s_inc, mut st_inc) catch { _ => { assert false; ScrapeStats.empty() } }
@@ -1004,28 +1004,28 @@ test "parser_typed L2 summary without _count does not cause false resets" {
     let scratch: ScrapeScratch = ScrapeScratch.new()
 
     // Scrape 1: summary with quantile only (no _count)
-    let b1: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b1: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c1: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 1_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st1: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.0\n", c1, ExpositionFormat.PrometheusText, mut b1, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st1.counter_resets == 0u64
     assert b1.summaries.common.start_time_ns[0u64] == 0i64
 
     // Scrape 2: _count=10 appears -> no reset, start_time_ns initialized to 2_000
-    let b2: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b2: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c2: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 2_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st2: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.0\nlat_count 10\n", c2, ExpositionFormat.PrometheusText, mut b2, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st2.counter_resets == 0u64
     assert b2.summaries.common.start_time_ns[0u64] == 2_000i64
 
     // Scrape 3: _count missing again -> no synthetic 0 reset!
-    let b3: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b3: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c3: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 3_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st3: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.5\n", c3, ExpositionFormat.PrometheusText, mut b3, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st3.counter_resets == 0u64
     assert b3.summaries.common.start_time_ns[0u64] == 0i64
 
     // Scrape 4: _count=12 returns -> still preserves start_time_ns=2_000 with zero false reset!
-    let b4: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let b4: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let c4: ParseTargetContext = tp_test_ctx("svc", "h:1", [], 4_000i64, false, true, 0u64, DEFAULT_MAX_EXPANDED_BYTES)
     let st4: ScrapeStats = parse_exposition_typed("# TYPE lat summary\nlat{quantile=\"0.5\"} 1.5\nlat_count 12\n", c4, ExpositionFormat.PrometheusText, mut b4, mut scratch, mut state) catch { _ => { assert false; ScrapeStats.empty() } }
     assert st4.counter_resets == 0u64

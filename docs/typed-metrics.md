@@ -1,6 +1,6 @@
 # Typed Metrics Ingestion & Mapping
 
-Bloodstream preserves metric types end-to-end across both ingestion paths — native Prometheus / OpenMetrics scraping (`bloodstream-scraper`) and Prometheus Remote Write 2.0 (`bloodstream-prw`) — using a shared columnar batch representation (`bs_core.MetricBatch`) that maps directly to the five OpenTelemetry ClickHouse metric tables.
+Bloodstream preserves metric types end-to-end across both ingestion paths — native Prometheus / OpenMetrics scraping (`bloodstream-scraper`) and Prometheus Remote Write 2.0 (`bloodstream-prw`) — using a shared columnar batch representation (`bs_core.TypedMetricBatch`) that maps directly to the five OpenTelemetry ClickHouse metric tables.
 
 ## ClickHouse 5-Table Mapping & DDL
 

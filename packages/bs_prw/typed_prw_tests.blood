@@ -727,7 +727,7 @@ test "ClassicFamilyAssembler merges split requests, drains on expiry, and bounds
 
     // max_groups = 1, flush_window_ms = 1000
     let asm: ClassicFamilyAssembler = ClassicFamilyAssembler.new(1u64, 1_000u64)
-    let out: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
 
     let t0: u64 = 10_000_000_000u64
     assert asm.ingest(f1, t0, mut out) == 0u64

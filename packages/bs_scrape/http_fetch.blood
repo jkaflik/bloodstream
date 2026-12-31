@@ -799,7 +799,7 @@ pub fn fetch_and_stream_scrape_typed(
 
 /// Emits the four standard Prometheus synthetic scrape metrics (`up`,
 /// `scrape_duration_seconds`, `scrape_samples_scraped`, and
-/// `scrape_samples_post_metric_relabeling`) as gauges into a typed `bs_core.MetricBatch`.
+/// `scrape_samples_post_metric_relabeling`) as gauges into a typed `bs_core.TypedMetricBatch`.
 pub fn emit_synthetic_scrape_metrics_typed(
     target: ScrapeTarget,
     scrape_time_ns: i64,
@@ -807,7 +807,7 @@ pub fn emit_synthetic_scrape_metrics_typed(
     duration_sec: f64,
     samples_scraped: u64,
     samples_emitted: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) {
     let (eff_job, eff_instance): (str, str) =
         resolve_target_identity(target.job_name, target.instance, target.labels.view_of())
@@ -927,7 +927,7 @@ pub fn emit_synthetic_scrape_metrics_typed(
 pub fn emit_synthetic_scrape_stale_typed(
     target: ScrapeTarget,
     stale_time_ns: i64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let (eff_job, eff_instance): (str, str) =
         resolve_target_identity(target.job_name, target.instance, target.labels.view_of())

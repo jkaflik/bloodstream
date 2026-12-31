@@ -296,7 +296,7 @@ priv fn ensure_typed_remap(mut remap: Vec<u32>, pool_len: u64) {
 /// Returns immediately without writing any bytes if the selected table has 0 rows.
 pub fn encode_native_metric_table(
     kind: bs_core.MetricTableKind,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     scope_name: str,
     scope_version: str,
     mut scratch: EncodeScratch,
@@ -562,7 +562,7 @@ priv fn write_row_array_f64(values: [f64], start: u64, end: u64, mut out: std.by
 /// Returns immediately without writing any bytes if the selected table has 0 rows.
 pub fn encode_row_binary_metric_table(
     kind: bs_core.MetricTableKind,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     scope_name: str,
     scope_version: str,
     mut out: std.bytes.Bytes,
@@ -646,7 +646,7 @@ pub fn encode_row_binary_metric_table(
 // Combined encode + compress helper.
 // ---------------------------------------------------------------------------
 
-priv fn estimate_wire_bytes(kind: bs_core.MetricTableKind, batch: bs_core.MetricBatch) -> u64 {
+priv fn estimate_wire_bytes(kind: bs_core.MetricTableKind, batch: bs_core.TypedMetricBatch) -> u64 {
     let base: u64 = match kind {
         bs_core.MetricTableKind.Gauge => std.u64.saturating_mul(batch.gauges.common.rows, 128u64),
         bs_core.MetricTableKind.Sum => std.u64.saturating_mul(batch.sums.common.rows, 144u64),
@@ -672,7 +672,7 @@ priv fn estimate_wire_bytes(kind: bs_core.MetricTableKind, batch: bs_core.Metric
 /// returned compression tag always matches the payload encoding.
 pub fn encode_and_compress_metric_table(
     kind: bs_core.MetricTableKind,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     cfg: ClickHouseConfig,
     mut scratch: EncodeScratch,
 ) -> (Compression, Vec<u8>) {

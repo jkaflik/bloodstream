@@ -1,9 +1,9 @@
 /// Typed multi-table metric batch accumulator and non-blocking ingest submission.
 namespace bs_pipeline
 
-/// Pure, deterministic row/byte/time accumulator for typed `MetricBatch` values.
+/// Pure, deterministic row/byte/time accumulator for typed `TypedMetricBatch` values.
 pub struct MetricBatchAccumulator {
-    pub batch: bs_core.MetricBatch,
+    pub batch: bs_core.TypedMetricBatch,
     priv max_rows: u64,
     priv max_bytes: u64,
     priv flush_ns: u64,
@@ -17,7 +17,7 @@ pub fn MetricBatchAccumulator.new(
     flush_interval_ms: u64,
 ) -> MetricBatchAccumulator {
     MetricBatchAccumulator {
-        batch: bs_core.MetricBatch.new(),
+        batch: bs_core.TypedMetricBatch.new(),
         max_rows,
         max_bytes,
         flush_ns: std.u64.saturating_mul(flush_interval_ms, 1_000_000u64),
@@ -44,7 +44,7 @@ pub fn MetricBatchAccumulator.approx_bytes(a: MetricBatchAccumulator) -> u64 {
 /// either `max_rows` or the expanded byte budget `max_bytes`.
 pub fn MetricBatchAccumulator.would_exceed(
     a: MetricBatchAccumulator,
-    incoming: bs_core.MetricBatch,
+    incoming: bs_core.TypedMetricBatch,
 ) -> bool {
     if a.batch.is_empty() || incoming.is_empty() {
         return false
@@ -61,7 +61,7 @@ pub fn MetricBatchAccumulator.would_exceed(
 /// transitioning from empty to non-empty.
 pub fn MetricBatchAccumulator.push(
     mut a: MetricBatchAccumulator,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     now_ns: u64,
 ) {
     let was_empty: bool = a.batch.is_empty()
@@ -106,16 +106,16 @@ pub fn MetricBatchAccumulator.remaining_wait_ms(
     }
 }
 
-/// Swaps out and freezes the accumulated `MetricBatch`, resetting the accumulator
+/// Swaps out and freezes the accumulated `TypedMetricBatch`, resetting the accumulator
 /// to empty with `first_push_ns = 0u64`.
-pub fn MetricBatchAccumulator.take(mut a: MetricBatchAccumulator) -> bs_core.MetricBatch {
+pub fn MetricBatchAccumulator.take(mut a: MetricBatchAccumulator) -> bs_core.TypedMetricBatch {
     a.first_push_ns = 0u64
-    let ready: bs_core.MetricBatch = std.mem.replace(mut a.batch, bs_core.MetricBatch.new())
+    let ready: bs_core.TypedMetricBatch = std.mem.replace(mut a.batch, bs_core.TypedMetricBatch.new())
     ready.freeze()
     move ready
 }
 
-/// Non-blocking submission of a typed `MetricBatch` into `sink`.
+/// Non-blocking submission of a typed `TypedMetricBatch` into `sink`.
 ///
 /// Uses `std.sync.Sink` (Blood's channel producer handle) and increments the
 /// `queue_size` gauge on enqueue to match `submit_nonblocking`. Empty batches
@@ -123,8 +123,8 @@ pub fn MetricBatchAccumulator.take(mut a: MetricBatchAccumulator) -> bs_core.Met
 /// retryable 503 and `Closed` fails with permanent 503, both recording dropped
 /// rows in `pm`.
 pub fn submit_metric_batch_nonblocking(
-    sink: std.sync.Sink<bs_core.MetricBatch>,
-    move batch: bs_core.MetricBatch,
+    sink: std.sync.Sink<bs_core.TypedMetricBatch>,
+    move batch: bs_core.TypedMetricBatch,
     pm: PipelineMetrics,
 ) -> () fails { bs_core.SinkError } {
     if batch.is_empty() {

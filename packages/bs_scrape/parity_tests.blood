@@ -1,6 +1,6 @@
 /// Cross-protocol parity tests verifying that equivalent Prometheus `0.0.4` text scrapes,
 /// OpenMetrics `1.0` text scrapes, and Prometheus Remote Write `2.0` protobuf payloads
-/// decode into equivalent `bs_core.MetricBatch` rows across all shared fields.
+/// decode into equivalent `bs_core.TypedMetricBatch` rows across all shared fields.
 namespace bs_scrape
 
 const PARITY_TS_MS: i64 = 1_700_000_000_000i64
@@ -69,7 +69,7 @@ priv fn parity_prw_req(symbols: [str], series: [Vec<u8>]) -> Vec<u8> {
 }
 
 priv fn parity_attrs(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
 ) -> Vec<(str, str)> {
@@ -87,7 +87,7 @@ priv fn parity_attrs(
 }
 
 priv fn parity_res_attrs(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
 ) -> Vec<(str, str)> {
@@ -104,7 +104,7 @@ priv fn parity_res_attrs(
     out
 }
 
-priv fn parity_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
+priv fn parity_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
     let (start, end): (u64, u64) = batch.histograms.bucket_range(row)
     let out: Vec<u64> = []
     let i: u64 = start
@@ -115,7 +115,7 @@ priv fn parity_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
     out
 }
 
-priv fn parity_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
+priv fn parity_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
     let (start, end): (u64, u64) = batch.histograms.bounds_range(row)
     let out: Vec<f64> = []
     let i: u64 = start
@@ -126,7 +126,7 @@ priv fn parity_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
     out
 }
 
-priv fn parity_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+priv fn parity_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
     let (start, end): (u64, u64) = batch.summaries.quantile_range(row)
     let qs: Vec<f64> = []
     let vs: Vec<f64> = []
@@ -140,9 +140,9 @@ priv fn parity_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<f
 }
 
 priv fn assert_common_row_eq(
-    ab: bs_core.MetricBatch,
+    ab: bs_core.TypedMetricBatch,
     ac: bs_core.CommonMetricCols,
-    bb: bs_core.MetricBatch,
+    bb: bs_core.TypedMetricBatch,
     bc: bs_core.CommonMetricCols,
     row: u64,
     check_unit: bool,
@@ -165,8 +165,8 @@ priv fn assert_common_row_eq(
 }
 
 priv fn assert_batches_equivalent(
-    a: bs_core.MetricBatch,
-    b: bs_core.MetricBatch,
+    a: bs_core.TypedMetricBatch,
+    b: bs_core.TypedMetricBatch,
     check_unit: bool,
     check_counter_start: bool,
     check_dist_start: bool,
@@ -424,11 +424,11 @@ priv fn build_prw2_parity_wire(include_units: bool) -> Vec<u8> {
     )
 }
 
-test "parity Prometheus 0.0.4, OpenMetrics 1.0, and PRW 2.0 produce equivalent MetricBatch rows" {
+test "parity Prometheus 0.0.4, OpenMetrics 1.0, and PRW 2.0 produce equivalent TypedMetricBatch rows" {
     let ctx: ParseTargetContext = parity_ctx()
     let scratch: ScrapeScratch = ScrapeScratch.new()
 
-    let prom_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let prom_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let prom_state: TargetScrapeState = TargetScrapeState.default()
     let prom_stats: ScrapeStats = parse_exposition_typed(
         build_prom004_parity_payload(),
@@ -441,7 +441,7 @@ test "parity Prometheus 0.0.4, OpenMetrics 1.0, and PRW 2.0 produce equivalent M
     assert prom_stats.samples_emitted == 4u64
 
     scratch.reset()
-    let om_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let om_state: TargetScrapeState = TargetScrapeState.default()
     let om_stats: ScrapeStats = parse_exposition_typed(
         build_om10_parity_payload(false),
@@ -482,7 +482,7 @@ test "parity Prometheus 0.0.4, OpenMetrics 1.0, and PRW 2.0 produce equivalent M
 test "parity OpenMetrics # UNIT matches PRW 2.0 Metadata.unit_ref across all families" {
     let ctx: ParseTargetContext = parity_ctx()
     let scratch: ScrapeScratch = ScrapeScratch.new()
-    let om_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let om_state: TargetScrapeState = TargetScrapeState.default()
     let _ = parse_exposition_typed(
         build_om10_parity_payload(true),
@@ -509,7 +509,7 @@ test "parity untyped Prometheus 0.0.4 scrape matches PRW 2.0 TYPE_UNSPECIFIED ga
     let prom_payload: str = "legacy_custom_metric{kind=\"raw\"} 13.5 1700000000000\n"
     let ctx: ParseTargetContext = parity_ctx()
     let scratch: ScrapeScratch = ScrapeScratch.new()
-    let prom_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let prom_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let prom_state: TargetScrapeState = TargetScrapeState.default()
     let stats: ScrapeStats = parse_exposition_typed(
         prom_payload,
@@ -580,7 +580,7 @@ test "parity M1/M2 edge cases: dip buckets, missing sum, Min/Max=0, gaugehistogr
 
     let ctx: ParseTargetContext = parity_ctx()
     let scratch: ScrapeScratch = ScrapeScratch.new()
-    let om_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let om_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let om_state: TargetScrapeState = TargetScrapeState.default()
     let _ = parse_exposition_typed(
         om_payload,
@@ -681,7 +681,7 @@ test "parity M1/M2 edge cases: dip buckets, missing sum, Min/Max=0, gaugehistogr
     assert prw_res.batch.histograms.aggregation_temporality[1u64] == bs_core.TEMPORALITY_UNSPECIFIED
 
     // Verify StaleNaN + FLAG_NO_RECORDED_VALUE parity on stale histogram emitted by scraper vs PRW
-    let stale_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let stale_n: u64 = om_state.emit_stale_all(PARITY_TS_NS + 15_000_000_000i64, mut stale_batch)
     assert stale_n == 2u64
     assert stale_batch.histograms.common.rows == 2u64

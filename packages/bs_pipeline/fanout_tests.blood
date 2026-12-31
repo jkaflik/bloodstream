@@ -2,7 +2,7 @@
 namespace bs_pipeline
 
 priv fn fanout_make_header(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     metric_name: str,
     service_name: str,
     time_ns: i64,
@@ -24,9 +24,9 @@ priv fn fanout_make_header(
     }
 }
 
-/// Builds a 3-row typed `MetricBatch` (1 gauge + 1 sum + 1 histogram).
-priv fn fanout_three_row_batch(seq: u64) -> bs_core.MetricBatch {
-    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+/// Builds a 3-row typed `TypedMetricBatch` (1 gauge + 1 sum + 1 histogram).
+priv fn fanout_three_row_batch(seq: u64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let ts: i64 = (seq * 1_000_000i64.to_u64()).to_i64()
     let ak_id: u32 = b.strings.intern("env")
     let av_id: u32 = b.strings.intern("test")
@@ -73,7 +73,7 @@ priv fn fanout_close_dests(move dests: Vec<DestSink>) {
 }
 
 test "fanout single-destination zero-clone fast path handles empty, open, full, and closed" {
-    let ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(1u64)
+    let ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(1u64)
     let dest: DestSink = DestSink {
         name: "clickhouse",
         sink: ch.sink(),
@@ -98,7 +98,7 @@ test "fanout single-destination zero-clone fast path handles empty, open, full, 
     // Empty batch is a no-op.
     let empty_batch_res: FanOutResult = fanout_metric_batch(
         dests.view_of(),
-        move bs_core.MetricBatch.new(),
+        move bs_core.TypedMetricBatch.new(),
         pm,
     )
     assert empty_batch_res == FanOutResult { delivered_dests: 0u64, dropped_dests: 0u64, rows: 0u64 }
@@ -138,7 +138,7 @@ test "fanout single-destination zero-clone fast path handles empty, open, full, 
 
     fanout_close_dests(move shared_dests)
     fanout_close_dests(move dests)
-    let drained: Vec<bs_core.MetricBatch> = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch)
+    let drained: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch)
     assert drained.len() == 1u64
     assert drained[0u64].total_rows() == 3u64
     assert drained[0u64].gauges.values[0u64] == 1.0f64
@@ -148,8 +148,8 @@ test "fanout single-destination zero-clone fast path handles empty, open, full, 
 }
 
 test "fanout isolates slow stalled destination during sustained outage" {
-    let ch_a: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
-    let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
     let dests: Vec<DestSink> = []
     dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
     dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
@@ -196,8 +196,8 @@ test "fanout isolates slow stalled destination during sustained outage" {
     assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
 
     fanout_close_dests(move dests)
-    let drained_a: Vec<bs_core.MetricBatch> = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_a)
-    let drained_b: Vec<bs_core.MetricBatch> = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_b)
+    let drained_a: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let drained_b: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
     assert drained_a.len() == 2u64
     assert drained_a[0u64].total_rows() + drained_a[1u64].total_rows() == 6u64
     assert drained_a[0u64].gauges.values[0u64] == 0.0f64
@@ -207,8 +207,8 @@ test "fanout isolates slow stalled destination during sustained outage" {
 }
 
 test "fanout recovers cleanly after draining stalled destination" {
-    let ch_a: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
-    let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
     let dests: Vec<DestSink> = []
     dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
     dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
@@ -229,12 +229,12 @@ test "fanout recovers cleanly after draining stalled destination" {
     assert mid_prom.contains("bloodstream_dest_dropped_samples_total{sink=\"clickhouse\"} 12")
 
     // Drain Dest A's 2 buffered batches to simulate recovery.
-    let d0: Result<bs_core.MetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
+    let d0: Result<bs_core.TypedMetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
     match move d0 {
         .Ok(b) => assert b.gauges.values[0u64] == 0.0f64,
         .Err(_) => assert false,
     }
-    let d1: Result<bs_core.MetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
+    let d1: Result<bs_core.TypedMetricBatch, std.sync.TryRecvError> = ch_a.try_recv()
     match move d1 {
         .Ok(b) => assert b.gauges.values[0u64] == 1.0f64,
         .Err(_) => assert false,
@@ -274,14 +274,14 @@ test "fanout recovers cleanly after draining stalled destination" {
     assert !final_prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
 
     fanout_close_dests(move dests)
-    let _ = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_a)
-    let _ = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_b)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
     pm.close()
 }
 
 test "fanout isolates closed destination without stalling healthy destination" {
-    let ch_a: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
-    let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(2u64)
+    let ch_a: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(2u64)
     let dests: Vec<DestSink> = []
     dests.push(move DestSink { name: "clickhouse", sink: ch_a.sink() })
     dests.push(move DestSink { name: "remote_write_0", sink: ch_b.sink() })
@@ -321,7 +321,7 @@ test "fanout isolates closed destination without stalling healthy destination" {
     assert !prom.contains("bloodstream_dest_dropped_samples_total{sink=\"remote_write_0\"}")
 
     fanout_close_dests(move dests)
-    let _ = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_a)
-    let _ = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch_b)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_a)
+    let _ = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch_b)
     pm.close()
 }

@@ -721,8 +721,8 @@ priv fn ep_encode_summaries(
     }
 }
 
-/// Encodes a typed `bs_core.MetricBatch` into an uncompressed `io.prometheus.write.v2.Request` protobuf.
-pub fn encode_protobuf_v2(batch: bs_core.MetricBatch) -> (Vec<u8>, PrwEncodeStats) {
+/// Encodes a typed `bs_core.TypedMetricBatch` into an uncompressed `io.prometheus.write.v2.Request` protobuf.
+pub fn encode_protobuf_v2(batch: bs_core.TypedMetricBatch) -> (Vec<u8>, PrwEncodeStats) {
     if batch.is_empty() {
         let zero = PrwEncodeStats {
             series: 0u64
@@ -756,8 +756,8 @@ pub fn encode_protobuf_v2(batch: bs_core.MetricBatch) -> (Vec<u8>, PrwEncodeStat
     (wire, st.stats)
 }
 
-/// Encodes a typed `bs_core.MetricBatch` into a Snappy-compressed PRW 2.0 payload.
-pub fn encode_snappy_v2(batch: bs_core.MetricBatch) -> (Vec<u8>, PrwEncodeStats) {
+/// Encodes a typed `bs_core.TypedMetricBatch` into a Snappy-compressed PRW 2.0 payload.
+pub fn encode_snappy_v2(batch: bs_core.TypedMetricBatch) -> (Vec<u8>, PrwEncodeStats) {
     let (wire, stats): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(batch)
     if wire.is_empty() {
         return ([], stats)

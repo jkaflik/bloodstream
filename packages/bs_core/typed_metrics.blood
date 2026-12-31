@@ -1,4 +1,4 @@
-/// Shared typed columnar metric batch (`MetricBatch`) across all 5 OTel metric families
+/// Shared typed columnar metric batch (`TypedMetricBatch`) across all 5 OTel metric families
 /// (`gauge`, `sum`, `histogram`, `exponential_histogram`, `summary`) sharing one `StringPool`.
 namespace bs_core
 
@@ -467,7 +467,7 @@ pub fn SummaryRows.approx_bytes(s: SummaryRows) -> u64 {
 
 /// Unified typed columnar batch produced by both `bs_scrape` and `bs_prw`.
 /// All 5 metric families share one deduplicated `StringPool`.
-pub struct MetricBatch {
+pub struct TypedMetricBatch {
     pub strings: StringPool
     pub gauges: GaugeRows
     pub sums: SumRows
@@ -480,8 +480,8 @@ pub struct MetricBatch {
     pub exemplars_count: u64
 }
 
-pub fn MetricBatch.new() -> MetricBatch {
-    MetricBatch {
+pub fn TypedMetricBatch.new() -> TypedMetricBatch {
+    TypedMetricBatch {
         strings: StringPool.new()
         gauges: GaugeRows.new()
         sums: SumRows.new()
@@ -495,7 +495,7 @@ pub fn MetricBatch.new() -> MetricBatch {
     }
 }
 
-pub fn MetricBatch.total_rows(b: MetricBatch) -> u64 {
+pub fn TypedMetricBatch.total_rows(b: TypedMetricBatch) -> u64 {
     b.gauges.common.rows
         + b.sums.common.rows
         + b.histograms.common.rows
@@ -503,7 +503,7 @@ pub fn MetricBatch.total_rows(b: MetricBatch) -> u64 {
         + b.summaries.common.rows
 }
 
-pub fn MetricBatch.table_rows(b: MetricBatch, kind: MetricTableKind) -> u64 {
+pub fn TypedMetricBatch.table_rows(b: TypedMetricBatch, kind: MetricTableKind) -> u64 {
     match kind {
         MetricTableKind.Gauge => b.gauges.common.rows,
         MetricTableKind.Sum => b.sums.common.rows,
@@ -513,15 +513,15 @@ pub fn MetricBatch.table_rows(b: MetricBatch, kind: MetricTableKind) -> u64 {
     }
 }
 
-pub fn MetricBatch.is_empty(b: MetricBatch) -> bool {
+pub fn TypedMetricBatch.is_empty(b: TypedMetricBatch) -> bool {
     b.total_rows() == 0u64
 }
 
-pub fn MetricBatch.freeze(mut b: MetricBatch) {
+pub fn TypedMetricBatch.freeze(mut b: TypedMetricBatch) {
     b.strings.freeze()
 }
 
-pub fn MetricBatch.clear(mut b: MetricBatch) {
+pub fn TypedMetricBatch.clear(mut b: TypedMetricBatch) {
     b.strings.clear()
     b.gauges.clear()
     b.sums.clear()
@@ -534,7 +534,7 @@ pub fn MetricBatch.clear(mut b: MetricBatch) {
     b.exemplars_count = 0u64
 }
 
-pub fn MetricBatch.approx_bytes(b: MetricBatch) -> u64 {
+pub fn TypedMetricBatch.approx_bytes(b: TypedMetricBatch) -> u64 {
     let total: u64 = std.u64.saturating_add(
         b.strings.bytes.len(),
         std.u64.saturating_mul(b.strings.offsets.len(), 4u64),
@@ -548,13 +548,13 @@ pub fn MetricBatch.approx_bytes(b: MetricBatch) -> u64 {
 }
 
 /// Estimated wire-expanded byte footprint including repeated non-LC string values.
-pub fn MetricBatch.expanded_bytes(b: MetricBatch) -> u64 {
+pub fn TypedMetricBatch.expanded_bytes(b: TypedMetricBatch) -> u64 {
     std.u64.saturating_add(b.approx_bytes(), b.expanded_str_bytes)
 }
 
 /// Pushes one gauge row using pre-interned string IDs from `b.strings`.
-pub fn MetricBatch.push_gauge_ids(
-    mut b: MetricBatch,
+pub fn TypedMetricBatch.push_gauge_ids(
+    mut b: TypedMetricBatch,
     hdr: RowHeaderIds,
     value: f64,
     attr_key_ids: [u32],
@@ -569,8 +569,8 @@ pub fn MetricBatch.push_gauge_ids(
 }
 
 /// Pushes one sum/counter row using pre-interned string IDs from `b.strings`.
-pub fn MetricBatch.push_sum_ids(
-    mut b: MetricBatch,
+pub fn TypedMetricBatch.push_sum_ids(
+    mut b: TypedMetricBatch,
     hdr: RowHeaderIds,
     value: f64,
     aggregation_temporality: i32,
@@ -589,8 +589,8 @@ pub fn MetricBatch.push_sum_ids(
 }
 
 /// Pushes one classic explicit-bucket histogram row using pre-interned string IDs.
-pub fn MetricBatch.push_histogram_ids(
-    mut b: MetricBatch,
+pub fn TypedMetricBatch.push_histogram_ids(
+    mut b: TypedMetricBatch,
     hdr: RowHeaderIds,
     count: u64,
     sum: f64,
@@ -631,8 +631,8 @@ pub fn MetricBatch.push_histogram_ids(
 }
 
 /// Pushes one exponential/native histogram row using pre-interned string IDs.
-pub fn MetricBatch.push_exp_histogram_ids(
-    mut b: MetricBatch,
+pub fn TypedMetricBatch.push_exp_histogram_ids(
+    mut b: TypedMetricBatch,
     hdr: RowHeaderIds,
     count: u64,
     sum: f64,
@@ -682,8 +682,8 @@ pub fn MetricBatch.push_exp_histogram_ids(
 }
 
 /// Pushes one summary row using pre-interned string IDs.
-pub fn MetricBatch.push_summary_ids(
-    mut b: MetricBatch,
+pub fn TypedMetricBatch.push_summary_ids(
+    mut b: TypedMetricBatch,
     hdr: RowHeaderIds,
     count: u64,
     sum: f64,
@@ -712,7 +712,7 @@ pub fn MetricBatch.push_summary_ids(
 
 /// Appends all 5 metric tables from `src` into `dst`, remapping `src.strings` once (or bulk-copying
 /// with identity IDs when `dst` is empty).
-pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
+pub fn TypedMetricBatch.append_from(mut dst: TypedMetricBatch, src: TypedMetricBatch) {
     if src.is_empty() {
         dst.incompatible_native_histograms += src.incompatible_native_histograms
         dst.incomplete_families += src.incomplete_families
@@ -854,15 +854,15 @@ pub fn MetricBatch.append_from(mut dst: MetricBatch, src: MetricBatch) {
 }
 
 /// Returns an owned deep clone of `b` for multi-destination fan-out.
-pub fn MetricBatch.clone_batch(b: MetricBatch) -> MetricBatch {
-    let dst: MetricBatch = MetricBatch.new()
+pub fn TypedMetricBatch.clone_batch(b: TypedMetricBatch) -> TypedMetricBatch {
+    let dst: TypedMetricBatch = TypedMetricBatch.new()
     dst.append_from(b)
     dst
 }
 
-/// Converts a legacy gauge-only `SampleBatch` into a `MetricBatch` (populating `gauges`).
-pub fn MetricBatch.from_sample_batch(src: SampleBatch) -> MetricBatch {
-    let out: MetricBatch = MetricBatch.new()
+/// Converts a legacy gauge-only `SampleBatch` into a `TypedMetricBatch` (populating `gauges`).
+pub fn TypedMetricBatch.from_sample_batch(src: SampleBatch) -> TypedMetricBatch {
+    let out: TypedMetricBatch = TypedMetricBatch.new()
     if src.rows == 0u64 { return out }
     out.strings.bytes.clear()
     out.strings.bytes.push_bytes(src.strings.bytes.view_of())

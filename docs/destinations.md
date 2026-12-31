@@ -1,6 +1,6 @@
 # Multiple Destinations, Remote Write 2.0 Export & Fan-Out
 
-`bloodstream-scraper` supports writing typed metrics (`bs_core.MetricBatch`) to:
+`bloodstream-scraper` supports writing typed metrics (`bs_core.TypedMetricBatch`) to:
 - **ClickHouse only** (`global.sink: clickhouse`, default)
 - **Prometheus Remote Write 2.0 only** (`global.sink: none` + one or more `remote_write` entries)
 - **Simultaneous fan-out** (`global.sink: clickhouse` + one or more `remote_write` entries)
@@ -21,7 +21,7 @@ When a scrape (or target-removal staleness batch) completes, `bs_pipeline.fanout
 
 ## Prometheus Remote Write 2.0 Exporter
 
-Each `remote_write` destination encodes `bs_core.MetricBatch` into official Snappy-compressed `io.prometheus.write.v2.Request` protobuf payloads:
+Each `remote_write` destination encodes `bs_core.TypedMetricBatch` into official Snappy-compressed `io.prometheus.write.v2.Request` protobuf payloads:
 - Headers:
   - `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request`
   - `Content-Encoding: snappy`

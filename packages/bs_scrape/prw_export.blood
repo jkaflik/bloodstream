@@ -519,7 +519,7 @@ pub fn PreparedRemoteWrite.send_compressed(
 /// destination's configured timeout and retry policy.
 pub fn PreparedRemoteWrite.send_batch(
     p: PreparedRemoteWrite,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
 ) -> RemoteWriteOutcome needs { http.Client, std.sys.Fs, std.sys.Clock } fails { bs_core.SinkError } {
     let rows: u64 = batch.total_rows()
     if rows == 0u64 {

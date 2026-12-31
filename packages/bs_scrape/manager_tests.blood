@@ -77,7 +77,7 @@ priv fn mgrt_find_status_by_instance(statuses: Vec<TargetStatus>, inst: str) -> 
 }
 
 priv fn mgrt_has_stale_gauge(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     name: str,
     inst: str,
     expected_ts: i64,
@@ -187,7 +187,7 @@ test "manager basic lifecycle schedules deterministically, records health, and r
         unsupported_summary: 2u64
         ..ScrapeStats.empty()
     }
-    let stale0: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+    let stale0: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
         d0.target_id,
         move d0.state,
         true,
@@ -199,7 +199,7 @@ test "manager basic lifecycle schedules deterministically, records health, and r
     assert stale0 is .None
     assert mgr.in_flight_count() == 1u64
 
-    let stale1: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+    let stale1: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
         d1.target_id,
         move d1.state,
         false,
@@ -657,7 +657,7 @@ test "manager emits staleness on complete_scrape when target is removed while in
 
         std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000i64 })
         let stale_wall: i64 = std.sys.Clock.wall().ns
-        let stale_opt: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+        let stale_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
             disp.target_id,
             move disp.state,
             outcome.up,
@@ -688,7 +688,7 @@ test "manager emits staleness on complete_scrape when target is removed while in
         }
 
         // Duplicate completion for cleaned-up target_id is a safe no-op.
-        let dup_opt: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+        let dup_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
             disp.target_id,
             TargetScrapeState.new(100u64),
             true,
@@ -779,7 +779,7 @@ test "manager re-adding target while pending_removal revives same target_id with
             instance: "pod-a:9100"
         },
     )
-    let a_done: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+    let a_done: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
         disp_a_old.target_id,
         move disp_a_old.state,
         true,
@@ -866,7 +866,7 @@ test "manager H4 enforces strictly monotonic staleness timestamps greater than l
     let disp_b2: DispatchedScrape = mgrt_take_dispatched(mut d2, pod_b.url)?
     let rm_b: ReconcileResult = mgr.reconcile_job_targets(0u64, "pods", [], 0u64, t_due2, 4_800i64)
     assert rm_b.pending_removed == 1u64
-    let stale_b_opt: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+    let stale_b_opt: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
         disp_b2.target_id,
         move disp_b2.state,
         true,
@@ -913,7 +913,7 @@ test "manager H6 does not emit synthetic stale markers on failed scrape or never
     let t_due: u64 = 5_000u64 * 1_000_000u64
     let d1: Vec<DispatchedScrape> = mgr.dispatch_due(t_due)
     let disp: DispatchedScrape = mgrt_take_dispatched(mut d1, pod_fail.url)?
-    let fail_res: Option<bs_core.MetricBatch> = mgr.complete_scrape(
+    let fail_res: Option<bs_core.TypedMetricBatch> = mgr.complete_scrape(
         disp.target_id,
         move disp.state,
         false,
@@ -1028,14 +1028,14 @@ test "manager H5 bounds stale retry queue at 64 batches in FIFO order" {
 
     let i: u64 = 0u64
     while i < 64u64 {
-        let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
         let ok: bool = mgr.enqueue_stale_retry(move b)
         assert ok
         i += 1u64
     }
     assert mgr.pending_stale_count() == 64u64
     // 65th batch must be rejected.
-    assert !mgr.enqueue_stale_retry(bs_core.MetricBatch.new())
+    assert !mgr.enqueue_stale_retry(bs_core.TypedMetricBatch.new())
     assert mgr.pending_stale_count() == 64u64
 
     let popped: u64 = 0u64

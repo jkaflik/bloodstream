@@ -318,11 +318,11 @@ priv fn f64s_eq(got: Vec<f64>, want: [f64]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Fixture: MetricBatch populated with all 5 metric families.
+// Fixture: TypedMetricBatch populated with all 5 metric families.
 // ---------------------------------------------------------------------------
 
 priv fn intern_hdr(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     metric: str,
     service: str,
     instance: str,
@@ -344,8 +344,8 @@ priv fn intern_hdr(
     }
 }
 
-priv fn make_all_families_batch() -> bs_core.MetricBatch {
-    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+priv fn make_all_families_batch() -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let k_env: u32 = b.strings.intern("env")
     let v_prod: u32 = b.strings.intern("prod")
     let k_host: u32 = b.strings.intern("host")
@@ -541,7 +541,7 @@ test "build_typed_insert_url emits exact table names and column lists for all 5 
 // ---------------------------------------------------------------------------
 
 test "encode_native_metric_table encodes all 5 tables accurately with offsets, arrays, Bool, Int32, StaleNaN" {
-    let batch: bs_core.MetricBatch = make_all_families_batch()
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
     let sc: EncodeScratch = EncodeScratch.new()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
 
@@ -748,7 +748,7 @@ test "encode_native_metric_table encodes all 5 tables accurately with offsets, a
 }
 
 test "zero-row typed metric tables emit zero bytes and empty payload" {
-    let empty: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let empty: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let sc: EncodeScratch = EncodeScratch.new()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let cfg: ClickHouseConfig = ClickHouseConfig.default()
@@ -775,7 +775,7 @@ test "zero-row typed metric tables emit zero bytes and empty payload" {
 // ---------------------------------------------------------------------------
 
 test "encode_row_binary_metric_table encodes all 5 tables accurately including empty and multi-element arrays" {
-    let batch: bs_core.MetricBatch = make_all_families_batch()
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
 
     // --- Gauge ---
@@ -940,7 +940,7 @@ test "PreparedTypedInserts.new validates database and table names" {
 }
 
 test "PreparedTypedInserts.send routes all 5 MetricTableKind payloads to exact ClickHouse table URLs" {
-    let batch: bs_core.MetricBatch = make_all_families_batch()
+    let batch: bs_core.TypedMetricBatch = make_all_families_batch()
     let sc: EncodeScratch = EncodeScratch.new()
     let cfg: ClickHouseConfig = ClickHouseConfig {
         url: "http://localhost:8123"

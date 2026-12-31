@@ -1,4 +1,4 @@
-/// Streaming typed Prometheus `0.0.4` and OpenMetrics `1.0` exposition parser into `bs_core.MetricBatch`.
+/// Streaming typed Prometheus `0.0.4` and OpenMetrics `1.0` exposition parser into `bs_core.TypedMetricBatch`.
 namespace bs_scrape
 
 const TP_NANOS_PER_MILLI: i64 = 1_000_000i64
@@ -128,7 +128,7 @@ priv struct TpSummaryEntry {
 /// Accepts arbitrary byte chunk boundaries via `feed()`, buffers family points so
 /// out-of-order `_created`, `_bucket`, `_sum`, `_count`, and `quantile` series are
 /// reconstructed deterministically in `finish()`, updates `TargetScrapeState` atomically
-/// only when parsing succeeds, and emits typed rows into `bs_core.MetricBatch`.
+/// only when parsing succeeds, and emits typed rows into `bs_core.TypedMetricBatch`.
 pub struct TypedTextParser {
     priv ctx: ParseTargetContext
     priv format: ExpositionFormat
@@ -200,7 +200,7 @@ pub fn TypedTextParser.current_stats(p: TypedTextParser) -> ScrapeStats {
 pub fn TypedTextParser.feed(
     mut p: TypedTextParser,
     chunk: [u8],
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     if !p.labels_init {
@@ -252,7 +252,7 @@ pub fn TypedTextParser.feed(
 /// resets and staleness, emits markers for unseen series, and returns final stats.
 pub fn TypedTextParser.finish(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
     mut state: TargetScrapeState,
 ) -> ScrapeStats fails { ScrapeError } {
@@ -261,7 +261,7 @@ pub fn TypedTextParser.finish(
 
 priv fn TypedTextParser.tp_finish_internal(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
     mut state: TargetScrapeState,
     use_state: bool,
@@ -327,7 +327,7 @@ priv fn TypedTextParser.tp_finish_internal(
 /// Convenience wrapper for one-off/stateless parsing using a fresh temporary `TargetScrapeState`.
 pub fn TypedTextParser.finish_stateless(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) -> ScrapeStats fails { ScrapeError } {
     let temp_state: TargetScrapeState = TargetScrapeState.new(DEFAULT_SAMPLE_LIMIT)
@@ -341,7 +341,7 @@ pub fn TypedTextParser.finish_stateless(
 /// so rows without an explicit `_created` timestamp carry `start_time_ns == 0`.
 pub fn TypedTextParser.finish_for_relabel(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) -> ScrapeStats fails { ScrapeError } {
     let unused_state: TargetScrapeState = TargetScrapeState.with_limits(0u64, 0u64)
@@ -354,7 +354,7 @@ pub fn parse_exposition_typed(
     data: [u8],
     ctx: ParseTargetContext,
     format: ExpositionFormat,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
     mut state: TargetScrapeState,
 ) -> ScrapeStats fails { ScrapeError } {
@@ -389,7 +389,7 @@ priv fn tp_body_too_large_err(msg: str) -> ScrapeError {
 
 priv fn TypedTextParser.tp_init_labels(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) {
     scratch.line_buf.clear()
@@ -470,7 +470,7 @@ priv fn tp_has_key_id(keys: [u32], needle: u32) -> bool {
     tp_find_key_id(keys, needle) is .Some(_)
 }
 
-priv fn tp_has_key_bytes(batch: bs_core.MetricBatch, keys: [u32], needle: [u8]) -> bool {
+priv fn tp_has_key_bytes(batch: bs_core.TypedMetricBatch, keys: [u32], needle: [u8]) -> bool {
     let i: u64 = 0u64
     let n: u64 = keys.len
     while i < n {
@@ -918,7 +918,7 @@ priv fn tp_prom_count_to_u64(v: f64) -> u64 fails { ScrapeError } {
 priv fn TypedTextParser.tp_process_line(
     mut p: TypedTextParser,
     line: [u8],
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     if tp_is_blank_line(line) {
@@ -942,7 +942,7 @@ priv fn TypedTextParser.tp_process_comment_line(
     mut p: TypedTextParser,
     line: [u8],
     start: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     let pos: u64 = tp_skip_ws(line, start)
@@ -973,7 +973,7 @@ priv fn TypedTextParser.tp_process_help_line(
     mut p: TypedTextParser,
     line: [u8],
     start: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     let pos: u64 = tp_skip_ws(line, start)
@@ -1082,7 +1082,7 @@ priv fn TypedTextParser.tp_process_unit_line(
     mut p: TypedTextParser,
     line: [u8],
     start: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) fails { ScrapeError } {
     let pos: u64 = tp_skip_ws(line, start)
     if pos >= line.len {
@@ -1253,7 +1253,7 @@ priv fn TypedTextParser.tp_parse_exemplar(
     mut p: TypedTextParser,
     line: [u8],
     start: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     let pos: u64 = tp_skip_ws(line, start)
@@ -1328,7 +1328,7 @@ priv fn TypedTextParser.tp_process_sample_line(
     mut p: TypedTextParser,
     line: [u8],
     start: u64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) fails { ScrapeError } {
     let name_end: u64 = tp_scan_metric_name_end(line, start)
@@ -1645,7 +1645,7 @@ priv fn TypedTextParser.tp_process_sample_line(
 
 priv fn TypedTextParser.tp_build_canonical_labels(
     mut p: TypedTextParser,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut scratch: ScrapeScratch,
 ) -> (u32, u32) {
     let eff_job_id: u32 = p.default_job_id
@@ -2303,7 +2303,7 @@ priv fn tp_sort_quantiles(mut quantiles: Vec<f64>, mut vals: Vec<f64>) {
 }
 
 priv fn tp_calc_row_str_bytes(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     metric_name_id: u32,
     eff_job_id: u32,
     eff_instance_id: u32,
@@ -2395,7 +2395,7 @@ priv fn tp_build_meta(
 
 priv fn TypedTextParser.tp_check_expanded_bytes_budget(
     p: TypedTextParser,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
 ) fails { ScrapeError } {
     if p.ctx.max_expanded_bytes == 0u64 {
         return
@@ -2496,7 +2496,7 @@ priv fn TypedTextParser.tp_check_expanded_bytes_budget(
 priv fn TypedTextParser.tp_emit_gauge(
     mut p: TypedTextParser,
     g: TpScalarRow,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut state: TargetScrapeState,
     use_state: bool,
 ) fails { ScrapeError } {
@@ -2574,7 +2574,7 @@ priv fn TypedTextParser.tp_emit_gauge(
 priv fn TypedTextParser.tp_emit_counter(
     mut p: TypedTextParser,
     c: TpScalarRow,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut state: TargetScrapeState,
     use_state: bool,
 ) fails { ScrapeError } {
@@ -2675,7 +2675,7 @@ priv fn TypedTextParser.tp_emit_counter(
 priv fn TypedTextParser.tp_emit_histogram(
     mut p: TypedTextParser,
     h: TpHistEntry,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut state: TargetScrapeState,
     use_state: bool,
 ) fails { ScrapeError } {
@@ -2847,7 +2847,7 @@ priv fn TypedTextParser.tp_emit_histogram(
 priv fn TypedTextParser.tp_emit_summary(
     mut p: TypedTextParser,
     s: TpSummaryEntry,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     mut state: TargetScrapeState,
     use_state: bool,
 ) fails { ScrapeError } {

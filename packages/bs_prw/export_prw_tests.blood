@@ -59,7 +59,7 @@ priv fn ep_test_find_hist_row(
 }
 
 test "PRW 2.0 export full 5-table round-trip via encode_snappy_v2 and decode_snappy_v2_typed" {
-    let batch = bs_core.MetricBatch.new()
+    let batch = bs_core.TypedMetricBatch.new()
     let ts_ns: i64 = 1_700_000_010_000_000_000i64
     let start_ns: i64 = 1_700_000_001_000_000_000i64
 
@@ -361,7 +361,7 @@ test "PRW 2.0 export full 5-table round-trip via encode_snappy_v2 and decode_sna
 }
 
 test "PRW 2.0 export preserves StaleNaN and FLAG_NO_RECORDED_VALUE on gauge and counter" {
-    let batch = bs_core.MetricBatch.new()
+    let batch = bs_core.TypedMetricBatch.new()
     let ts_ns: i64 = 1_700_000_060_000_000_000i64
 
     let g_hdr = ep_test_hdr(
@@ -416,7 +416,7 @@ test "PRW 2.0 export preserves StaleNaN and FLAG_NO_RECORDED_VALUE on gauge and 
 }
 
 test "PRW 2.0 export handles empty batch and deduplicates sorted symbol table" {
-    let empty = bs_core.MetricBatch.new()
+    let empty = bs_core.TypedMetricBatch.new()
     let (ew, es): (Vec<u8>, PrwEncodeStats) = encode_protobuf_v2(empty)
     assert ew.is_empty()
     assert es.series == 0u64
@@ -430,7 +430,7 @@ test "PRW 2.0 export handles empty batch and deduplicates sorted symbol table" {
     assert ecs.wire_bytes == 0u64
 
     // Build two rows sharing labels/svc/inst and include a duplicate __name__ attr to verify dedup & sorting.
-    let batch = bs_core.MetricBatch.new()
+    let batch = bs_core.TypedMetricBatch.new()
     let ts_ns: i64 = 1_700_000_070_000_000_000i64
     let ak_z: u32 = batch.strings.intern("zone")
     let av_z: u32 = batch.strings.intern("eu-1")

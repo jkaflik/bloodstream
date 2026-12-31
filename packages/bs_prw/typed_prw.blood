@@ -1,9 +1,9 @@
-/// Prometheus Remote Write 2.0 (Snappy + Protobuf) typed decoder into `bs_core.MetricBatch`.
+/// Prometheus Remote Write 2.0 (Snappy + Protobuf) typed decoder into `bs_core.TypedMetricBatch`.
 namespace bs_prw
 
 /// Result returned by typed PRW 2.0 decoding into all five OTel metric family tables.
 pub struct TypedDecodeResult {
-    pub batch: bs_core.MetricBatch
+    pub batch: bs_core.TypedMetricBatch
     pub samples: u64
     pub histograms: u64
     pub exemplars: u64
@@ -134,7 +134,7 @@ pub fn decode_protobuf_v2_typed_with_fragments(
     (move res, move frags)
 }
 
-/// Decompresses a raw Snappy block and decodes the PRW 2.0 protobuf payload into a typed `MetricBatch`.
+/// Decompresses a raw Snappy block and decodes the PRW 2.0 protobuf payload into a typed `TypedMetricBatch`.
 pub fn decode_snappy_v2_typed(compressed: [u8], opts: DecodeOptions) -> TypedDecodeResult fails { DecodeError } {
     let raw = snappy.decompress(compressed, opts.max_uncompressed_bytes) catch {
         e => fail map_snappy_error(e),
@@ -142,7 +142,7 @@ pub fn decode_snappy_v2_typed(compressed: [u8], opts: DecodeOptions) -> TypedDec
     decode_protobuf_v2_typed(raw, opts)?
 }
 
-/// Decodes an uncompressed `io.prometheus.write.v2.Request` protobuf message into a typed `MetricBatch`.
+/// Decodes an uncompressed `io.prometheus.write.v2.Request` protobuf message into a typed `TypedMetricBatch`.
 pub fn decode_protobuf_v2_typed(wire: [u8], opts: DecodeOptions) -> TypedDecodeResult fails { DecodeError } {
     let (res, frags): (TypedDecodeResult, ClassicFragments) = tp_decode_request_guarded(wire, opts)?
     if !frags.is_empty() {
@@ -333,7 +333,7 @@ priv fn tp_reset_assembler_if_empty(mut a: ClassicFamilyAssembler) {
 
 priv fn tp_evict_oldest_if_full(
     mut a: ClassicFamilyAssembler,
-    mut out_batch: bs_core.MetricBatch,
+    mut out_batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let incomplete: u64 = 0u64
     while a.pending_groups() >= a.max_groups && a.order_head < a.order.len() {
@@ -466,7 +466,7 @@ pub fn ClassicFamilyAssembler.ingest(
     mut a: ClassicFamilyAssembler,
     frags: ClassicFragments,
     now_ns: u64,
-    mut out_batch: bs_core.MetricBatch,
+    mut out_batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     if frags.is_empty() {
         return 0u64
@@ -640,7 +640,7 @@ pub fn ClassicFamilyAssembler.ingest(
 pub fn ClassicFamilyAssembler.drain_expired(
     mut a: ClassicFamilyAssembler,
     now_ns: u64,
-    mut out_batch: bs_core.MetricBatch,
+    mut out_batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let incomplete: u64 = 0u64
     let kept: Vec<ClassicOrderEntry> = []
@@ -683,7 +683,7 @@ pub fn ClassicFamilyAssembler.drain_expired(
 /// of incomplete families emitted.
 pub fn ClassicFamilyAssembler.drain_all(
     mut a: ClassicFamilyAssembler,
-    mut out_batch: bs_core.MetricBatch,
+    mut out_batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let incomplete: u64 = 0u64
     let i: u64 = a.order_head
@@ -835,7 +835,7 @@ priv fn tp_check_sample_limit(counters: TpDecodeCounters, opts: DecodeOptions) f
 }
 
 priv fn tp_check_memory(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     extra_cost: u64,
     opts: DecodeOptions,
 ) fails { DecodeError } {
@@ -1244,7 +1244,7 @@ priv fn tp_read_sint64_bounded(
 priv fn tp_emit_hist_group(
     src_strings: bs_core.StringPool,
     mut g: TpHistGroup,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let metric_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.metric_name_id)
     let service_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.service_name_id)
@@ -1388,7 +1388,7 @@ priv fn tp_emit_hist_group(
 priv fn tp_emit_summary_group(
     src_strings: bs_core.StringPool,
     mut g: TpSummaryGroup,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let metric_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.metric_name_id)
     let service_name_id: u32 = tp_copy_str_id(src_strings, mut batch.strings, g.service_name_id)
@@ -1569,7 +1569,7 @@ priv fn tp_decode_native_histogram(
     opts: DecodeOptions,
     mut scratch: TpSeriesScratch,
     mut counters: TpDecodeCounters,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) fails { proto.Error, DecodeError } {
     tp_clear_hist_scratch(mut scratch)
     let hr = ts_r.child(wire, hist_field)?
@@ -1930,7 +1930,7 @@ priv fn tp_decode_request(
         0u32
     }
 
-    let batch = bs_core.MetricBatch.new()
+    let batch = bs_core.TypedMetricBatch.new()
     batch.strings = strings
 
     let syms = TpSymbolMap {
@@ -1995,7 +1995,7 @@ priv fn tp_decode_timeseries(
     mut scratch: TpSeriesScratch,
     mut counters: TpDecodeCounters,
     mut frags: ClassicFragments,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) fails { proto.Error, DecodeError } {
     scratch.labels.clear()
     scratch.attr_key_ids.clear()

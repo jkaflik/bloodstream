@@ -242,8 +242,8 @@ test "load_runtime_config rejects localhost ClickHouse URL when allow_private_ip
     }
 }
 
-priv fn build_multitable_test_batch() -> bs_core.MetricBatch {
-    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+priv fn build_multitable_test_batch() -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let svc_id: u32 = b.strings.intern("api")
     let inst_id: u32 = b.strings.intern("127.0.0.1:9100")
     let desc_id: u32 = b.strings.intern("desc")
@@ -427,13 +427,13 @@ test "run_encoded_batcher emits encoded items for all 5 typed metric tables" {
     }
 
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
-        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
         let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
         let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
 
-        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
         assert batch.total_rows() == 5u64
         let submitted: Result<(), bs_core.SinkError> = try {
             bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
@@ -467,7 +467,7 @@ test "run_encoded_batcher emits encoded items for all 5 typed metric tables" {
 
         ingest_sink.release()
         flush_sink.release()
-        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
         pm.close()
     }
@@ -533,13 +533,13 @@ test "run_encoded_batcher emits empty None-compressed items for noop sink and Sh
     }
 
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
-        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
         let flush_ch: std.sync.Channel<EncodedTypedBatch> = std.sync.Channel.new<EncodedTypedBatch>(8u64)
         let flush_sink: std.sync.Sink<EncodedTypedBatch> = flush_ch.sink()
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
 
-        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
         let submitted: Result<(), bs_core.SinkError> = try {
             bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
         }
@@ -564,7 +564,7 @@ test "run_encoded_batcher emits empty None-compressed items for noop sink and Sh
 
         ingest_sink.release()
         flush_sink.release()
-        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedTypedBatch>(move flush_ch)
         pm.close()
     }
@@ -743,7 +743,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
         let pool: SharedPool = SharedPool.new(move mgr)
         let sm: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
-        let ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+        let ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
         let dests: Vec<bs_pipeline.DestSink> = [
             bs_pipeline.DestSink { name: "noop", sink: ch.sink() },
         ]
@@ -771,7 +771,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
             shard0_json_a = pool.render_targets_json()
         }
         close_dest_sinks(move dests)
-        std.sync.Channel.release<bs_core.MetricBatch>(move ch)
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ch)
         sm.close()
         pm.close()
         pool.close()
@@ -791,7 +791,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
     let pool_b: SharedPool = SharedPool.new(move mgr_b)
     let sm_b: bs_scrape.ScraperMetrics = bs_scrape.ScraperMetrics.new()
     let pm_b: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
-    let ch_b: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
+    let ch_b: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
     let dests_b: Vec<bs_pipeline.DestSink> = [
         bs_pipeline.DestSink { name: "noop", sink: ch_b.sink() },
     ]
@@ -817,7 +817,7 @@ test "apply_source_groups_at shards deterministically by hash independently of r
     assert shard0_json_a == shard0_json_b
 
     close_dest_sinks(move dests_b)
-    std.sync.Channel.release<bs_core.MetricBatch>(move ch_b)
+    std.sync.Channel.release<bs_core.TypedMetricBatch>(move ch_b)
     sm_b.close()
     pm_b.close()
     pool_b.close()
@@ -904,15 +904,15 @@ test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 
             retry_max_ms: 50u64
         }
 
-        let ingest_ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(8u64)
-        let ingest_sink: std.sync.Sink<bs_core.MetricBatch> = ingest_ch.sink()
+        let ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(8u64)
+        let ingest_sink: std.sync.Sink<bs_core.TypedMetricBatch> = ingest_ch.sink()
         let flush_ch: std.sync.Channel<EncodedRwBatch> = std.sync.Channel.new<EncodedRwBatch>(8u64)
         let flush_sink: std.sync.Sink<EncodedRwBatch> = flush_ch.sink()
         let pm: bs_pipeline.PipelineMetrics = bs_pipeline.PipelineMetrics.new(8u64)
         let stop_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
         let drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
 
-        let batch: bs_core.MetricBatch = build_multitable_test_batch()
+        let batch: bs_core.TypedMetricBatch = build_multitable_test_batch()
         assert batch.total_rows() == 5u64
         let submitted: Result<(), bs_core.SinkError> = try {
             bs_pipeline.submit_metric_batch_nonblocking(ingest_sink, move batch, pm)?
@@ -938,7 +938,7 @@ test "run_rw_encoded_batcher and run_rw_flush_worker encode and deliver PRW 2.0 
 
         ingest_sink.release()
         flush_sink.release()
-        std.sync.Channel.release<bs_core.MetricBatch>(move ingest_ch)
+        std.sync.Channel.release<bs_core.TypedMetricBatch>(move ingest_ch)
         std.sync.Channel.release<EncodedRwBatch>(move flush_ch)
         std.sync.Shared.release_atomic<u64>(move drain_deadline_ns)
         std.sync.Shared.release_atomic<bool>(move stop_flag)

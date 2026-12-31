@@ -111,13 +111,13 @@ pub fn SharedPool.reconcile_job_targets(
     })
 }
 
-pub fn SharedPool.enqueue_stale_retry(p: SharedPool, move batch: bs_core.MetricBatch) -> bool {
+pub fn SharedPool.enqueue_stale_retry(p: SharedPool, move batch: bs_core.TypedMetricBatch) -> bool {
     std.sync.Shared.with_mutex(p.inner, |mut mgr| {
         mgr.enqueue_stale_retry(move batch)
     })
 }
 
-pub fn SharedPool.pop_stale_retry(p: SharedPool) -> Option<bs_core.MetricBatch> {
+pub fn SharedPool.pop_stale_retry(p: SharedPool) -> Option<bs_core.TypedMetricBatch> {
     std.sync.Shared.with_mutex(p.inner, |mut mgr| {
         mgr.pop_stale_retry()
     })
@@ -138,7 +138,7 @@ pub fn SharedPool.complete_scrape(
     duration_sec: f64,
     stats: bs_scrape.ScrapeStats,
     error_msg: str,
-) -> Option<bs_core.MetricBatch> {
+) -> Option<bs_core.TypedMetricBatch> {
     std.sync.Shared.with_mutex(p.inner, |mut mgr| {
         mgr.complete_scrape(target_id, move state, up, wall_ns, duration_sec, stats, error_msg)
     })
@@ -851,7 +851,7 @@ impl http.Handler for ScraperHttpHandler {
     }
 }
 
-priv fn table_approx_bytes(batch: bs_core.MetricBatch, kind: bs_core.MetricTableKind) -> u64 {
+priv fn table_approx_bytes(batch: bs_core.TypedMetricBatch, kind: bs_core.MetricTableKind) -> u64 {
     match kind {
         bs_core.MetricTableKind.Gauge => batch.gauges.approx_bytes(),
         bs_core.MetricTableKind.Sum => batch.sums.approx_bytes(),
@@ -866,7 +866,7 @@ pub fn encode_metric_table_item(
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     kind: bs_core.MetricTableKind,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     mut scratch: bs_clickhouse.EncodeScratch,
 ) -> EncodedTypedBatch {
     let rows: u64 = batch.table_rows(kind)
@@ -899,7 +899,7 @@ priv fn emit_table_kind(
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     kind: bs_core.MetricTableKind,
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     mut scratch: bs_clickhouse.EncodeScratch,
     flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -938,7 +938,7 @@ priv fn emit_encoded_pending(
     flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.sys.Clock } {
-    let batch: bs_core.MetricBatch = acc.take()
+    let batch: bs_core.TypedMetricBatch = acc.take()
     if batch.is_empty() {
         return
     }
@@ -969,7 +969,7 @@ priv fn append_received_batch(
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     mut acc: bs_pipeline.MetricBatchAccumulator,
     mut scratch: bs_clickhouse.EncodeScratch,
-    incoming: bs_core.MetricBatch,
+    incoming: bs_core.TypedMetricBatch,
     received_at: u64,
     flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -990,7 +990,7 @@ pub fn run_encoded_batcher(
     cfg: bs_pipeline.PipelineConfig,
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.tasks.Tasks, std.sys.Clock } {
@@ -1340,7 +1340,7 @@ priv fn emit_rw_pending(
     flush_sink: std.sync.Sink<EncodedRwBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) {
-    let batch: bs_core.MetricBatch = acc.take()
+    let batch: bs_core.TypedMetricBatch = acc.take()
     if batch.is_empty() {
         return
     }
@@ -1369,7 +1369,7 @@ priv fn emit_rw_pending(
 priv fn append_rw_received_batch(
     dest_name: str,
     mut acc: bs_pipeline.MetricBatchAccumulator,
-    incoming: bs_core.MetricBatch,
+    incoming: bs_core.TypedMetricBatch,
     received_at: u64,
     flush_sink: std.sync.Sink<EncodedRwBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -1390,7 +1390,7 @@ pub fn run_rw_encoded_batcher(
     batch_max_rows: u64,
     batch_max_bytes: u64,
     batch_flush_ms: u64,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     flush_sink: std.sync.Sink<EncodedRwBatch>,
     pm: bs_pipeline.PipelineMetrics,
 ) needs { std.tasks.Tasks, std.sys.Clock } {
@@ -1576,7 +1576,7 @@ priv fn run_primary_dest_with_client(
     pipe_cfg: bs_pipeline.PipelineConfig,
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     flush_ch: std.sync.Channel<EncodedTypedBatch>,
     flush_sink: std.sync.Sink<EncodedTypedBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -1632,7 +1632,7 @@ priv fn run_primary_destination(
     sink_kind: SinkKind,
     ch_cfg: bs_clickhouse.ClickHouseConfig,
     ch_reactor_cfg: http.ClientReactorConfig,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     pm: bs_pipeline.PipelineMetrics,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
     drain_deadline_ns: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -1642,6 +1642,7 @@ priv fn run_primary_destination(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -1676,7 +1677,7 @@ priv fn run_rw_dest_with_client(
     dest_name: str,
     rw_cfg: bs_scrape.RemoteWriteDestConfig,
     dest_idx: u64,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     flush_ch: std.sync.Channel<EncodedRwBatch>,
     flush_sink: std.sync.Sink<EncodedRwBatch>,
     pm: bs_pipeline.PipelineMetrics,
@@ -1745,7 +1746,7 @@ priv fn run_remote_write_destination(
     dest_name: str,
     rw_cfg: bs_scrape.RemoteWriteDestConfig,
     dest_idx: u64,
-    ingest_ch: std.sync.Channel<bs_core.MetricBatch>,
+    ingest_ch: std.sync.Channel<bs_core.TypedMetricBatch>,
     ca_bundles: [CaBundleEntry],
     pm: bs_pipeline.PipelineMetrics,
     stop_flag: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -1757,6 +1758,7 @@ priv fn run_remote_write_destination(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -1843,6 +1845,7 @@ priv fn scrape_with_ca_bundle(
     std.sys.Random,
     std.sys.Dns,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rc: http.ClientReactorConfig = build_scrape_reactor_config(target.allow_private_ips, 1u64)
     provide {
@@ -1877,6 +1880,7 @@ priv fn scrape_with_public_reactor(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } {
@@ -1911,6 +1915,7 @@ priv fn execute_target_scrape(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } {
@@ -1927,7 +1932,7 @@ priv fn execute_target_scrape(
                 )
             },
             .None => {
-                let fail_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+                let fail_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
                 let scrape_wall_ns: i64 = std.sys.Clock.wall().ns
                 let stale_count: u64 = state.emit_stale_all(scrape_wall_ns, mut fail_batch)
                 if fail_batch.total_rows() > 0u64 {
@@ -1971,7 +1976,7 @@ priv fn execute_target_scrape(
 
 priv fn submit_scraped_batch(
     target: bs_scrape.ScrapeTarget,
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     sharding: bs_scrape.ShardingConfig,
     dests: [bs_pipeline.DestSink],
     pm: bs_pipeline.PipelineMetrics,
@@ -1979,7 +1984,7 @@ priv fn submit_scraped_batch(
     if batch.total_rows() == 0u64 {
         return true
     }
-    let stamped: bs_core.MetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
+    let stamped: bs_core.TypedMetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
     let res: bs_pipeline.FanOutResult = bs_pipeline.fanout_metric_batch(dests, move stamped, pm)
     if res.delivered_dests > 0u64 {
         pm.record_request(200u16, res.rows)
@@ -1996,7 +2001,7 @@ priv fn submit_scraped_batch(
 
 priv fn submit_stale_batch(
     job_name: str,
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     sharding: bs_scrape.ShardingConfig,
     pool: SharedPool,
     dests: [bs_pipeline.DestSink],
@@ -2010,7 +2015,7 @@ priv fn submit_stale_batch(
     if batch.total_rows() == 0u64 || dests.is_empty() {
         return
     }
-    let stamped: bs_core.MetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
+    let stamped: bs_core.TypedMetricBatch = bs_scrape.apply_external_labels_to_batch(move batch, sharding)
     let row_count: u64 = stamped.total_rows()
     if dests.len() == 1u64 {
         stamped.freeze()
@@ -2068,7 +2073,7 @@ priv fn drain_pending_stale_retries(
         return
     }
     while true {
-        let next_opt: Option<bs_core.MetricBatch> = pool.pop_stale_retry()
+        let next_opt: Option<bs_core.TypedMetricBatch> = pool.pop_stale_retry()
         let .Some(batch) = next_opt else {
             return
         }
@@ -2135,6 +2140,7 @@ priv fn run_scrape_worker(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -2157,7 +2163,7 @@ priv fn run_scrape_worker(
             .Ok(bs_scrape.DispatchedScrape { target_id, job_idx, target, state }) => {
                 if is_stopped(stop_flag) {
                     let stop_wall_ns: i64 = std.sys.Clock.wall().ns
-                    let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+                    let removed_stale: Option<bs_core.TypedMetricBatch> = pool.complete_scrape(
                         target_id,
                         move state,
                         false,
@@ -2217,7 +2223,7 @@ priv fn run_scrape_worker(
                 // H4: Capture wall clock AFTER scrape completes so removal staleness
                 // timestamps stay strictly >= last emitted sample timestamp.
                 let complete_wall_ns: i64 = std.sys.Clock.wall().ns
-                let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+                let removed_stale: Option<bs_core.TypedMetricBatch> = pool.complete_scrape(
                     target_id,
                     move state,
                     outcome.up,
@@ -2270,7 +2276,7 @@ priv fn return_unsent_scrape(
 ) needs { std.sys.Clock, std.sys.Stdio } {
     let bs_scrape.DispatchedScrape { target_id, target, state, .. } = move item
     let wall_ns: i64 = std.sys.Clock.wall().ns
-    let removed_stale: Option<bs_core.MetricBatch> = pool.complete_scrape(
+    let removed_stale: Option<bs_core.TypedMetricBatch> = pool.complete_scrape(
         target_id,
         move state,
         false,
@@ -2302,6 +2308,7 @@ priv fn run_scheduler(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -2578,7 +2585,7 @@ priv fn apply_source_groups_at(
         sm.record_stale_markers(job.job_name, rec.stale_markers)
     }
     if rec.stale_batch.total_rows() > 0u64 && !dests.is_empty() {
-        let stamped_stale: bs_core.MetricBatch =
+        let stamped_stale: bs_core.TypedMetricBatch =
             bs_scrape.apply_external_labels_to_batch(move rec.stale_batch, sharding)
         let stale_rows: u64 = stamped_stale.total_rows()
         if dests.len() == 1u64 {
@@ -2782,6 +2789,7 @@ priv fn discover_http_with_ca(
     std.sys.Random,
     std.sys.Dns,
     std.tasks.Tasks,
+    tls.Tls,
 } fails { bs_scrape.ScrapeError } {
     let rc: http.ClientReactorConfig = build_scrape_reactor_config(hsd.allow_private_ips, 1u64)
     provide {
@@ -2802,6 +2810,7 @@ priv fn discover_http_public(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } fails { bs_scrape.ScrapeError } {
@@ -2826,6 +2835,7 @@ priv fn discover_http_isolated(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } fails { bs_scrape.ScrapeError } {
@@ -2865,6 +2875,7 @@ priv fn run_http_sd_task(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -3005,6 +3016,7 @@ priv fn discover_target_allocator_with_ca(
     std.sys.Random,
     std.sys.Dns,
     std.tasks.Tasks,
+    tls.Tls,
 } fails { bs_scrape.ScrapeError } {
     let rc: http.ClientReactorConfig = build_scrape_reactor_config(sharding.allow_private_ips, 1u64)
     provide {
@@ -3026,6 +3038,7 @@ priv fn discover_target_allocator_public(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } fails { bs_scrape.ScrapeError } {
@@ -3051,6 +3064,7 @@ priv fn discover_target_allocator_isolated(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.tasks.Tasks,
 } fails { bs_scrape.ScrapeError } {
@@ -3086,6 +3100,7 @@ priv fn run_target_allocator_task(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -3354,6 +3369,7 @@ priv fn run_k8s_sd_task(
     std.sys.Poll,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -3464,6 +3480,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
     std.sys.Signals,
     std.sys.Random,
     std.sys.TlsRoots,
+    tls.Tls,
     std.sys.Dns,
     std.sys.Stdio,
     std.tasks.Tasks,
@@ -3716,16 +3733,16 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
     )
 
     let exit_code: u8 = 0u8
-    let dest_chs: Vec<std.sync.Channel<bs_core.MetricBatch>> = Vec.with_capacity(dest_count)
+    let dest_chs: Vec<std.sync.Channel<bs_core.TypedMetricBatch>> = Vec.with_capacity(dest_count)
     let dest_names: Vec<str> = Vec.with_capacity(dest_count)
     if has_primary {
-        dest_chs.push(std.sync.Channel.new<bs_core.MetricBatch>(pipe_cfg.queue_size))
+        dest_chs.push(std.sync.Channel.new<bs_core.TypedMetricBatch>(pipe_cfg.queue_size))
         dest_names.push(pipe_cfg.sink_name.clone())
     }
     let rwi: u64 = 0u64
     while rwi < rw_count {
         let rw: bs_scrape.RemoteWriteDestConfig = cfg.remote_write[rwi]
-        dest_chs.push(std.sync.Channel.new<bs_core.MetricBatch>(rw.queue_size))
+        dest_chs.push(std.sync.Channel.new<bs_core.TypedMetricBatch>(rw.queue_size))
         dest_names.push(rw.effective_name(rwi))
         rwi += 1u64
     }
@@ -3769,7 +3786,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
 
     let jobs_view: [bs_scrape.ScrapeJobConfig] = cfg.scrape_configs.view_of()
     let rw_view: [bs_scrape.RemoteWriteDestConfig] = cfg.remote_write.view_of()
-    let dest_ch_view: [std.sync.Channel<bs_core.MetricBatch>] = dest_chs.view_of()
+    let dest_ch_view: [std.sync.Channel<bs_core.TypedMetricBatch>] = dest_chs.view_of()
     let dest_names_view: [str] = dest_names.view_of()
     let ca_view: [CaBundleEntry] = ca_bundles.view_of()
     let sharding_holder: Vec<bs_scrape.ShardingConfig> = [clone_sharding_config(cfg.sharding)]
@@ -3999,10 +4016,10 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
     std.sync.Shared.release_atomic<bool>(move sched_stop_flag)
 
     file_sd_caches_sink.release()
-    std.Vec.drain_with<std.sync.Channel<bs_core.MetricBatch>>(
+    std.Vec.drain_with<std.sync.Channel<bs_core.TypedMetricBatch>>(
         move dest_chs,
         |move ch| {
-            std.sync.Channel.release<bs_core.MetricBatch>(move ch)
+            std.sync.Channel.release<bs_core.TypedMetricBatch>(move ch)
         },
     )
     std.sync.Channel.release<Vec<bs_scrape.FileSdCache>>(move file_sd_caches_ch)
@@ -4022,7 +4039,7 @@ priv fn run_server(move runtime: RuntimeConfig) -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } {
         let args: Vec<str> = std.os.args()
         let cli: CliOptions = try {
             parse_cli_args(args.view_of())?

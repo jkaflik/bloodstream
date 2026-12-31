@@ -474,7 +474,7 @@ test "e2e worker scratch reuse across success, failure, and success leaves no le
     }
 }
 
-priv fn find_typed_gauge_row(batch: bs_core.MetricBatch, name: str) -> Option<u64> {
+priv fn find_typed_gauge_row(batch: bs_core.TypedMetricBatch, name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < batch.gauges.common.rows {
         if batch.strings.get_str(batch.gauges.common.metric_name_ids[i]) == name {
@@ -485,7 +485,7 @@ priv fn find_typed_gauge_row(batch: bs_core.MetricBatch, name: str) -> Option<u6
     .None
 }
 
-priv fn typed_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
+priv fn typed_hist_buckets(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<u64> {
     let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bucket_offsets[row - 1u64].to_u64() }
     let end: u64 = batch.histograms.bucket_offsets[row].to_u64()
     let out: Vec<u64> = []
@@ -497,7 +497,7 @@ priv fn typed_hist_buckets(batch: bs_core.MetricBatch, row: u64) -> Vec<u64> {
     out
 }
 
-priv fn typed_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
+priv fn typed_hist_bounds(batch: bs_core.TypedMetricBatch, row: u64) -> Vec<f64> {
     let start: u64 = if row == 0u64 { 0u64 } else { batch.histograms.bounds_offsets[row - 1u64].to_u64() }
     let end: u64 = batch.histograms.bounds_offsets[row].to_u64()
     let out: Vec<f64> = []
@@ -509,7 +509,7 @@ priv fn typed_hist_bounds(batch: bs_core.MetricBatch, row: u64) -> Vec<f64> {
     out
 }
 
-priv fn typed_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
+priv fn typed_summary_quantiles(batch: bs_core.TypedMetricBatch, row: u64) -> (Vec<f64>, Vec<f64>) {
     let (start, end): (u64, u64) = batch.summaries.quantile_range(row)
     let qs: Vec<f64> = []
     let vs: Vec<f64> = []
@@ -522,7 +522,7 @@ priv fn typed_summary_quantiles(batch: bs_core.MetricBatch, row: u64) -> (Vec<f6
     (qs, vs)
 }
 
-priv fn assert_typed_synthetic_gauges(batch: bs_core.MetricBatch, start_row: u64, expected_up: f64) {
+priv fn assert_typed_synthetic_gauges(batch: bs_core.TypedMetricBatch, start_row: u64, expected_up: f64) {
     assert batch.gauges.common.rows == start_row + 4u64
     assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row]) == "up"
     assert batch.gauges.values[start_row] == expected_up
@@ -532,7 +532,7 @@ priv fn assert_typed_synthetic_gauges(batch: bs_core.MetricBatch, start_row: u64
     assert batch.strings.get_str(batch.gauges.common.metric_name_ids[start_row + 3u64]) == "scrape_samples_post_metric_relabeling"
 }
 
-priv fn assert_openmetrics_typed_batch(batch: bs_core.MetricBatch) {
+priv fn assert_openmetrics_typed_batch(batch: bs_core.TypedMetricBatch) {
     assert batch.exemplars_count == 2u64
     assert batch.gauges.common.rows == 5u64
     assert batch.sums.common.rows == 1u64
@@ -676,7 +676,7 @@ test "e2e typed OpenMetrics 1.0 scrape emits all families, units, exemplars, and
         let gz_state: TargetScrapeState = TargetScrapeState.default()
         let registry: TargetRegistry = TargetRegistry.new([gz_target.clone()])
         let sm: ScraperMetrics = ScraperMetrics.new()
-        let gz_batch: bs_core.MetricBatch = scrape_and_record_typed(
+        let gz_batch: bs_core.TypedMetricBatch = scrape_and_record_typed(
             gz_target,
             0u64,
             mut ws.fetch,
@@ -904,7 +904,7 @@ test "e2e typed unsupported Content-Type fails with Parse and closes body handle
 
         let registry: TargetRegistry = TargetRegistry.new([target.clone()])
         let sm: ScraperMetrics = ScraperMetrics.new()
-        let batch: bs_core.MetricBatch = scrape_and_record_typed(
+        let batch: bs_core.TypedMetricBatch = scrape_and_record_typed(
             target,
             0u64,
             mut ws.fetch,
@@ -925,7 +925,7 @@ test "e2e typed unsupported Content-Type fails with Parse and closes body handle
 }
 
 priv fn find_typed_attr(
-    batch: bs_core.MetricBatch,
+    batch: bs_core.TypedMetricBatch,
     common: bs_core.CommonMetricCols,
     row: u64,
     key: str,

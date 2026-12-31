@@ -23,8 +23,8 @@ priv fn prwe_test_hdr(
     }
 }
 
-priv fn prwe_test_make_batch() -> bs_core.MetricBatch {
-    let batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+priv fn prwe_test_make_batch() -> bs_core.TypedMetricBatch {
+    let batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     let ts_ns: i64 = 1_700_000_010_000_000_000i64
     let start_ns: i64 = 1_700_000_001_000_000_000i64
 
@@ -185,7 +185,7 @@ test "prw_export sends PRW 2.0 Snappy payload with exact headers, auth, custom h
             headers: [("X-Scope-OrgID", "tenant-1")]
         }
         let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
-        let batch: bs_core.MetricBatch = prwe_test_make_batch()
+        let batch: bs_core.TypedMetricBatch = prwe_test_make_batch()
         let outcome: RemoteWriteOutcome = sender.send_batch(batch)?
 
         assert outcome.samples == 4u64
@@ -210,7 +210,7 @@ test "prw_export sends PRW 2.0 Snappy payload with exact headers, auth, custom h
             captured.view_of(),
             bs_prw.DecodeOptions.default(),
         )?
-        let out: bs_core.MetricBatch = decoded.batch
+        let out: bs_core.TypedMetricBatch = decoded.batch
         let pool: bs_core.StringPool = out.strings
         assert out.gauges.common.rows == 1u64
         assert pool.get_str(out.gauges.common.metric_name_ids[0u64]) == "mem_bytes"
@@ -245,7 +245,7 @@ test "prw_export retries transient 503 and recovers on attempt 3" {
             retry_max_ms: 200u64
         }
         let sender: PreparedRemoteWrite = PreparedRemoteWrite.new(cfg, 0u64)?
-        let batch: bs_core.MetricBatch = prwe_test_make_batch()
+        let batch: bs_core.TypedMetricBatch = prwe_test_make_batch()
         let outcome: RemoteWriteOutcome = sender.send_batch(batch)?
 
         assert outcome.samples == 4u64

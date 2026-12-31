@@ -459,7 +459,7 @@ pub fn TargetScrapeState.observe_gauge(
 pub fn TargetScrapeState.emit_stale_unseen(
     mut st: TargetScrapeState,
     scrape_time_ns: i64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let emitted: u64 = 0u64
     let needs_compact: bool = false
@@ -497,7 +497,7 @@ pub fn TargetScrapeState.emit_stale_unseen(
 pub fn TargetScrapeState.emit_stale_all(
     mut st: TargetScrapeState,
     scrape_time_ns: i64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) -> u64 {
     let emitted: u64 = 0u64
     let needs_compact: bool = false
@@ -617,7 +617,7 @@ priv fn TargetScrapeState.st_entry_start_time_ns(st: TargetScrapeState, fp: u64)
 /// Returns `(counter_resets, stale_markers)`.
 pub fn TargetScrapeState.reconcile_batch(
     mut st: TargetScrapeState,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
     scrape_time_ns: i64,
 ) -> (u64, u64) {
     st.begin_scrape()
@@ -994,7 +994,7 @@ priv fn st_emit_stale_entry(
     description: str,
     unit: str,
     scrape_time_ns: i64,
-    mut batch: bs_core.MetricBatch,
+    mut batch: bs_core.TypedMetricBatch,
 ) {
     let metric_name_id: u32 = batch.strings.intern(entry.metric_name)
     let service_name_id: u32 = batch.strings.intern(entry.service_name)

@@ -2,7 +2,7 @@
 namespace bs_pipeline
 
 priv fn make_header(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     metric_name: str,
     service_name: str,
     instance: str,
@@ -28,7 +28,7 @@ priv fn make_header(
 }
 
 priv fn push_gauge_row(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     ak: str,
@@ -46,7 +46,7 @@ priv fn push_gauge_row(
 }
 
 priv fn push_sum_row(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     ak: str,
@@ -74,7 +74,7 @@ priv fn push_sum_row(
 }
 
 priv fn push_histogram_row(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     ak: str,
@@ -107,7 +107,7 @@ priv fn push_histogram_row(
 }
 
 priv fn push_exp_histogram_row(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     ak: str,
@@ -144,7 +144,7 @@ priv fn push_exp_histogram_row(
 }
 
 priv fn push_summary_row(
-    mut b: bs_core.MetricBatch,
+    mut b: bs_core.TypedMetricBatch,
     name: str,
     svc: str,
     ak: str,
@@ -173,8 +173,8 @@ priv fn push_summary_row(
     )
 }
 
-priv fn multi_table_batch(suffix: str, time_ns: i64, expanded_extra: u64) -> bs_core.MetricBatch {
-    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+priv fn multi_table_batch(suffix: str, time_ns: i64, expanded_extra: u64) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     push_gauge_row(mut b, "cpu_usage_$suffix", "api", "env", "prod", 0.75f64, time_ns, expanded_extra)
     push_sum_row(mut b, "http_reqs_$suffix", "api", "method", "GET", 42.0f64, time_ns, expanded_extra)
     push_histogram_row(mut b, "req_dur_$suffix", "api", "route", "/ok", 10u64, 3.5f64, time_ns, expanded_extra)
@@ -189,8 +189,8 @@ priv fn all_five_tables_batch(
     av: str,
     val: f64,
     time_ns: i64,
-) -> bs_core.MetricBatch {
-    let b: bs_core.MetricBatch = bs_core.MetricBatch.new()
+) -> bs_core.TypedMetricBatch {
+    let b: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     // Intern extra strings before metric names on caller-selected batches to force ID remapping.
     let _ = b.strings.intern("marker_$prefix")
     push_gauge_row(mut b, "${prefix}_gauge", svc, ak, av, val, time_ns, 32u64)
@@ -211,11 +211,11 @@ test "MetricBatchAccumulator accumulates multi-table batches and checks flush tr
     assert (by_rows.remaining_wait_ms(1_000_000_000u64) is .None)
 
     // Pushing an empty batch must not start the flush timer.
-    by_rows.push(bs_core.MetricBatch.new(), 1_000_000_000u64)
+    by_rows.push(bs_core.TypedMetricBatch.new(), 1_000_000_000u64)
     assert by_rows.is_empty()
     assert (by_rows.remaining_wait_ms(1_000_000_000u64) is .None)
 
-    let first: bs_core.MetricBatch = multi_table_batch("a", 100i64, 32u64)
+    let first: bs_core.TypedMetricBatch = multi_table_batch("a", 100i64, 32u64)
     assert first.total_rows() == 4u64
     by_rows.push(first, 5_000_000_000u64)
     assert !by_rows.is_empty()
@@ -232,14 +232,14 @@ test "MetricBatchAccumulator accumulates multi-table batches and checks flush tr
     assert by_rows.should_flush(6_000_000_000u64)
 
     // Second multi-table batch pushes row_count to max_rows (8)
-    let second: bs_core.MetricBatch = multi_table_batch("b", 200i64, 32u64)
+    let second: bs_core.TypedMetricBatch = multi_table_batch("b", 200i64, 32u64)
     by_rows.push(second, 5_100_000_000u64)
     assert by_rows.row_count() == 8u64
     assert by_rows.should_flush(5_100_000_000u64)
     assert by_rows.remaining_wait_ms(5_100_000_000u64) == Option<u64>.Some(0u64)
 
     // Byte threshold trigger (using expanded_bytes, matching BatchAccumulator)
-    let sample: bs_core.MetricBatch = multi_table_batch("c", 300i64, 128u64)
+    let sample: bs_core.TypedMetricBatch = multi_table_batch("c", 300i64, 128u64)
     let single_expanded: u64 = sample.expanded_bytes()
     let byte_limit: u64 = single_expanded + 10u64
     let by_bytes: MetricBatchAccumulator = MetricBatchAccumulator.new(100u64, byte_limit, 60_000u64)
@@ -252,7 +252,7 @@ test "MetricBatchAccumulator accumulates multi-table batches and checks flush tr
 }
 
 test "MetricBatchAccumulator.would_exceed checks empty, max_rows, and max_bytes" {
-    let incoming_small: bs_core.MetricBatch = multi_table_batch("small", 10i64, 64u64)
+    let incoming_small: bs_core.TypedMetricBatch = multi_table_batch("small", 10i64, 64u64)
     let acc_empty: MetricBatchAccumulator = MetricBatchAccumulator.new(2u64, 100u64, 1_000u64)
     // Empty accumulator never reports would_exceed even when incoming is larger than limits.
     assert !acc_empty.would_exceed(incoming_small)
@@ -260,17 +260,17 @@ test "MetricBatchAccumulator.would_exceed checks empty, max_rows, and max_bytes"
     // Empty incoming batch never reports would_exceed.
     let acc_rows: MetricBatchAccumulator = MetricBatchAccumulator.new(6u64, 1_000_000u64, 1_000u64)
     acc_rows.push(multi_table_batch("seed", 1i64, 16u64), 100u64)
-    assert !acc_rows.would_exceed(bs_core.MetricBatch.new())
+    assert !acc_rows.would_exceed(bs_core.TypedMetricBatch.new())
     // 4 buffered + 4 incoming = 8 > 6 max_rows
     assert acc_rows.would_exceed(multi_table_batch("over", 2i64, 16u64))
 
-    let fit_two: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let fit_two: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
     push_gauge_row(mut fit_two, "g1", "api", "env", "prod", 1.0f64, 2i64, 8u64)
     push_sum_row(mut fit_two, "s1", "api", "env", "prod", 2.0f64, 2i64, 8u64)
     assert !acc_rows.would_exceed(fit_two)
 
     // Byte budget check
-    let seed: bs_core.MetricBatch = multi_table_batch("bseed", 1i64, 200u64)
+    let seed: bs_core.TypedMetricBatch = multi_table_batch("bseed", 1i64, 200u64)
     let limit: u64 = seed.expanded_bytes() + 50u64
     let acc_bytes: MetricBatchAccumulator = MetricBatchAccumulator.new(100u64, limit, 1_000u64)
     acc_bytes.push(seed, 100u64)
@@ -279,13 +279,13 @@ test "MetricBatchAccumulator.would_exceed checks empty, max_rows, and max_bytes"
 
 test "MetricBatchAccumulator.take returns all 5 tables with remapped strings and resets" {
     let acc: MetricBatchAccumulator = MetricBatchAccumulator.new(100u64, 1_000_000u64, 5_000u64)
-    let b1: bs_core.MetricBatch = all_five_tables_batch("alpha", "svc-a", "env", "dev", 10.0f64, 1_000i64)
-    let b2: bs_core.MetricBatch = all_five_tables_batch("beta", "svc-b", "region", "eu", 20.0f64, 2_000i64)
+    let b1: bs_core.TypedMetricBatch = all_five_tables_batch("alpha", "svc-a", "env", "dev", 10.0f64, 1_000i64)
+    let b2: bs_core.TypedMetricBatch = all_five_tables_batch("beta", "svc-b", "region", "eu", 20.0f64, 2_000i64)
     acc.push(b1, 1_000_000_000u64)
     acc.push(b2, 1_500_000_000u64)
 
     assert acc.row_count() == 10u64
-    let taken: bs_core.MetricBatch = acc.take()
+    let taken: bs_core.TypedMetricBatch = acc.take()
 
     // Accumulator is reset and inert after take().
     assert acc.is_empty()
@@ -339,19 +339,19 @@ test "MetricBatchAccumulator.take returns all 5 tables with remapped strings and
     assert taken.summaries.sums[1u64] == 24.0f64
 
     // Taking again on an empty accumulator returns an empty batch.
-    let second_take: bs_core.MetricBatch = acc.take()
+    let second_take: bs_core.TypedMetricBatch = acc.take()
     assert second_take.is_empty()
 }
 
 test "submit_metric_batch_nonblocking handles empty, open, full, and closed channels" {
-    let ch: std.sync.Channel<bs_core.MetricBatch> = std.sync.Channel.new<bs_core.MetricBatch>(1u64)
-    let sink: std.sync.Sink<bs_core.MetricBatch> = ch.sink()
+    let ch: std.sync.Channel<bs_core.TypedMetricBatch> = std.sync.Channel.new<bs_core.TypedMetricBatch>(1u64)
+    let sink: std.sync.Sink<bs_core.TypedMetricBatch> = ch.sink()
     let pm: PipelineMetrics = PipelineMetrics.new(1u64)
 
     // Empty batch is a no-op.
     let empty_res: Result<(), bs_core.SinkError> = try submit_metric_batch_nonblocking(
         sink,
-        move bs_core.MetricBatch.new(),
+        move bs_core.TypedMetricBatch.new(),
         pm,
     )
     match move empty_res {
@@ -361,7 +361,7 @@ test "submit_metric_batch_nonblocking handles empty, open, full, and closed chan
     assert ch.len() == 0u64
 
     // Open channel accepts the batch and updates queue_size.
-    let first: bs_core.MetricBatch = multi_table_batch("open", 10i64, 16u64)
+    let first: bs_core.TypedMetricBatch = multi_table_batch("open", 10i64, 16u64)
     let open_res: Result<(), bs_core.SinkError> = try submit_metric_batch_nonblocking(
         sink,
         move first,
@@ -376,7 +376,7 @@ test "submit_metric_batch_nonblocking handles empty, open, full, and closed chan
     assert after_open.contains("bloodstream_queue_size 1")
 
     // Full channel records dropped rows and fails with retryable 503.
-    let full_batch: bs_core.MetricBatch = all_five_tables_batch("drop1", "svc", "k", "v", 1.0f64, 20i64)
+    let full_batch: bs_core.TypedMetricBatch = all_five_tables_batch("drop1", "svc", "k", "v", 1.0f64, 20i64)
     let full_res: Result<(), bs_core.SinkError> = try submit_metric_batch_nonblocking(
         sink,
         move full_batch,
@@ -392,7 +392,7 @@ test "submit_metric_batch_nonblocking handles empty, open, full, and closed chan
 
     // Closed channel records dropped rows and fails with permanent 503.
     ch.close()
-    let closed_batch: bs_core.MetricBatch = multi_table_batch("drop2", 30i64, 16u64)
+    let closed_batch: bs_core.TypedMetricBatch = multi_table_batch("drop2", 30i64, 16u64)
     let closed_res: Result<(), bs_core.SinkError> = try submit_metric_batch_nonblocking(
         sink,
         move closed_batch,
@@ -410,7 +410,7 @@ test "submit_metric_batch_nonblocking handles empty, open, full, and closed chan
     let text: str = pm.export_prometheus()
     assert text.contains("bloodstream_dropped_samples_total 9")
 
-    let drained: Vec<bs_core.MetricBatch> = std.sync.Channel.into_vec<bs_core.MetricBatch>(move ch)
+    let drained: Vec<bs_core.TypedMetricBatch> = std.sync.Channel.into_vec<bs_core.TypedMetricBatch>(move ch)
     assert drained.len() == 1u64
     assert drained[0u64].total_rows() == 4u64
     sink.release()

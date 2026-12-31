@@ -27,7 +27,7 @@ pub struct ReconcileResult {
     pub limit_exceeded: bool
     pub errors: Vec<str>
     pub stale_markers: u64
-    pub stale_batch: bs_core.MetricBatch
+    pub stale_batch: bs_core.TypedMetricBatch
 }
 
 priv struct MgrEntry {
@@ -64,7 +64,7 @@ pub struct TargetPoolManager {
     priv id_to_idx: Map<u64, u64>
     priv job_sources: Vec<Map<str, Vec<DiscoveredGroup>>>
     priv job_dropped: Vec<u64>
-    priv pending_stale_batches: Vec<bs_core.MetricBatch>
+    priv pending_stale_batches: Vec<bs_core.TypedMetricBatch>
 }
 
 priv fn mgr_effective_sample_limit(t: ScrapeTarget) -> u64 {
@@ -390,7 +390,7 @@ pub fn TargetPoolManager.new(job_count: u64, max_concurrent: u64) -> TargetPoolM
 /// Returns `false` if the bounded retry queue (64 batches) is already full.
 pub fn TargetPoolManager.enqueue_stale_retry(
     mut m: TargetPoolManager,
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
 ) -> bool {
     if m.pending_stale_batches.len() >= MGR_MAX_PENDING_STALE_BATCHES {
         return false
@@ -402,28 +402,28 @@ pub fn TargetPoolManager.enqueue_stale_retry(
 /// Pops the oldest queued removal staleness batch (FIFO) for retry, if any.
 pub fn TargetPoolManager.pop_stale_retry(
     mut m: TargetPoolManager,
-) -> Option<bs_core.MetricBatch> {
+) -> Option<bs_core.TypedMetricBatch> {
     if m.pending_stale_batches.is_empty() {
         return .None
     }
-    let first: bs_core.MetricBatch = std.mem.replace(
+    let first: bs_core.TypedMetricBatch = std.mem.replace(
         mut m.pending_stale_batches[0u64],
-        bs_core.MetricBatch.new(),
+        bs_core.TypedMetricBatch.new(),
     )
     let len: u64 = m.pending_stale_batches.len()
     let i: u64 = 1u64
     while i < len {
-        let cur: bs_core.MetricBatch = std.mem.replace(
+        let cur: bs_core.TypedMetricBatch = std.mem.replace(
             mut m.pending_stale_batches[i],
-            bs_core.MetricBatch.new(),
+            bs_core.TypedMetricBatch.new(),
         )
-        let _discard: bs_core.MetricBatch = std.mem.replace(
+        let _discard: bs_core.TypedMetricBatch = std.mem.replace(
             mut m.pending_stale_batches[i - 1u64],
             move cur,
         )
         i += 1u64
     }
-    let _tail: Option<bs_core.MetricBatch> = try {
+    let _tail: Option<bs_core.TypedMetricBatch> = try {
         .Some(m.pending_stale_batches.pop()?)
     } catch {
         std.NotFound { .. } => .None,
@@ -505,7 +505,7 @@ pub fn TargetPoolManager.reconcile_job_targets(
     let removed: u64 = 0u64
     let pending_removed: u64 = 0u64
     let stale_markers: u64 = 0u64
-    let stale_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
 
     // Reconcile existing active entries belonging to `job_idx`.
     let i: u64 = 0u64
@@ -717,7 +717,7 @@ pub fn TargetPoolManager.update_job_source(
             limit_exceeded: true
             errors: move built.errors
             stale_markers: 0u64
-            stale_batch: bs_core.MetricBatch.new()
+            stale_batch: bs_core.TypedMetricBatch.new()
         }
     }
 
@@ -822,7 +822,7 @@ pub fn TargetPoolManager.complete_scrape(
     duration_sec: f64,
     stats: ScrapeStats,
     error_msg: str,
-) -> Option<bs_core.MetricBatch> {
+) -> Option<bs_core.TypedMetricBatch> {
     let idx: u64 = match (try m.id_to_idx.get(target_id)) {
         .Ok(v) => v,
         .Err(std.NotFound { .. }) => return .None,
@@ -832,7 +832,7 @@ pub fn TargetPoolManager.complete_scrape(
     }
     if m.entries[idx].pending_removal {
         let stale_ts: i64 = mgr_monotonic_stale_ts(wall_ns, m.entries[idx].last_scrape_wall_ns)
-        let stale_batch: bs_core.MetricBatch = bs_core.MetricBatch.new()
+        let stale_batch: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
         let emitted: u64 = state.emit_stale_all(stale_ts, mut stale_batch)
         let synth_emitted: u64 = emit_synthetic_scrape_stale_typed(
             m.entries[idx].target,

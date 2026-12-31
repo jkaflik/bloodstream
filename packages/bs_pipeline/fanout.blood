@@ -1,11 +1,11 @@
-/// Bounded multi-destination fan-out routing for typed `MetricBatch` values
+/// Bounded multi-destination fan-out routing for typed `TypedMetricBatch` values
 /// with zero-clone single-destination fast path and isolated overflow accounting.
 namespace bs_pipeline
 
 /// Named bounded destination sink handle for fan-out routing.
 pub struct DestSink {
     pub name: str,
-    pub sink: std.sync.Sink<bs_core.MetricBatch>,
+    pub sink: std.sync.Sink<bs_core.TypedMetricBatch>,
 }
 
 /// Returns another handle sharing the same destination name and underlying sink.
@@ -31,7 +31,7 @@ pub struct FanOutResult {
     pub rows: u64,
 }
 
-/// Routes a typed `MetricBatch` non-blockingly to every destination in `dests`.
+/// Routes a typed `TypedMetricBatch` non-blockingly to every destination in `dests`.
 ///
 /// Empty batches or empty destination slices are a no-op. A single destination
 /// moves the original batch directly without cloning and increments `queue_size`
@@ -41,7 +41,7 @@ pub struct FanOutResult {
 /// per-destination and aggregate dropped samples in `pm`.
 pub fn fanout_metric_batch(
     dests: [DestSink],
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     pm: PipelineMetrics,
 ) -> FanOutResult {
     if batch.is_empty() || dests.is_empty() {
@@ -85,7 +85,7 @@ pub fn fanout_metric_batch(
     let dropped: u64 = 0u64
     let i: u64 = 0u64
     while i < last {
-        let copy: bs_core.MetricBatch = batch.clone_batch()
+        let copy: bs_core.TypedMetricBatch = batch.clone_batch()
         copy.freeze()
         match dests[i].sink.try_send(move copy) {
             .Ok(()) => {

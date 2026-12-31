@@ -1,5 +1,5 @@
 /// Prometheus relabeling engine (`relabel_configs` and `metric_relabel_configs`),
-/// RFC 1321 MD5 for bit-exact `hashmod`, target relabeling, and typed `MetricBatch` relabeling.
+/// RFC 1321 MD5 for bit-exact `hashmod`, target relabeling, and typed `TypedMetricBatch` relabeling.
 namespace bs_scrape
 
 /// Standard RFC 1321 MD5 per-round left-rotation counts.
@@ -1012,7 +1012,7 @@ pub fn build_targets_from_groups_resilient(
     }
 }
 
-/// Relabeled row metadata and interned IDs prepared for pushing into an output `MetricBatch`.
+/// Relabeled row metadata and interned IDs prepared for pushing into an output `TypedMetricBatch`.
 priv struct RelabeledRowIds {
     hdr: bs_core.RowHeaderIds
     attr_keys: Vec<u32>
@@ -1148,15 +1148,15 @@ priv fn rl_relabel_row(
 /// Uses a zero-copy move fast path when `rules.is_empty()`.
 /// Returns `(relabeled_batch, post_relabel_row_count)`.
 pub fn relabel_metric_batch(
-    move batch: bs_core.MetricBatch,
+    move batch: bs_core.TypedMetricBatch,
     rules: CompiledRelabelSet,
-) -> (bs_core.MetricBatch, u64) {
+) -> (bs_core.TypedMetricBatch, u64) {
     if rules.is_empty() {
         let total: u64 = batch.total_rows()
         return (move batch, total)
     }
 
-    let out: bs_core.MetricBatch = bs_core.MetricBatch.new()
+    let out: bs_core.TypedMetricBatch = bs_core.TypedMetricBatch.new()
 
     // 1. Gauges
     let gi: u64 = 0u64
